@@ -770,6 +770,50 @@ assert_eq "no usable wheel: installs build tools and retries" "rc=0 attempts=2 b
 assert_eq "failed build: installs build tools and retries" "rc=0 attempts=2 build_deps=true" "$(UV_FAILURES=1 UV_OUTPUT='error: Failed to build `dukpy==0.2.3`' uv_retry_case)"
 assert_eq "unrelated failure: no build tools, no retry" "rc=1 attempts=1 build_deps=false" "$(UV_FAILURES=1 UV_OUTPUT='error: Request failed after 3 retries' uv_retry_case)"
 
+print_header "set_shared_permissions"
+
+perm_dir="$(mktemp -d)"
+mkdir -p "${perm_dir}/install/bin"
+echo "data" >"${perm_dir}/install/data.txt"
+echo "#!/bin/sh" >"${perm_dir}/install/bin/tool"
+chmod 777 "${perm_dir}/install" "${perm_dir}/install/bin/tool"
+chmod 666 "${perm_dir}/install/data.txt"
+set_shared_permissions "${perm_dir}/install" recursive
+assert_eq "directories are writable only by the owner" "755" "$(stat -c %a "${perm_dir}/install")"
+assert_eq "data files are writable only by the owner" "644" "$(stat -c %a "${perm_dir}/install/data.txt")"
+assert_eq "executables stay executable for everyone" "755" "$(stat -c %a "${perm_dir}/install/bin/tool")"
+rm -rf "${perm_dir}"
+
+print_header "venv name validation"
+
+for bad_name in ".." "." "a/b"; do
+    output=$(
+        check_connection() { :; }
+        main --venv-name="${bad_name}" --non-interactive 2>&1
+    )
+    assert_contains "--venv-name='${bad_name}' is rejected" "${output}" "must be a plain folder name"
+done
+
+print_header "verify_github_asset"
+
+asset_file="$(mktemp)"
+echo "payload" >"${asset_file}"
+asset_sha="$(sha256sum "${asset_file}" | cut -d' ' -f1)"
+verify_case() {
+    (
+        curl() { echo "${RELEASE_JSON}"; }
+        log() { :; }
+        verify_github_asset "${asset_file}" owner/repo v1 asset.whl
+    )
+}
+RELEASE_JSON="{\"assets\":[{\"name\":\"asset.whl\",\"digest\":\"sha256:${asset_sha}\"}]}"
+assert_true  "matching published checksum passes" -- verify_case
+RELEASE_JSON='{"assets":[{"name":"asset.whl","digest":"sha256:0000"}]}'
+assert_false "mismatching published checksum fails" -- verify_case
+RELEASE_JSON='{"assets":[]}'
+assert_true  "no published checksum falls back to HTTPS only" -- verify_case
+rm -f "${asset_file}"
+
 # ===============================================================================
 # Regression guards for installer hygiene fixes
 # ===============================================================================

@@ -47,6 +47,10 @@ STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
 # Compiled packages PsychoPy depends on. Their newest release can lack a wheel for an older Python or glibc, so uv takes the newest release that has one instead of compiling.
 PREFER_WHEEL_PACKAGES="cryptography,dukpy,ffpyplayer,gevent,greenlet,h5py,matplotlib,msgpack,numpy,opencv-python,pandas,pillow,pocketsphinx,psutil,psychtoolbox,pyqt5,pyqt6,pyyaml,pyzmq,scipy,tables,ujson,zope-interface"
 
+# Git dependencies pinned to a commit, so later pushes to these repositories can't change what gets installed.
+CODE_TRANSLATOR_URL="git+https://gitlab.com/peircej/metapensiero.pj.git@4bdd1c0bfad67bc820b38faf3b22dacb87fc2a45"
+PYPI_SEARCH_URL="git+https://github.com/wieluk/pypi-search@d77a58ee219b042fb4dc53c8912f3742aa6b31bd"
+
 # Shared curl retry/timeout options: small lookups vs. larger file downloads.
 CURL_RETRY_OPTS=(--retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30)
 CURL_DOWNLOAD_OPTS=(--retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300)
@@ -363,21 +367,28 @@ sudo_wrapper() {
     fi
 }
 
-# Ensures a directory exists, is owned by the current user, and is readable/executable by all users.
+# Makes a path owned by the current user and readable by all; only the owner may write, since other users and admins run this code.
 set_shared_permissions() {
-    local path="${1}" rec_flag="" group
-    [ "${2}" = "recursive" ] && rec_flag="-f -R"
+    local path="${1}" group
+    local -a rec_flag=()
+    [ "${2}" = "recursive" ] && rec_flag=(-f -R)
     [ ! -e "${path}" ] && return
 
     group=$(getent group psychopy >/dev/null 2>&1 && echo ":psychopy")
-    if [ -f "${path}" ] || [ -L "${path}" ]; then
-        sudo_wrapper chmod 770 "${path}"
-        sudo_wrapper chown "${CURRENT_USER}${group}" "${path}"
-    else
-        # shellcheck disable=SC2086
-        sudo_wrapper chmod ${rec_flag} 770 "${path}"
-        # shellcheck disable=SC2086
-        sudo_wrapper chown ${rec_flag} "${CURRENT_USER}${group}" "${path}"
+    sudo_wrapper chown "${rec_flag[@]}" "${CURRENT_USER}${group}" "${path}"
+    sudo_wrapper chmod "${rec_flag[@]}" u=rwX,go=rX "${path}"
+}
+
+# Lets every 'psychopy' group member add files to the workspace; setgid keeps new files in the group, the sticky bit stops users deleting or replacing each other's.
+set_shared_workspace_permissions() {
+    local workspace="${PSYCHOPY_DIR}/workspace"
+    [ -d "${workspace}" ] && getent group psychopy >/dev/null 2>&1 || return 0
+    sudo_wrapper chgrp psychopy "${workspace}"
+    sudo_wrapper chmod 3775 "${workspace}"
+    # A user just added to the group isn't in it until the next login, and the kernel then silently drops setgid; only root can set it.
+    if [ ! -g "${workspace}" ] && [[ "${SUDO_MODE}" == "auto" || "${SUDO_MODE}" == "force" ]]; then
+        sudo_prime
+        log sudo chmod 3775 "${workspace}" || log log_message "WARNING: Could not make '${workspace}' keep new files in the 'psychopy' group."
     fi
 }
 
@@ -1135,9 +1146,18 @@ check_connection() {
     fi
 }
 
+# Downloads the latest installer to a file and checks it against its published checksum, keeping the current script's permissions.
+download_verified_update() {
+    local file="${1}" latest_url="${2}" version="${3}" script_path
+    script_path=$(readlink -f "${0}")
+    curl -sL "${CURL_DOWNLOAD_OPTS[@]}" -o "${file}" "${latest_url}/download/psychopy_linux_installer" &&
+        verify_github_asset "${file}" wieluk/psychopy_linux_installer "v${version}" psychopy_linux_installer &&
+        chmod --reference="${script_path}" "${file}"
+}
+
 # Checks for a new version of the installer script and prompts the user to update.
 check_script_update() {
-    local latest_version rerun_cmd script_path response release_notes indented_notes fetched_notes
+    local latest_version rerun_cmd script_path response release_notes indented_notes fetched_notes update_file
     script_path=$(readlink -f "${0}")
     local latest_url="https://github.com/wieluk/psychopy_linux_installer/releases/latest"
     local api_url="https://api.github.com/repos/wieluk/psychopy_linux_installer/releases/latest"
@@ -1178,13 +1198,16 @@ check_script_update() {
         if [[ "${response}" == "Update now" ]]; then
             log_message "INFO: Updating to version '${latest_version}' ..."
 
-            if curl -sL "${CURL_DOWNLOAD_OPTS[@]}" -o "${script_path}" "${latest_url}/download/psychopy_linux_installer"; then
+            # Download next to the script and rename over it, so a failed or tampered download never replaces the working installer.
+            update_file=$(mktemp "$(dirname "${script_path}")/.psychopy_linux_installer.XXXXXX" 2>/dev/null) || update_file=""
+            if [ -n "${update_file}" ] && download_verified_update "${update_file}" "${latest_url}" "${latest_version}" && mv -f "${update_file}" "${script_path}"; then
                 log_message "INFO: Update completed successfully."
                 rerun_cmd=$(create_rerun_command)
                 log_message "NOTE: To re-run the installer with the current settings, use: '${rerun_cmd}'"
                 SCRIPT_UPDATED="true"
                 exit 0
             else
+                [ -n "${update_file}" ] && rm -f "${update_file}"
                 log_message "WARNING: Failed to download the update. Continuing with the current version."
             fi
         fi
@@ -1710,6 +1733,29 @@ parse_requirements_file() {
     fi
 }
 
+# Prints the sha256 GitHub publishes for a release asset, or nothing when it has none or the API is unreachable.
+github_asset_sha256() {
+    local repo="${1}" tag="${2}" asset="${3}"
+    curl -s "${CURL_RETRY_OPTS[@]}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${repo}/releases/tags/${tag}" |
+        jq -r --arg name "${asset}" '.assets[]? | select(.name == $name) | .digest // empty' 2>/dev/null | sed -n 's/^sha256://p'
+}
+
+# Checks a downloaded release asset against the sha256 GitHub publishes for it; without one, only HTTPS protects the download.
+verify_github_asset() {
+    local file="${1}" repo="${2}" tag="${3}" asset="${4}" expected actual
+    expected=$(github_asset_sha256 "${repo}" "${tag}" "${asset}")
+    if [ -z "${expected}" ]; then
+        log log_message "WARNING: No published checksum found for '${asset}'; skipping verification."
+        return 0
+    fi
+    actual=$(sha256sum "${file}" | cut -d' ' -f1)
+    if [ "${actual}" != "${expected}" ]; then
+        log_message "WARNING: Checksum mismatch for '${asset}': expected '${expected}', got '${actual}'."
+        return 1
+    fi
+    log log_message "INFO: Verified the sha256 checksum of '${asset}'."
+}
+
 # Retrieves and sorts available versions for a package from PyPI.
 fetch_versions_from_pypi() {
     local package="${1}"
@@ -1995,16 +2041,16 @@ setup_uv() {
         return 0
     fi
     log_message "INFO: 'uv' not found. Installing via official installer script ..."
-    if log curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o /tmp/uv-install.sh https://astral.sh/uv/install.sh; then
-        if log sh /tmp/uv-install.sh; then
-            sudo_wrapper rm -f /tmp/uv-install.sh
+    if log curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${WORK_DIR}/uv-install.sh" https://astral.sh/uv/install.sh; then
+        if log sh "${WORK_DIR}/uv-install.sh"; then
+            rm -f "${WORK_DIR}/uv-install.sh"
             if command -v "${UV_INSTALL_DIR}/uv" >/dev/null 2>&1; then
                 set_shared_permissions "${UV_INSTALL_DIR}" recursive
                 log_message "INFO: 'uv' installed successfully at '${UV_INSTALL_DIR}'."
                 return 0
             fi
         else
-            sudo_wrapper rm -f /tmp/uv-install.sh
+            rm -f "${WORK_DIR}/uv-install.sh"
             log_message "ERROR: install script failed."
         fi
     else
@@ -2161,18 +2207,20 @@ install_wxpython_from_github() {
             log_message "WARNING: '${wheel_name}' was built in a Docker container, not on real hardware for this distro; if you run into problems with wxPython/PsychoPy, retry with --build-wxpython."
         fi
 
-        download_path="/tmp/${wheel_name}"
-        register_cleanup "${download_path}"
+        download_path="${WORK_DIR}/${wheel_name}"
         if ! log curl "${CURL_DOWNLOAD_OPTS[@]}" -L -o "${download_path}" "${download_url}"; then
             log_message "WARNING: Downloading '${wheel_name}' failed."
+            continue
+        fi
+        if ! verify_github_asset "${download_path}" wieluk/psychopy_linux_installer "v${SCRIPT_VERSION}" "${wheel_name}"; then
+            rm -f "${download_path}"
             continue
         fi
 
         log_message "INFO: Successfully downloaded wxPython wheel from GitHub release. Installing wxPython from '${wheel_name}' ..."
         # pip needs a valid wheel filename, and the working directory may be read only.
-        renamed_wheel="/tmp/${wheel_name%-"${os_tag}".whl}.whl"
+        renamed_wheel="${WORK_DIR}/${wheel_name%-"${os_tag}".whl}.whl"
         mv "${download_path}" "${renamed_wheel}"
-        register_cleanup "${renamed_wheel}"
         if log "${UV_INSTALL_DIR}/uv" pip install "${renamed_wheel}" && wxpython_loads; then
             return 0
         fi
@@ -2187,7 +2235,7 @@ install_code_translator() {
     "${PSYCHOPY_DIR}/.venv/bin/python" -c "import metapensiero.pj.api" &>/dev/null && return 0
     log_message "INFO: Installing the Code component translator (metapensiero.pj) ..."
     # Same fork PsychoPy's own install prompt uses.
-    if ! uv_pip_install "git+https://gitlab.com/peircej/metapensiero.pj.git"; then
+    if ! uv_pip_install "${CODE_TRANSLATOR_URL}"; then
         log_message "WARNING: Installing the Code component translator failed; PsychoPy will offer to install it when a Code component is first opened."
     fi
 }
@@ -2197,10 +2245,8 @@ install_psychopy_studio() {
     local appimage_name download_url download_path
     appimage_name="PsychoPy_Studio_${STUDIO_VERSION}.AppImage"
     download_url=$(studio_appimage_url "${STUDIO_VERSION}")
-    download_path="/tmp/${appimage_name}"
+    download_path="${WORK_DIR}/${appimage_name}"
     STUDIO_APPIMAGE_PATH="${PSYCHOPY_DIR}/${appimage_name}"
-
-    register_cleanup "${download_path}"
 
     log_message "INFO: Downloading PsychoPy Studio ${STUDIO_VERSION} ..."
     if ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${download_url}" >/dev/null; then
@@ -2208,6 +2254,9 @@ install_psychopy_studio() {
     fi
     if ! log curl "${CURL_DOWNLOAD_OPTS[@]}" -L -o "${download_path}" "${download_url}"; then
         log_message "ERROR: Failed to download PsychoPy Studio from '${download_url}'."
+    fi
+    if ! verify_github_asset "${download_path}" psychopy/psychopy "${STUDIO_VERSION}" "${appimage_name}"; then
+        log_message "ERROR: The downloaded PsychoPy Studio AppImage does not match its published checksum."
     fi
 
     sudo_wrapper mv "${download_path}" "${STUDIO_APPIMAGE_PATH}"
@@ -2707,7 +2756,8 @@ create_start_psychopy_wrapper() {
             "    exit \"\${launch_status}\"" \
             "fi")
     elif uses_psychopy_app_module; then
-        launch_line="exec \"\${SCRIPT_DIR}/.venv/bin/python\" -m psychopy_app.psychopyApp \"\${PSYCHOPY_ARGS[@]}\""
+        # Like '-m psychopy_app.psychopyApp', but without putting the shared workspace first on sys.path, where any group member could shadow a module.
+        launch_line="exec \"\${SCRIPT_DIR}/.venv/bin/python\" -c 'import runpy, sys; sys.path.pop(0); runpy.run_module(\"psychopy_app.psychopyApp\", run_name=\"__main__\", alter_sys=True)' \"\${PSYCHOPY_ARGS[@]}\""
     else
         launch_line="exec \"\${SCRIPT_DIR}/.venv/bin/psychopy\" \"\${PSYCHOPY_ARGS[@]}\""
     fi
@@ -2896,7 +2946,7 @@ fi
 if \${UNINSTALL_ARG}; then
     # Move self to /tmp and re-exec if running from inside the install dir
     if [[ "\$(dirname "\$(readlink -f "\$0")")" == "${PSYCHOPY_DIR}" ]]; then
-        tmp_uninstaller="/tmp/psychopy_uninstaller_\$\$.sh"
+        tmp_uninstaller=\$(mktemp /tmp/psychopy_uninstaller.XXXXXX) || { echo 'Failed to create a temporary uninstaller in /tmp'; exit 1; }
         cp "\$0" "\${tmp_uninstaller}" || { echo 'Failed to copy uninstaller to /tmp'; exit 1; }
         chmod +x "\${tmp_uninstaller}" || { echo 'Failed to chmod uninstaller in /tmp'; exit 1; }
         exec "\${tmp_uninstaller}" "\$@"
@@ -2978,6 +3028,8 @@ main() {
         unset "${key}"
     done
     unset REQUIREMENTS_FILE
+    # Files this run creates are executed by other users, so they must not inherit a group-writable umask such as Ubuntu's 002.
+    umask 022
     PKG_MANAGER_PERMISSION=false
     PSYCHOPY_GIT_TAG=false
     TEMPORARY_SUDO_SETUP_DONE=false
@@ -2998,7 +3050,13 @@ main() {
         exit 1
     fi
 
-    tmp_log_file="/tmp/psychopy_linux_installer_$(date +%Y%m%d_%H%M%S).log"
+    # Unpredictable names, so other local users can't plant files or symlinks where the installer writes and executes.
+    if ! tmp_log_file=$(mktemp --suffix=.log "/tmp/psychopy_linux_installer_$(date +%Y%m%d_%H%M%S)_XXXXXX") ||
+        ! WORK_DIR=$(mktemp -d /tmp/psychopy_linux_installer.XXXXXX); then
+        echo "ERROR: Could not create temporary files in /tmp."
+        exit 1
+    fi
+    register_cleanup "${WORK_DIR}"
     LOG_FILE="${tmp_log_file}"
 
     check_connection
@@ -3025,6 +3083,10 @@ main() {
         process_arguments "${@}"
     fi
 
+    # The name becomes a directory under the install dir that a reinstall deletes, so it must not reach outside it.
+    if [[ "${VENV_NAME}" == *"/"* || "${VENV_NAME}" == "." || "${VENV_NAME}" == ".." ]]; then
+        log_message "ERROR: The virtual environment name '${VENV_NAME}' must be a plain folder name: no '/', and not '.' or '..'." nolog
+    fi
     if [[ "${VENV_NAME,,}" =~ ^(\.?python|\.?uv)$ ]]; then
         log_message "ERROR: The virtual environment name cannot be 'python', '.python', 'uv', or '.uv'. It is best to choose something unique to avoid conflicts." nolog
     fi
@@ -3231,7 +3293,7 @@ main() {
         # Install patched pypi-search if needed
         if check_pypi_search_dependency "${PSYCHOPY_VERSION}"; then
             log_message "INFO: Installing patched pypi-search dependency..."
-            uv_pip_install "git+https://github.com/wieluk/pypi-search"
+            uv_pip_install "${PYPI_SEARCH_URL}"
         fi
 
         # Install PsychoPy
@@ -3310,6 +3372,7 @@ main() {
     create_start_psychopy_wrapper
 
     set_shared_permissions "${PSYCHOPY_DIR}" recursive
+    set_shared_workspace_permissions
 
     log_message "NOTE: To start PsychoPy using the absolute path, run: '${PSYCHOPY_DIR}/start_psychopy'"
 
