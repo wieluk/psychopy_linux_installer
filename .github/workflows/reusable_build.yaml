@@ -29,10 +29,17 @@ jobs:
           - fedora:44
           - opensuse/leap:latest
           - archlinux:latest
+          # Rocky, Alma, RHEL and CentOS Stream of one major version share the wheel built on AlmaLinux.
+          - almalinux:9
+          - almalinux:10
         include:
           # Arch is rolling, so its wheel gets one fixed tag; the installer tries it on Arch and every Arch-based distro.
           - image: archlinux:latest
             os_tag: arch
+          - image: almalinux:9
+            os_tag: el-9
+          - image: almalinux:10
+            os_tag: el-10
       fail-fast: false
     permissions:
       contents: write
@@ -47,6 +54,10 @@ jobs:
           elif command -v dnf > /dev/null; then
             # RHEL-family minimal images ship curl-minimal, which conflicts with the full curl package.
             dnf install -y --allowerasing git tar ca-certificates curl jq
+            # RHEL rebuilds keep some build dependencies (and from EL 10 on WebKitGTK) in CRB and EPEL.
+            if grep -qE '^ID_LIKE=.*rhel' /etc/os-release; then
+              dnf install -y epel-release dnf-plugins-core && crb enable
+            fi
           elif command -v pacman > /dev/null; then
             pacman -Syu --noconfirm git tar ca-certificates curl jq
           elif command -v zypper > /dev/null; then

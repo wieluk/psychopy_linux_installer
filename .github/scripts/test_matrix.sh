@@ -12,7 +12,7 @@ mode="${1:-normal}"
 # The systems the release builds wheels for (reusable_build.yaml).
 ubuntu_vms=(ubuntu-26.04 ubuntu-24.04 ubuntu-22.04)
 container_images=(debian:stable fedora:latest archlinux:latest opensuse/leap:latest)
-[ "${mode}" = "quick" ] || container_images+=(debian:oldstable fedora:44)
+[ "${mode}" = "quick" ] || container_images+=(debian:oldstable fedora:44 almalinux:9 almalinux:10)
 
 # Python 3.10 is the installer's default, so it is what the release wheels are built for.
 psychopy_versions=(latest)
@@ -55,6 +55,8 @@ if [ "${mode}" = "normal" ]; then
     ubuntu+=("$(classic ubuntu-22.04 ubuntu-22.04 "" 3.8 2023.2.3)")
     ubuntu+=("$(classic ubuntu-22.04 ubuntu-22.04 "" 3.9 2024.1.4)")
     containers+=("$(classic debian:stable ubuntu-latest debian:stable 3.9 2024.1.4)")
+    # Rocky Linux gets no wheels of its own and must find the el-9 wheel built on AlmaLinux.
+    containers+=("$(classic rockylinux-9 ubuntu-latest rockylinux/rockylinux:9 3.10 latest)")
     # Linux Mint gets no wheels of its own and must find its Ubuntu base's.
     containers+=("$(classic linuxmint-22 ubuntu-latest ubuntu:24.04 3.10 latest "" linuxmint-22)")
 fi

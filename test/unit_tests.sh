@@ -587,6 +587,23 @@ assert_eq "non-Ubuntu distros have no fallback" "debian-12" "$(github_wheel_os_t
 # shellcheck disable=SC2034  # read by github_wheel_os_tags, sourced from the installer
 OS_VERSION="unknown" OS_ID="" OS_UBUNTU_BASE=""
 assert_eq "unknown OS yields no tags" "" "$(github_wheel_os_tags | xargs)"
+# shellcheck disable=SC2034  # read by github_wheel_os_tags, sourced from the installer
+OS_VERSION="almalinux-9" OS_ID="almalinux" OS_ID_LIKE="rhel centos fedora"
+assert_eq "AlmaLinux 9 falls back to the shared el-9 wheel" "almalinux-9 el-9" "$(github_wheel_os_tags | xargs)"
+OS_VERSION="rocky-10" OS_ID="rocky" OS_ID_LIKE="rhel centos fedora"
+assert_eq "Rocky Linux 10 falls back to the shared el-10 wheel" "rocky-10 el-10" "$(github_wheel_os_tags | xargs)"
+OS_VERSION="rhel-9" OS_ID="rhel" OS_ID_LIKE="fedora"
+assert_eq "RHEL itself uses the el wheel, not a Fedora one" "rhel-9 el-9" "$(github_wheel_os_tags | xargs)"
+OS_VERSION="centos-10" OS_ID="centos" OS_ID_LIKE="rhel fedora"
+assert_eq "CentOS Stream 10 falls back to the el-10 wheel" "centos-10 el-10" "$(github_wheel_os_tags | xargs)"
+OS_VERSION="nobara-44" OS_ID="nobara" OS_ID_LIKE="fedora"
+assert_eq "a Fedora-based distro falls back to the Fedora wheel of its version" "nobara-44 fedora-44" "$(github_wheel_os_tags | xargs)"
+OS_VERSION="fedora-45" OS_ID="fedora" OS_ID_LIKE=""
+assert_eq "Fedora itself is tried once" "fedora-45" "$(github_wheel_os_tags | xargs)"
+OS_VERSION="linuxmint-7" OS_ID="linuxmint" OS_ID_LIKE="debian" OS_DEBIAN_BASE="$(debian_release_from_codename trixie)"
+assert_eq "LMDE falls back to the Debian wheel of its base" "linuxmint-7 debian-13" "$(github_wheel_os_tags | xargs)"
+# shellcheck disable=SC2034  # reset so later sections see no Debian base
+OS_DEBIAN_BASE=""
 OS_ID_LIKE=""
 OS_VERSION="arch-20260927" OS_ID="arch" OS_UBUNTU_BASE=""
 assert_eq "Arch docker image falls back to the rolling arch wheel" "arch-20260927 arch" "$(github_wheel_os_tags | xargs)"

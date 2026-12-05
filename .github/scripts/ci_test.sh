@@ -33,8 +33,12 @@ package_manager() {
     exit 1
 }
 
-# Starts Xvfb on :99 for the rest of this script.
+# Starts Xvfb on :99 for the rest of this script; fails when the system has no Xvfb.
 start_display() {
+    if ! command -v Xvfb >/dev/null; then
+        echo "::notice::No Xvfb on this system; skipping the steps that need a display."
+        return 1
+    fi
     Xvfb :99 -screen 0 1024x768x24 &
     # shellcheck disable=SC2064  # the PID is meant to be fixed now
     trap "kill $! 2>/dev/null || true" EXIT
@@ -48,7 +52,15 @@ start_display() {
 setup() {
     case "$(package_manager)" in
     apt-get) ${SUDO} apt-get update -qq && ${SUDO} apt-get install -y sudo passwd xvfb alsa-utils ;;
-    dnf) ${SUDO} dnf install -y sudo passwd shadow-utils xorg-x11-server-Xvfb alsa-utils ;;
+    dnf)
+        # RHEL rebuilds as most lab machines run them: EPEL and CRB enabled (PortAudio, and from EL 10 on WebKitGTK, are only there).
+        if grep -qE '^ID_LIKE=.*rhel' /etc/os-release; then
+            ${SUDO} dnf install -y epel-release dnf-plugins-core && ${SUDO} crb enable
+        fi
+        ${SUDO} dnf install -y sudo shadow-utils alsa-utils
+        # EL 10 has no Xvfb; the GUI steps are skipped there.
+        ${SUDO} dnf install -y xorg-x11-server-Xvfb || echo "No Xvfb on this system"
+        ;;
     yum) ${SUDO} yum install -y sudo passwd shadow-utils xorg-x11-server-Xvfb alsa-utils ;;
     pacman) ${SUDO} pacman -Syu --noconfirm sudo shadow xorg-server-xvfb alsa-utils ;;
     zypper) ${SUDO} zypper --non-interactive install sudo shadow xorg-x11-server-Xvfb alsa-utils ;;
@@ -163,13 +175,13 @@ compare_requirements() {
 }
 
 run_pytest() {
-    start_display
+    start_display || return 0
     as_test_user "export DISPLAY=:99; cd ~/work && ${INSTALL}/.venv/bin/python -m pytest .github/psychopy_tests/pytest_installation.py -v --disable-warnings"
 }
 
 run_program() {
     local status=0
-    start_display
+    start_display || return 0
     as_test_user "export DISPLAY=:99; cd ~/work && ${INSTALL}/.venv/bin/python .github/psychopy_tests/test_program/test_program_lastrun.py" >/tmp/psychopy_program.log 2>&1 || status=$?
     cat /tmp/psychopy_program.log
     [ "${status}" -eq 0 ] && return 0

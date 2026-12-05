@@ -563,6 +563,17 @@ validate_user_list() {
     return 0
 }
 
+# Maps a Debian codename to its release number; derivatives such as LMDE report their base in DEBIAN_CODENAME.
+debian_release_from_codename() {
+    case "${1}" in
+    bullseye) echo "11" ;;
+    bookworm) echo "12" ;;
+    trixie) echo "13" ;;
+    forky) echo "14" ;;
+    *) echo "" ;;
+    esac
+}
+
 # Maps an Ubuntu codename to its release number; derivatives report their base in UBUNTU_CODENAME.
 ubuntu_release_from_codename() {
     case "${1}" in
@@ -944,9 +955,9 @@ check_script_update() {
 
 # Determines the operating system and its version.
 detect_os_version() {
-    local ID="" VERSION_ID="" ID_LIKE="" UBUNTU_CODENAME="" VERSION_CODENAME=""
+    local ID="" VERSION_ID="" ID_LIKE="" UBUNTU_CODENAME="" VERSION_CODENAME="" DEBIAN_CODENAME=""
     OS_VERSION="unknown" OS_VERSION_LINK="unknown" OS_VERSION_FULL="unknown"
-    OS_ID="" OS_ID_LIKE="" OS_CODENAME="" OS_UBUNTU_BASE=""
+    OS_ID="" OS_ID_LIKE="" OS_CODENAME="" OS_UBUNTU_BASE="" OS_DEBIAN_BASE=""
 
     # shellcheck disable=SC1091
     [ -f /etc/os-release ] && . /etc/os-release
@@ -962,6 +973,7 @@ detect_os_version() {
     OS_CODENAME="${UBUNTU_CODENAME:-${VERSION_CODENAME}}"
     OS_CODENAME="${OS_CODENAME,,}"
     OS_UBUNTU_BASE=$(ubuntu_release_from_codename "${OS_CODENAME}")
+    OS_DEBIAN_BASE=$(debian_release_from_codename "${DEBIAN_CODENAME,,}")
     OS_VERSION="${ID}-${VERSION_ID%%.*}"
     OS_VERSION_FULL="${ID}-${VERSION_ID}"
     if [ "${ID}" = "ubuntu" ]; then
@@ -1794,11 +1806,17 @@ install_wxpython_from_local_cache() {
 
 # Ubuntu derivatives get no wheels of their own but share their base's ABI.
 github_wheel_os_tags() {
+    local major="${OS_VERSION##*-}"
     [[ "${OS_VERSION}" != "unknown" ]] && echo "${OS_VERSION}"
     [ "${OS_ID}" != "ubuntu" ] && [ -n "${OS_UBUNTU_BASE}" ] && echo "ubuntu-${OS_UBUNTU_BASE%%.*}"
-    # Arch and its derivatives are rolling, so their release wheel is tagged plainly 'arch'.
+    [ "${OS_ID}" != "debian" ] && [ -n "${OS_DEBIAN_BASE}" ] && echo "debian-${OS_DEBIAN_BASE}"
     case " ${OS_ID} ${OS_ID_LIKE} " in
+    # Arch and its derivatives are rolling, so their release wheel is tagged plainly 'arch'.
     *" arch "*) echo "arch" ;;
+    # RHEL, Rocky, Alma and CentOS Stream of one major version share a wheel.
+    *" rhel "*) [ "${OS_VERSION}" != "unknown" ] && echo "el-${major}" ;;
+    # Fedora-based distributions (Nobara, Ultramarine) number their releases like Fedora.
+    *" fedora "*) [ "${OS_ID}" != "fedora" ] && [ "${OS_VERSION}" != "unknown" ] && echo "fedora-${major}" ;;
     esac
 }
 
@@ -2574,7 +2592,7 @@ create_start_psychopy_wrapper() {
 # SCRIPT ENTRY POINT
 # ===============================================================================
 main() {
-    local tmp_log_file python_url pip_extra_packages psychopy_spec installed_psychopy gui_module import_error major_minor available_versions
+    local tmp_log_file python_url pip_extra_packages epel_missing psychopy_spec installed_psychopy gui_module import_error major_minor available_versions
     # Exported variables, like PYTHON_VERSION in python Docker images, must not count as passed options.
     for key in "${!DEFAULT_OPTS[@]}"; do
         unset "${key}"
@@ -2714,9 +2732,15 @@ main() {
     else
         log_message "INFO: Installing PsychoPy dependencies. This might take a while ..."
         install_dependencies psychopy_deps
-        # RHEL and its rebuilds ship PortAudio (and on EL8 SDL2 and JACK) only in EPEL; psychtoolbox bundles its own PortAudio, so only the sounddevice backend is affected.
-        if [[ "${PKG_MANAGER}" == "dnf" || "${PKG_MANAGER}" == "yum" ]] && ! is_package_installed portaudio; then
-            log_message "NOTE: PortAudio isn't available from the enabled repositories, so PsychoPy's 'sounddevice' audio backend won't work. On RHEL, Rocky or Alma Linux, enable EPEL ('sudo dnf install epel-release') and re-run the installer to add it."
+        # RHEL and its rebuilds ship PortAudio, and from EL 10 on WebKitGTK, only in EPEL.
+        if [[ "${PKG_MANAGER}" == "dnf" || "${PKG_MANAGER}" == "yum" ]]; then
+            epel_missing=()
+            is_package_installed portaudio || epel_missing+=("PortAudio (PsychoPy's 'sounddevice' audio backend)")
+            is_package_installed webkit2gtk4.1 || is_package_installed webkit2gtk3 || epel_missing+=("WebKitGTK (wxPython's WebView for the Pavlovia login; without it the prebuilt wxPython can't be used and is built from source)")
+            if [ ${#epel_missing[@]} -gt 0 ]; then
+                epel_missing=("$(printf '%s and ' "${epel_missing[@]}")")
+                log_message "NOTE: Not available from the enabled repositories: ${epel_missing[0]% and }. On RHEL, Rocky or Alma Linux, enable EPEL ('sudo dnf install epel-release', and 'sudo crb enable') and re-run the installer to add them."
+            fi
         fi
 
         setup_uv

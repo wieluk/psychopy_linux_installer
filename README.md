@@ -38,6 +38,7 @@ The installer has been tested and confirmed to work on the following Linux distr
 - **Pop!_OS:** 22.04
 - **Debian:** 13, 12
 - **Fedora:** 45, 44
+- **AlmaLinux / Rocky Linux:** 10, 9 (RHEL and CentOS Stream use the same wheels)
 - **Linux Mint:** 22
 - **openSUSE Leap:** 16
 - **Arch Linux:** rolling (Arch-based distributions such as Manjaro use its wheels)
@@ -55,9 +56,12 @@ Every release includes a prebuilt wxPython wheel for the default Python version 
 | Debian 13, 12 | prebuilt | built from source | built from source |
 | Fedora 45, 44 | prebuilt | built from source | built from source |
 | openSUSE Leap 16 | prebuilt | built from source | built from source |
+| Rocky, AlmaLinux, RHEL, CentOS Stream 9 | prebuilt | built from source | built from source |
+| Rocky, AlmaLinux, RHEL, CentOS Stream 10 | prebuilt (needs EPEL for WebKitGTK) | built from source | built from source |
 | Arch Linux | prebuilt | built from source | built from source |
 | Ubuntu-based (Linux Mint, Pop!_OS, Zorin) | their Ubuntu base's wheel | built from source | like their Ubuntu base |
 | Arch-based (Manjaro, EndeavourOS, CachyOS) | the Arch wheel | built from source | built from source |
+| Fedora-based (Nobara, Ultramarine) and Debian-based (LMDE) | the Fedora or Debian wheel of their version | built from source | built from source |
 | Any other distribution | built from source | built from source | built from source |
 
 ## Usage
@@ -251,7 +255,7 @@ What an installation added is recorded in `.install_manifest` next to `start_psy
 - Ensure your package manager is working and not locked by another process.
 - If prebuilt wheels fail, use `--build-wxpython` to build from source.
 - Make sure `/tmp` has enough space when building wxPython.
-- On RHEL, Rocky or Alma Linux, PortAudio (needed by the `sounddevice` audio backend) is only in EPEL: run `sudo dnf install epel-release` and re-run the installer.
+- On RHEL, Rocky or Alma Linux, PortAudio (needed by the `sounddevice` audio backend) and, from version 10 on, WebKitGTK (needed by the prebuilt wxPython) are only in EPEL: run `sudo dnf install epel-release && sudo crb enable` and re-run the installer.
 - Review the log file (path shown in the terminal) for details on errors.
 - Before opening a new issue, search [existing GitHub issues](https://github.com/wieluk/psychopy_linux_installer/issues?q=is%3Aissue) to see if your problem is already reported or resolved.
 
