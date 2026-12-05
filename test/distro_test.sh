@@ -183,9 +183,7 @@ if [[ ! "${DISTROS[$choice]}" && "$choice" != "$all_choice" ]]; then
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
-    echo -e "${RED}Docker not found. You need to enable Docker-in-Docker or use host Docker.${NC}"
-    echo -e "${YELLOW}To enable host Docker access, add to your devcontainer.json:${NC}"
-    echo '  "mounts": ["source=/var/run/docker.sock,target=/var/run/docker.sock,type=bind"]'
+    echo -e "${RED}Docker not found. Install Docker, or inside a container mount the host's /var/run/docker.sock.${NC}"
     exit 1
 fi
 
