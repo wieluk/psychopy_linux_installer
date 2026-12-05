@@ -161,6 +161,8 @@ bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/la
 - Creates a virtual environment and installs wxPython (downloads prebuilt wheels, tries GitHub releases, or builds from source if needed), logging a warning for each fallback tier it has to skip past.
 - Upgrades pip and required Python packages, then installs the specified PsychoPy version.
 - Adds user to `psychopy` group and sets security limits.
+- Makes the installation readable by all users but writable only by the user who installed it. The `workspace` folder is shared: `psychopy` group members can add files there but not delete or replace each other's.
+- Verifies downloaded wxPython wheels, PsychoPy Studio AppImages and installer updates against the SHA-256 checksums GitHub publishes for them.
 - Generates a startup wrapper script (`start_psychopy`) with uninstaller (--unistall).
 - Optionally creates a desktop shortcut and a symbolic link in `/usr/local/bin/` or `~/local/bin`.
 - Logs all actions to a file (initially in `/tmp`, then moved to the install directory). Use `--log-level=debug` for detailed terminal output.
