@@ -1099,7 +1099,7 @@ list_installed_packages() {
     apt-get) dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1 == "ii" {print $2}' ;;
     yum | dnf | zypper) rpm -qa --queryformat '%{NAME}\n' 2>/dev/null ;;
     pacman) pacman -Qq 2>/dev/null ;;
-    esac | sort -u
+    esac | LC_ALL=C sort -u
 }
 
 # True when removing the given packages takes nothing outside the allowed list (first argument, space separated).
@@ -1209,7 +1209,8 @@ install_packages() {
         done
     fi
 
-    mapfile -t newly_installed < <(comm -13 <(echo "${installed_before}") <(list_installed_packages))
+    # Byte order for sort and comm alike: in other locales the two can disagree (seen with uutils coreutils on Ubuntu 26.04).
+    mapfile -t newly_installed < <(LC_ALL=C comm -13 <(echo "${installed_before}") <(list_installed_packages))
     for package in "${newly_installed[@]}"; do
         # Only packages asked for by name are recorded for removal: dependencies can be core packages such as systemd or PAM, whose removal breaks sudo.
         [[ " ${to_install[*]} " == *" ${package} "* ]] || continue
