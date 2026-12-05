@@ -29,6 +29,11 @@
       "matchDepNames": ["wxpython"],
       "separateMinorPatch": true,
       "labels": ["wxpython"]
+    },
+    {
+      "description": "uv releases almost every week; take its updates once a week",
+      "matchDepNames": ["astral-sh/uv"],
+      "schedule": ["before 6am on monday"]
     }
   ]
 }

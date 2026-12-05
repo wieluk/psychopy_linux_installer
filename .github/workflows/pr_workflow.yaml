@@ -7,6 +7,10 @@ on:
       - main
     paths:
       - psychopy_linux_installer
+      - .github/workflows/**
+      - .github/scripts/**
+      - .github/psychopy_tests/**
+      - test/**
   workflow_dispatch:
 
 jobs:
