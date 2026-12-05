@@ -181,7 +181,7 @@ bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/la
 - Sets up the PsychoPy installation directory at `${INSTALL_DIR}/PsychoPy-${PSYCHOPY_VERSION}-Python${PYTHON_VERSION}` (default: `/opt/psychopy`). You can customize this with `--install-dir` and `--venv-name`.
 - Creates a virtual environment and installs wxPython (downloads prebuilt wheels, tries GitHub releases, or builds from source if needed). Sources without a matching wheel are noted in the log file; the terminal only warns when all of them fail.
 - Upgrades pip and required Python packages, then installs the specified PsychoPy version. Compatibility limits for older PsychoPy versions (such as `numpy<2` or `pandas<2`) apply to every package install, so an extra package that needs a newer version fails with a clear message instead of breaking PsychoPy.
-- Adds user to `psychopy` group and sets security limits. This happens only after all options and versions have been checked, so a mistyped option leaves the system unchanged.
+- Adds user to `psychopy` group and sets security limits. This happens only after all options and versions have been checked, so a mistyped option leaves the system unchanged. The limits also go to the target users' running sessions, so PsychoPy can raise its priority, and doesn't show its "Additional configuration needed" dialog, without logging out first. On openSUSE, where no login session loads `pam_limits`, the installer installs `pam-extra` and `pam-config` and enables it with `pam-config -a --limits`, so the limits also apply after the next login.
 - Makes the installation readable by all users but writable only by the user who installed it. The `workspace` folder is shared: `psychopy` group members can add files there but not delete or replace each other's.
 - Verifies downloaded wxPython wheels, PsychoPy Studio AppImages, uv and installer updates against the SHA-256 checksums GitHub publishes for them.
 - Generates a startup wrapper script (`start_psychopy`) with uninstaller (`--uninstall`).
@@ -203,8 +203,6 @@ After installation, a desktop shortcut for the main PsychoPy application will be
 You can also launch PsychoPy directly using the absolute path:
 
 `${PSYCHOPY_DIR}/start_psychopy`
-
-Please reboot to apply security limits.
 
 **Note:**
 All commands, along with the installed versions and set paths, will be displayed at the end of the script.
@@ -233,7 +231,7 @@ You can do this in two ways:
 
 During uninstallation, you may be prompted to remove additional files and settings, such as:
 
-- `/etc/security/limits.d/99-psychopylimits.conf`
+- `/etc/security/limits.d/99-psychopylimits.conf` (on openSUSE this also disables `pam_limits` again if the installer enabled it; `pam-extra` and `pam-config` stay installed)
 - the `psychopy` group
 - user settings at `~/.psychopy3`
 - the `uv` binary and related data

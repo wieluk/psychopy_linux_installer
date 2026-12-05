@@ -60,6 +60,10 @@ PREFER_WHEEL_PACKAGES="cryptography,dukpy,ffpyplayer,gevent,greenlet,h5py,matplo
 CODE_TRANSLATOR_URL="git+https://gitlab.com/peircej/metapensiero.pj.git@4bdd1c0bfad67bc820b38faf3b22dacb87fc2a45"
 PYPI_SEARCH_URL="git+https://github.com/wieluk/pypi-search@d77a58ee219b042fb4dc53c8912f3742aa6b31bd"
 
+LIMITS_FILE="/etc/security/limits.d/99-psychopylimits.conf"
+# Written into LIMITS_FILE when the installer had to enable pam_limits, so the uninstaller disables it again. Must match start_psychopy.
+PAM_LIMITS_MARKER="# pam_limits enabled by psychopy_linux_installer (pam-config -a --limits)"
+
 # Shared curl retry/timeout options: small lookups vs. larger file downloads.
 CURL_RETRY_OPTS=(--retry 3 --retry-connrefused --retry-delay 2 --connect-timeout 10 --max-time 30)
 CURL_DOWNLOAD_OPTS=(--retry 3 --retry-connrefused --retry-delay 2 --connect-timeout 10 --max-time 300)
@@ -258,7 +262,7 @@ command_needs_root() {
     local arg path
     [ "${EUID}" -eq 0 ] && return 1
     case "${1}" in
-    "${PKG_MANAGER}" | groupadd | groupdel | usermod | runuser | mount) return 0 ;;
+    "${PKG_MANAGER}" | groupadd | groupdel | usermod | runuser | mount | pam-config) return 0 ;;
     esac
     for arg in "${@:2}"; do
         case "${arg}" in
@@ -270,6 +274,8 @@ command_needs_root() {
             [ -w "${path}" ] || return 0
             ;;
         *" /etc/"* | *" /usr/"* | *'"/etc/'* | *'"/usr/'*) return 0 ;;
+        # Raising a hard resource limit.
+        *"prlimit --pid"*) return 0 ;;
         esac
     done
     return 1
@@ -2038,18 +2044,18 @@ remove_user_settings() {
 
 # Sets up the 'psychopy' group, adds the user, and configures system limits.
 setup_psychopy_group_and_limits() {
-    local limits_file="/etc/security/limits.d/99-psychopylimits.conf" user
-    if [ -f "${limits_file}" ]; then
-        log_message "INFO: Limits file '${limits_file}' already exists. Skipping overwrite."
+    local user
+    if [ -f "${LIMITS_FILE}" ]; then
+        log_message "INFO: Limits file '${LIMITS_FILE}' already exists. Skipping overwrite."
     else
-        sudo_wrapper mkdir -p /etc/security/limits.d
-        if sudo_wrapper sh -c 'printf "%s\n" "@psychopy - nice -20" "@psychopy - rtprio 50" "@psychopy - memlock unlimited" > /etc/security/limits.d/99-psychopylimits.conf'; then
-            log_message "INFO: Limits file '${limits_file}' created."
-            log_message "NOTE: A system reboot is necessary to apply the security limits."
+        sudo_wrapper mkdir -p "$(dirname "${LIMITS_FILE}")"
+        if sudo_wrapper sh -c "printf '%s\n' '@psychopy - nice -20' '@psychopy - rtprio 50' '@psychopy - memlock unlimited' >\"${LIMITS_FILE}\""; then
+            log_message "INFO: Limits file '${LIMITS_FILE}' created."
         else
-            log_message "WARNING: Failed to create limits file '${limits_file}'. Please create it manually."
+            log_message "WARNING: Failed to create limits file '${LIMITS_FILE}'. Please create it manually."
         fi
     fi
+    enable_pam_limits
 
     if getent group psychopy >/dev/null; then
         log_message "INFO: Group 'psychopy' already exists."
@@ -2068,6 +2074,68 @@ setup_psychopy_group_and_limits() {
             log_message "INFO: User '${user}' added to 'psychopy' group."
         else
             log_message "WARNING: Failed to add user '${user}' to 'psychopy' group. Please add manually."
+        fi
+    done
+    raise_session_limits
+}
+
+# openSUSE ships pam_limits separately (pam-extra) and loads it in no login session, so the limits file would never apply there, not even after a reboot.
+enable_pam_limits() {
+    local session_file=/etc/pam.d/common-session
+    local -a cmd=()
+    [ "${PKG_MANAGER}" = zypper ] || return 0
+    [ -e "${session_file}" ] || session_file=/usr/lib/pam.d/common-session
+    grep -Eqs '^[[:space:]]*session[[:space:]].*pam_limits' "${session_file}" && return 0
+
+    # Not recorded for removal: PAM must not lose a module its configuration loads.
+    package_command cmd install && sudo_wrapper "${cmd[@]}" pam-config pam-extra
+    # A 'required' module PAM can't find would stop every login, so it is only added once it is there.
+    if compgen -G '/usr/lib*/security/pam_limits.so' >/dev/null && sudo_wrapper pam-config -a --limits; then
+        sudo_wrapper sh -c "printf '%s\n' '${PAM_LIMITS_MARKER}' >>\"${LIMITS_FILE}\""
+        log_message "INFO: Enabled pam_limits for login sessions, so '${LIMITS_FILE}' also applies after logging in again."
+    else
+        log_message "WARNING: Could not enable pam_limits, so '${LIMITS_FILE}' won't apply after the next login. Install 'pam-extra' and run 'sudo pam-config -a --limits'."
+    fi
+}
+
+# pam_limits applies the limits file only at login, and until then PsychoPy's rush() fails and it shows its Linux setup dialog.
+# Raises the limits of the target users' running processes instead (never lowers them); programs started from the session inherit them.
+raise_session_limits() {
+    local user uid
+    # Scans /proc rather than using pgrep, which minimal installs of Debian, Fedora and RHEL lack.
+    # shellcheck disable=SC2016
+    local script='
+        stat -c "%u %n" /proc/[0-9]* 2>/dev/null | while read -r owner dir; do
+            [ "${owner}" = "$1" ] || continue
+            pid="${dir#/proc/}" args=()
+            # A process can end at any point here; only one still running counts as a failure.
+            current=$(prlimit --pid "${pid}" --rtprio --nice --memlock --raw --noheadings --output=RESOURCE,SOFT,HARD 2>/dev/null) || { [ -d "${dir}" ] && exit 1; continue; }
+            while read -r resource soft hard; do
+                case "${resource}" in
+                RTPRIO) want=50 option=--rtprio ;;
+                NICE) want=40 option=--nice ;;
+                MEMLOCK) want=unlimited option=--memlock ;;
+                *) continue ;;
+                esac
+                # Each of soft and hard rises to the wanted value, unless it is already unlimited or higher.
+                new_soft="${soft}" new_hard="${hard}"
+                [ "${soft}" != unlimited ] && { [ "${want}" = unlimited ] || [ "${soft}" -lt "${want}" ]; } && new_soft="${want}"
+                [ "${hard}" != unlimited ] && { [ "${want}" = unlimited ] || [ "${hard}" -lt "${want}" ]; } && new_hard="${want}"
+                [ "${new_soft}:${new_hard}" != "${soft}:${hard}" ] && args+=("${option}=${new_soft}:${new_hard}")
+            done <<<"${current}"
+            if [ ${#args[@]} -gt 0 ] && ! prlimit --pid "${pid}" "${args[@]}" 2>/dev/null && [ -d "${dir}" ]; then
+                exit 1
+            fi
+        done'
+
+    for user in "${TARGET_USERS[@]}"; do
+        uid=$(id -u "${user}") || continue
+        # Users without a running session get the limits when they log in.
+        stat -c %u /proc/[0-9]* 2>/dev/null | grep -qx "${uid}" || continue
+        if sudo_wrapper bash -c "${script}" raise_session_limits "${uid}"; then
+            log_message "INFO: Applied the 'psychopy' group's limits to the running session of '${user}'; no need to log out."
+        else
+            log_message "NOTE: User '${user}' should log out and back in before starting PsychoPy, so the 'psychopy' group's limits apply."
         fi
     done
 }
@@ -2300,6 +2368,8 @@ PYTHON_INSTALL_DIR="${INSTALL_DIR}/.python"
 # Must match UNIVERSAL_PKG_FILE in the installer.
 UNIVERSAL_PKG_FILE="${INSTALL_DIR}/.pkgs_installed_psychopy_linux_installer.txt"
 LIMITS_FILE="/etc/security/limits.d/99-psychopylimits.conf"
+# Must match PAM_LIMITS_MARKER in the installer.
+PAM_LIMITS_MARKER="# pam_limits enabled by psychopy_linux_installer (pam-config -a --limits)"
 
 LAUNCHER=""
 STUDIO_APPIMAGE=""
@@ -2383,7 +2453,11 @@ remove_shared() {
         return 0
     fi
 
-    confirm "${mode}" "Remove ${LIMITS_FILE}?" && "${SUDO[@]}" rm -f "${LIMITS_FILE}"
+    if confirm "${mode}" "Remove ${LIMITS_FILE}?"; then
+        # Only where the installer enabled pam_limits for this file (openSUSE); pam-extra, which provides the module, stays.
+        grep -qxF "${PAM_LIMITS_MARKER}" "${LIMITS_FILE}" 2>/dev/null && "${SUDO[@]}" pam-config -d --limits && echo "Disabled pam_limits again, which the installer had enabled."
+        "${SUDO[@]}" rm -f "${LIMITS_FILE}"
+    fi
     if confirm "${mode}" "Remove the 'psychopy' group?"; then
         "${SUDO[@]}" groupdel psychopy || echo "Could not remove the 'psychopy' group (it may not exist or you lack permissions)."
     fi
