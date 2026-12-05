@@ -11,7 +11,7 @@
     ],
     "features": {
         "ghcr.io/lukewiwa/features/shellcheck:0": {},
-        "ghcr.io/devcontainers/features/python:1": {"version": "3.11"},
+        "ghcr.io/devcontainers/features/python:1": {"version": "3.15"},
         "ghcr.io/devcontainers/features/github-cli:1": {}
     },
     "remoteUser": "vscode",
