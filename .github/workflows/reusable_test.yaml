@@ -43,7 +43,7 @@ jobs:
       # -y alone doesn't guarantee non-interactive apt-get; some packages still prompt via debconf.
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Create test user, Xvfb and audio stack
         run: bash .github/scripts/ci_test.sh setup
@@ -126,7 +126,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Pretend to be Linux Mint 22
         if: ${{ matrix.os == 'linuxmint-22' }}
@@ -184,7 +184,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Create test user, Xvfb and audio stack
         run: bash .github/scripts/ci_test.sh setup
@@ -220,7 +220,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Create test user, Xvfb and audio stack
         run: bash .github/scripts/ci_test.sh setup
