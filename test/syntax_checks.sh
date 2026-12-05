@@ -54,6 +54,13 @@ print_header "Running ShellCheck" "$PARENT_DIR/psychopy_linux_installer"
 shellcheck -x "$PARENT_DIR/psychopy_linux_installer"
 report_result $? "ShellCheck analysis"
 
+# Run shellcheck on the CI scripts, which source the installer
+for script in "$PARENT_DIR"/.github/scripts/*.sh; do
+    print_header "Running ShellCheck" "$script"
+    shellcheck -x "$script"
+    report_result $? "ShellCheck analysis of $(basename "$script")"
+done
+
 # Run bashate
 print_header "Running Bashate" "$PARENT_DIR/psychopy_linux_installer"
 bashate "$PARENT_DIR/psychopy_linux_installer" --ignore E006

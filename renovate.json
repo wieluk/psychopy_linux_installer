@@ -1,16 +1,11 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended"],
-  "ignorePaths": [
-    "**/node_modules/**",
-    "**/test/**",
-    "**/tests/**",
-    ".github/psychopy_tests/**"
-  ],
+  "ignorePaths": [".github/psychopy_tests/**"],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "uv version the installer and the wheel builds download and verify",
+      "description": "uv version the installer downloads and verifies; the release wheel builds run the installer, so they follow it",
       "managerFilePatterns": ["/^psychopy_linux_installer$/"],
       "matchStrings": ["\\nUV_VERSION=\"(?<currentValue>[^\"]+)\""],
       "datasourceTemplate": "github-releases",

@@ -1,0 +1,211 @@
+#!/bin/bash
+# Steps of reusable_test.yaml. The installer runs as a non-root user with passwordless sudo, so its sudo handling is exercised
+# even in containers, which run as root. Installs go to /tmp_dir/psychopy.
+#
+# Usage: ci_test.sh COMMAND [ARGS...]
+#   setup                       create the test user and install Xvfb and a null ALSA device
+#   install INSTALLER_ARGS...   run the installer into /tmp_dir/psychopy
+#   show-log                    print the newest installer log
+#   verify VERSION              check the version via start_psychopy and PATH, and that wx imports
+#   verify-studio               check that the Studio wrapper and AppImage are executable
+#   compare-requirements FILE   report packages that differ from a requirements file
+#   pytest                      run the PsychoPy tests under Xvfb
+#   program                     run the test experiment under Xvfb
+#   uninstall                   uninstall and check that nothing is left behind
+#   cleanup                     remove /tmp_dir and the test user
+
+set -e
+TEST_USER=testpsychopyuser
+INSTALL="/tmp_dir/psychopy"
+SUDO=""
+[ "$(id -u)" != "0" ] && SUDO="sudo"
+
+as_test_user() {
+    ${SUDO} su - "${TEST_USER}" -c "$1"
+}
+
+package_manager() {
+    local pm
+    for pm in apt-get dnf yum pacman zypper; do
+        command -v "${pm}" >/dev/null && { echo "${pm}"; return; }
+    done
+    echo "Unsupported package manager" >&2
+    exit 1
+}
+
+# Starts Xvfb on :99 for the rest of this script.
+start_display() {
+    Xvfb :99 -screen 0 1024x768x24 &
+    # shellcheck disable=SC2064  # the PID is meant to be fixed now
+    trap "kill $! 2>/dev/null || true" EXIT
+    local i=0
+    while [ ! -e /tmp/.X11-unix/X99 ] && [ "${i}" -lt 20 ]; do
+        sleep 0.25
+        i=$((i + 1))
+    done
+}
+
+setup() {
+    case "$(package_manager)" in
+    apt-get) ${SUDO} apt-get update -qq && ${SUDO} apt-get install -y sudo passwd xvfb alsa-utils ;;
+    dnf) ${SUDO} dnf install -y sudo passwd shadow-utils xorg-x11-server-Xvfb alsa-utils ;;
+    yum) ${SUDO} yum install -y sudo passwd shadow-utils xorg-x11-server-Xvfb alsa-utils ;;
+    pacman) ${SUDO} pacman -Syu --noconfirm sudo shadow xorg-server-xvfb alsa-utils ;;
+    zypper) ${SUDO} zypper --non-interactive install sudo shadow xorg-x11-server-Xvfb alsa-utils ;;
+    esac
+
+    ${SUDO} useradd -m -s /bin/bash "${TEST_USER}"
+    # !requiretty: some distros (e.g. opensuse) default to requiring a tty for sudo even with NOPASSWD.
+    printf '%s\n' "${TEST_USER} ALL=(ALL) NOPASSWD:ALL" "Defaults:${TEST_USER} !requiretty" | ${SUDO} tee "/etc/sudoers.d/${TEST_USER}" >/dev/null
+    ${SUDO} chmod 0440 "/etc/sudoers.d/${TEST_USER}"
+    ${SUDO} mkdir -p "/home/${TEST_USER}/work"
+    ${SUDO} cp -r "${GITHUB_WORKSPACE}"/. "/home/${TEST_USER}/work/"
+    ${SUDO} chown -R "${TEST_USER}:${TEST_USER}" "/home/${TEST_USER}"
+    ${SUDO} chmod +x "/home/${TEST_USER}/work/psychopy_linux_installer"
+
+    # No /dev/snd in CI; a null-sink config lets PortAudio/ffpyplayer initialise without a real device.
+    ${SUDO} tee /etc/asound.conf >/dev/null <<'EOF'
+pcm.!default { type plug; slave.pcm "null"; }
+ctl.!default { type hw; card 0; }
+pcm.surround21 { type plug; slave.pcm "null"; }
+pcm.surround40 { type plug; slave.pcm "null"; }
+pcm.surround41 { type plug; slave.pcm "null"; }
+pcm.surround50 { type plug; slave.pcm "null"; }
+pcm.surround51 { type plug; slave.pcm "null"; }
+pcm.surround71 { type plug; slave.pcm "null"; }
+EOF
+}
+
+install() {
+    ${SUDO} rm -rf /tmp_dir
+    ${SUDO} mkdir /tmp_dir
+    ${SUDO} chown "${TEST_USER}:${TEST_USER}" /tmp_dir
+    as_test_user "cd ~/work && ./psychopy_linux_installer --install-dir=/tmp_dir --venv-name=psychopy -f --non-interactive $*"
+}
+
+show_log() {
+    local log_file
+    log_file=$(find /tmp /tmp_dir -name 'psychopy_linux_installer_*.log' -type f -print0 2>/dev/null | xargs -r -0 ls -t 2>/dev/null | head -n1)
+    if [ -n "${log_file}" ]; then
+        echo "=== Found installation log: ${log_file} ==="
+        cat "${log_file}"
+        echo "==== End of log ===="
+    else
+        echo "No installation logs found in either /tmp or /tmp_dir"
+    fi
+}
+
+verify() {
+    local version="$1"
+    [ "${version}" = "latest" ] && version=$(curl -s "https://pypi.org/pypi/psychopy/json" | jq -r .info.version)
+    if ! as_test_user "${INSTALL}/start_psychopy -v" | grep -qE "PsychoPy3, version ${version}"; then
+        echo "PsychoPy version check failed in venv. Expected version: ${version}"
+        exit 1
+    fi
+    if ! as_test_user "psychopy -v" | grep -qE "PsychoPy3, version ${version}"; then
+        echo "psychopy not found in PATH or wrong version. Expected version: ${version}"
+        exit 1
+    fi
+    # Neither -v nor pytest imports wx, so a missing runtime library would otherwise only break the GUI.
+    if ! as_test_user "${INSTALL}/.venv/bin/python -c 'import wx'"; then
+        echo "wxPython cannot be imported"
+        exit 1
+    fi
+}
+
+# Studio is a GUI app; "-v" launches it instead of printing a version, so only check that the wrapper and AppImage are executable.
+verify_studio() {
+    if ! as_test_user "[ -x ${INSTALL}/start_psychopy ] && find ${INSTALL} -maxdepth 1 -name 'PsychoPy_Studio_*.AppImage' -executable | grep -q ."; then
+        echo "PsychoPy Studio installation verification failed: wrapper or AppImage missing/not executable."
+        exit 1
+    fi
+}
+
+# Only reports: requirements the installer adjusts for Linux are expected to differ.
+compare_requirements() {
+    local line pkg req_ver installed_version differences_found=0
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="$(echo "${line}" | xargs)"
+        [[ -z "${line}" || "${line}" =~ ^# ]] && continue
+        req_ver=""
+        if [[ "${line}" == *"=="* ]]; then
+            pkg="${line%%==*}"
+            req_ver="${line#*==}"
+        elif [[ "${line}" == *" @ "* ]]; then
+            # PEP 440 direct references: "package @ file:///..." or "package @ https://..."
+            pkg="${line%% @ *}"
+        else
+            pkg="${line}"
+        fi
+        pkg="$(echo "${pkg}" | xargs | tr '[:upper:]' '[:lower:]')"
+        installed_version="$("${INSTALL}/.venv/bin/pip" show "${pkg}" 2>/dev/null | awk '/^Version:/ {print $2}' || true)"
+        if [[ -z "${installed_version}" ]]; then
+            echo "Missing: ${pkg} (required ${req_ver:-any version})"
+            differences_found=1
+        elif [[ -n "${req_ver}" && "${installed_version}" != "${req_ver}" ]]; then
+            echo "Version mismatch: ${pkg} (required ${req_ver}, installed ${installed_version})"
+            differences_found=1
+        fi
+    done <"$1"
+    [ "${differences_found}" -eq 0 ] && echo "All requirements match the installed environment."
+    return 0
+}
+
+run_pytest() {
+    start_display
+    as_test_user "export DISPLAY=:99; cd ~/work && ${INSTALL}/.venv/bin/python -m pytest .github/psychopy_tests/pytest_installation.py -v --disable-warnings"
+}
+
+run_program() {
+    local status=0
+    start_display
+    as_test_user "export DISPLAY=:99; cd ~/work && ${INSTALL}/.venv/bin/python .github/psychopy_tests/test_program/test_program_lastrun.py" >/tmp/psychopy_program.log 2>&1 || status=$?
+    cat /tmp/psychopy_program.log
+    [ "${status}" -eq 0 ] && return 0
+    # Tolerate only the known upstream MovieStim.unload() crash in PsychoPy 2026.2.2-2026.2.3; see psychopy/psychopy#7746.
+    if grep -q "MovieStim' object has no attribute '_freePlayer'" /tmp/psychopy_program.log; then
+        echo "::warning::Known upstream PsychoPy bug: MovieStim.unload() calls _freePlayer(), which exists only on MovieFileReader. Already fixed on upstream dev; drop this workaround once a release after 2026.2.3 ships."
+        return 0
+    fi
+    exit "${status}"
+}
+
+uninstall() {
+    local path fail=0
+    as_test_user "${INSTALL}/start_psychopy --uninstall --non-interactive=y"
+    sleep 5
+    for path in "/usr/local/bin/psychopy" "/home/${TEST_USER}/.local/bin/psychopy" \
+        "/usr/share/applications/psychopy.desktop" "/home/${TEST_USER}/.local/share/applications/psychopy.desktop" \
+        "/home/${TEST_USER}/Desktop/psychopy.desktop" "${INSTALL}"; do
+        if [ -e "${path}" ]; then
+            echo "FAIL: expected '${path}' to be removed by --uninstall, but it still exists"
+            fail=1
+        fi
+    done
+    [ "${fail}" -eq 0 ] || exit 1
+    echo "Uninstall cleanup verified: venv, PATH symlink, and desktop shortcuts were all removed."
+}
+
+cleanup() {
+    ${SUDO} rm -rf /tmp_dir
+    ${SUDO} userdel -r "${TEST_USER}" 2>/dev/null || true
+}
+
+command="${1:?Usage: $0 COMMAND [ARGS...]}"
+shift
+case "${command}" in
+setup) setup ;;
+install) install "$@" ;;
+show-log) show_log ;;
+verify) verify "$@" ;;
+verify-studio) verify_studio ;;
+compare-requirements) compare_requirements "$@" ;;
+pytest) run_pytest ;;
+program) run_program ;;
+uninstall) uninstall ;;
+cleanup) cleanup ;;
+*)
+    echo "Unknown command '${command}'" >&2
+    exit 1
+    ;;
+esac
