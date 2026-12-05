@@ -180,7 +180,7 @@ jobs:
   test-studio:
     name: Test explicit --studio install
     if: ${{ inputs.test-mode != 'build' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
@@ -210,7 +210,7 @@ jobs:
   run-installer-with-requirements-txt:
     name: Run installer with requirements file
     if: ${{ inputs.test-mode != 'build' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       matrix:
         req_file:
