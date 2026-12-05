@@ -110,12 +110,12 @@ Run the installer directly without saving it to disk:
 |--------|-------------|---------|
 | `--psychopy-version=VERSION` | Specify the PsychoPy version to install (e.g. `2024.2.4`, `latest`, or `git`). | `latest` |
 | `--psychopy-app-version=VERSION` | Specify the PsychoPy App (classic GUI) version. Only used from PsychoPy `2026.2.0` onward, where the GUI lives in the separate `psychopy_app` package. Versioned independently from `--psychopy-version` since `psychopy-app` releases lag behind `psychopy` on PyPI. | `latest` |
-| `--python-version=[3.8.x\|3.9.x\|3.10.x]` | Choose the Python version for the PsychoPy environment. Patch version is optional. | `3.10` |
-| `--wxpython-version=VERSION` | Specify the wxPython version to install (e.g. `4.3.1`).<br>Python 3.8/3.9 installs default to `4.2.1`, the newest version with prebuilt wheels for them. | `4.3.1` |
+| `--python-version=[3.8.x\|3.9.x\|3.10.x\|3.11.x]` | Choose the Python version for the PsychoPy environment. Patch version is optional.<br>Python 3.11 needs PsychoPy `2025.2.0` or newer; the installer checks each PsychoPy version's supported range on PyPI before installing. | `3.10` |
+| `--wxpython-version=VERSION` | Specify the wxPython version to install (e.g. `4.3.2`).<br>Python 3.8/3.9 installs default to `4.2.1`, the newest version with prebuilt wheels for them. | `4.3.2` |
 | `--build-wxpython` | Force building wxPython from source instead of downloading prebuilt wheels,<br>even if wheels are available. | *false* |
 | `--wxpython-wheel-index=URL` | Provide a custom URL for wxPython wheels. Useful for rolling distributions (e.g., Arch) <br> or distributions that can use wheels built for another compatible system (e.g., Ubuntu-based).<br>Example:<br> `--wxpython-wheel-index=`<br>`https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/` | *(none)* |
 | `--install-dir=DIR` | Set the installation directory for PsychoPy. | `/opt/psychopy` |
-| `--target-users=USER1,USER2,...\|*` | Comma-separated users to install for, or '*' for all real users.<br>Adds users to psychopy group and creates symlink/shortcuts | *current user* |
+| `--target-users=USER1,USER2,...\|*` | Comma-separated users to install for, or '*' for all real users.<br>Adds users to psychopy group and creates symlink/shortcuts | *current user* (the user who ran `sudo` when run through `sudo`) |
 | `--venv-name=NAME` | Set a custom name for the virtual environment folder. | `PsychoPy-${PSYCHOPY_VERSION}-Python${PYTHON_VERSION}` |
 | `--additional-packages=PKG,PKG,…` | List extra pip packages to install (comma-separated, supports `package==version`).<br>Example:<br>`--additional-packages=psychopy_bids,seedir,psychopy-crs==0.0.2` | *(none)* |
 | `--requirements-file=FILE` | Install all pip packages listed in the given requirements file into the PsychoPy environment. | (none) |
@@ -137,6 +137,7 @@ Run the installer directly without saving it to disk:
 
 **Note:**
 
+- Running with sudo: run the installer as your normal user; it asks for `sudo` only for the steps that need it. Run through `sudo`, it installs for the user who ran `sudo` instead of root, but the installation then belongs to root.
 - Non-Admin Installation: The `--sudo-mode=continue --install-dir=~/psychopy` option enables non-admin users to upgrade or reinstall if the packages are already installed. This option assumes an administrator has previously run the installation.
 - Version Selection: The `--psychopy-version` and `--wxpython-version` options accept specific versions from [PyPI](https://pypi.org), as well as `latest` or `git`. Note that `git` versions may be unstable and are generally not recommended.
 - If requirements.txt contains relative paths to wheel files, the wheels folder must be in the same directory as requirements.txt.
@@ -156,13 +157,13 @@ bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/la
 
 - Detects your Linux distribution and package manager (supports apt, yum, dnf, pacman, and zypper).
 - Installs the runtime libraries PsychoPy needs. Compilers and headers are only installed when a package has no prebuilt wheel for your system and must be built from source.
-- Installs [uv](https://docs.astral.sh/uv/) (a fast Python package manager) and uses it to install the specified Python version (3.8, 3.9, or 3.10).
+- Installs a pinned version of [uv](https://docs.astral.sh/uv/) (a fast Python package manager) and uses it to install the specified Python version (3.8 to 3.11). The environment always uses the Python that uv installs, never the system's Python, so distribution updates can't change it.
 - Sets up the PsychoPy installation directory at `${INSTALL_DIR}/PsychoPy-${PSYCHOPY_VERSION}-Python${PYTHON_VERSION}` (default: `/opt/psychopy`). You can customize this with `--install-dir` and `--venv-name`.
 - Creates a virtual environment and installs wxPython (downloads prebuilt wheels, tries GitHub releases, or builds from source if needed). Sources without a matching wheel are noted in the log file; the terminal only warns when all of them fail.
-- Upgrades pip and required Python packages, then installs the specified PsychoPy version.
-- Adds user to `psychopy` group and sets security limits.
+- Upgrades pip and required Python packages, then installs the specified PsychoPy version. Compatibility limits for older PsychoPy versions (such as `numpy<2` or `pandas<2`) apply to every package install, so an extra package that needs a newer version fails with a clear message instead of breaking PsychoPy.
+- Adds user to `psychopy` group and sets security limits. This happens only after all options and versions have been checked, so a mistyped option leaves the system unchanged.
 - Makes the installation readable by all users but writable only by the user who installed it. The `workspace` folder is shared: `psychopy` group members can add files there but not delete or replace each other's.
-- Verifies downloaded wxPython wheels, PsychoPy Studio AppImages and installer updates against the SHA-256 checksums GitHub publishes for them.
+- Verifies downloaded wxPython wheels, PsychoPy Studio AppImages, uv and installer updates against the SHA-256 checksums GitHub publishes for them.
 - Generates a startup wrapper script (`start_psychopy`) with uninstaller (`--uninstall`).
 - Optionally creates a desktop shortcut and a symbolic link in `/usr/local/bin/` or `~/local/bin`.
 - Logs all actions to a file (initially in `/tmp`, then moved to the install directory). Use `--log-level=debug` for detailed terminal output.
@@ -219,11 +220,15 @@ During uninstallation, you may be prompted to remove additional files and settin
 - python versions installed by `uv`
 - system packages that psychopy_linux_installer added (including their dependencies)
 
-Only packages that were not installed before are offered for removal. Packages that other software has come to depend on since are kept, and nothing is removed while other PsychoPy installations remain in the same install directory.
+Only packages that were not installed before are offered for removal. Packages that other software has come to depend on since are kept.
 
-If you have other PsychoPy environments installed on your system, it is recommended to answer **"n"** to these prompts to avoid affecting other installations.
+While other PsychoPy installations remain in the same install directory, none of the above is offered: they share `uv`, its Python, the group, the limits file, user settings and the system packages. Only the installation itself, its shortcuts and its command are removed. The last installation to be uninstalled takes the shared files with it. This also applies to `--non-interactive=y`.
 
-**Note:** `--studio` installs have no Python, `uv`, group, or `~/.psychopy3` settings to clean up, so they skip those prompts. They are instead prompted to remove PsychoPy Studio's own settings at `~/.config/psychopy4`.
+Shortcuts and commands are only removed while they still start this installation, so a newer installation that reused the same name keeps its own.
+
+What an installation added is recorded in `.install_manifest` next to `start_psychopy`. The uninstaller only reads this file, never runs it, and refuses to delete a directory that has no manifest.
+
+**Note:** `--studio` installs have no Python, `uv`, or `~/.psychopy3` settings to clean up, so they skip those prompts. They are instead prompted to remove PsychoPy Studio's own settings at `~/.config/psychopy4`.
 
 ## Troubleshooting
 

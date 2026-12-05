@@ -28,8 +28,8 @@ jobs:
           - ubuntu-22
         python_version: ${{ (inputs.test-mode == 'quick' || inputs.test-mode == 'build') && fromJson('["3.10"]') || fromJson('["3.8", "3.9", "3.10"]') }}
         psychopy_version: ${{ (inputs.test-mode == 'quick' || inputs.test-mode == 'build') && fromJson('["latest"]') || fromJson('["latest", "2024.1.4", "2023.2.3"]') }}
-        # Normal mode also covers 2026.1.x and a pinned psychopy_app release.
-        include: ${{ inputs.test-mode == 'normal' && fromJson('[{"os":"ubuntu-26","runs_on":"ubuntu-26.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04"},{"os":"ubuntu-22","runs_on":"ubuntu-22.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04","python_version":"3.10","psychopy_version":"2026.1.3"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04","python_version":"3.10","psychopy_version":"2026.2.0","psychopy_app_version":"2026.2.0"}]') || fromJson('[{"os":"ubuntu-26","runs_on":"ubuntu-26.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04"},{"os":"ubuntu-22","runs_on":"ubuntu-22.04"}]') }}
+        # Normal mode also covers 2026.1.x, a pinned psychopy_app release and Python 3.11 (PsychoPy 2025.2 and newer).
+        include: ${{ inputs.test-mode == 'normal' && fromJson('[{"os":"ubuntu-26","runs_on":"ubuntu-26.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04"},{"os":"ubuntu-22","runs_on":"ubuntu-22.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04","python_version":"3.10","psychopy_version":"2026.1.3"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04","python_version":"3.10","psychopy_version":"2026.2.0","psychopy_app_version":"2026.2.0"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04","python_version":"3.11","psychopy_version":"latest"}]') || fromJson('[{"os":"ubuntu-26","runs_on":"ubuntu-26.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04"},{"os":"ubuntu-22","runs_on":"ubuntu-22.04"}]') }}
         exclude:
           # "latest" (2026.2.x) requires Python >=3.10; older Python is an error by design (see check_pypi_python_compatibility in the installer).
           - python_version: "3.8"

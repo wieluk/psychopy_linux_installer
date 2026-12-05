@@ -13,15 +13,20 @@ SCRIPT_VERSION="3.1.0"
 
 # Define default values
 CURRENT_USER="$(id -un)"
+# Under 'sudo ./psychopy_linux_installer' the person installing is SUDO_USER, not root, whose desktop and group membership nobody uses.
+DEFAULT_TARGET_USER="${CURRENT_USER}"
+if [ "${EUID}" -eq 0 ] && [ -n "${SUDO_USER}" ] && [ "${SUDO_USER}" != "root" ] && getent passwd "${SUDO_USER}" >/dev/null 2>&1; then
+    DEFAULT_TARGET_USER="${SUDO_USER}"
+fi
 declare -A DEFAULT_OPTS=(
     [PSYCHOPY_VERSION]="latest"
     [PSYCHOPY_APP_VERSION]="latest"
     [PYTHON_VERSION]="3.10"
-    [WXPYTHON_VERSION]="4.3.1"
+    [WXPYTHON_VERSION]="4.3.2"
     [WXPYTHON_WHEEL_INDEX]=""
     [BUILD_WXPYTHON]=false
     [INSTALL_DIR]="/opt/psychopy"
-    [TARGET_USERS]="${CURRENT_USER}"
+    [TARGET_USERS]="${DEFAULT_TARGET_USER}"
     [VENV_NAME]=""
     [ADDITIONAL_PACKAGES]=""
     [SUDO_MODE]="ask"
@@ -40,6 +45,12 @@ declare -A DEFAULT_OPTS=(
 
 # Newest wxPython with prebuilt cp38 and cp39 wheels on extras.wxpython.org.
 WXPYTHON_LEGACY_VERSION="4.2.1"
+
+# Newest Python minor version the installer is tested with; whether a given PsychoPy release supports it is checked against PyPI.
+PYTHON_MAX_TESTED_MINOR=11
+
+# uv is pinned so every install resolves the same way, and its download is checked against the release checksum.
+UV_VERSION="0.13.13"
 
 CLASSIC_ONLY_OPTS=(PSYCHOPY_VERSION PSYCHOPY_APP_VERSION PYTHON_VERSION WXPYTHON_VERSION WXPYTHON_WHEEL_INDEX BUILD_WXPYTHON ADDITIONAL_PACKAGES NO_FONTS REMOVE_PSYCHOPY_SETTINGS)
 STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
@@ -107,6 +118,11 @@ cleanup() {
             log_message "INFO: Clearing pip cache in virtual environment"
             log "${PSYCHOPY_DIR}/.venv/bin/python" -m pip cache purge
         fi
+    fi
+
+    remove_legacy_sudo_timeout
+    if [ -n "${SUDO_KEEPALIVE_PID}" ]; then
+        kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null
     fi
 }
 trap cleanup EXIT
@@ -273,30 +289,62 @@ command_needs_root() {
 
 # A NOPASSWD rule doesn't stop 'sudo -v' from asking for a password when another rule needs one, so try without a prompt first.
 sudo_prime() {
-    sudo -n true 2>/dev/null || sudo -v
+    { sudo -n true 2>/dev/null || sudo -v; } && start_sudo_keepalive
 }
+
+# Renews the sudo session every minute with 'sudo -n true', so a long wxPython build never asks for the password again; the sudo policy stays untouched.
+start_sudo_keepalive() {
+    [ -n "${SUDO_KEEPALIVE_PID}" ] && kill -0 "${SUDO_KEEPALIVE_PID}" 2>/dev/null && return 0
+    (
+        # Pause with the read builtin, since a full system upgrade can replace /usr/bin/sleep while this loop runs.
+        exec {pause_fd}<> <(:)
+        # $$ stays the installer's own PID in subshells, so the loop ends with the installer even if it is killed.
+        while kill -0 "$$" 2>/dev/null; do
+            sudo -n true
+            read -rt 60 -u "${pause_fd}" || true
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    SUDO_KEEPALIVE_PID=$!
+}
+
+# Earlier installer versions widened the sudo timeout for everyone with this file, which stayed behind when a run was killed.
+remove_legacy_sudo_timeout() {
+    local legacy="/etc/sudoers.d/temporary_timeout" content
+    local -a as_root=()
+    if [ "${EUID}" -ne 0 ]; then
+        # Only with a live sudo session: cleanup must never ask for a password.
+        [ -n "${SUDO_KEEPALIVE_PID}" ] || return 0
+        as_root=(sudo -n)
+    fi
+    content=$("${as_root[@]}" cat "${legacy}" 2>/dev/null) || return 0
+    # Only the exact file the installer wrote, never an admin's own file of the same name.
+    [ "${content}" = "Defaults timestamp_timeout=300" ] && "${as_root[@]}" rm -f "${legacy}"
+    return 0
+}
+
+# Only what root's commands need from this environment: apt's frontend setting and the proxy settings.
+SUDO_PRESERVED_ENV="DEBIAN_FRONTEND,http_proxy,https_proxy,ftp_proxy,no_proxy,all_proxy,HTTP_PROXY,HTTPS_PROXY,FTP_PROXY,NO_PROXY,ALL_PROXY"
 
 # Runs a command as root; root itself, as in containers, may have no sudo installed.
 run_as_root() {
     if [ "${EUID}" -eq 0 ]; then
         log "${@}"
-    else
-        sudo_prime
-        log sudo -E "${@}"
-    fi
-}
-
-# Raises the sudo timestamp timeout so 'auto' mode doesn't re-prompt for a password repeatedly.
-setup_temporary_sudo_timeout() {
-    if [ "${TEMPORARY_SUDO_SETUP_DONE}" = true ]; then
         return
     fi
-    TEMP_SUDOERS="/etc/sudoers.d/temporary_timeout"
-    register_cleanup "${TEMP_SUDOERS}"
-    TEMPORARY_SUDO_SETUP_DONE=true
-    log_message "INFO: Temporary sudo timeout set to 300 minutes (configured in '${TEMP_SUDOERS}')."
-    sudo_wrapper sh -c "printf '%s\n' 'Defaults timestamp_timeout=300' > ${TEMP_SUDOERS}"
-    sudo_wrapper chmod 440 ${TEMP_SUDOERS}
+    sudo_prime
+    # sudoers that allow only specific commands refuse to keep any environment; plain sudo still works there.
+    if [ -z "${SUDO_CAN_PRESERVE_ENV}" ]; then
+        if sudo -n --preserve-env="${SUDO_PRESERVED_ENV}" true 2>/dev/null; then
+            SUDO_CAN_PRESERVE_ENV=true
+        else
+            SUDO_CAN_PRESERVE_ENV=false
+        fi
+    fi
+    if [ "${SUDO_CAN_PRESERVE_ENV}" = true ]; then
+        log sudo --preserve-env="${SUDO_PRESERVED_ENV}" "${@}"
+    else
+        log sudo "${@}"
+    fi
 }
 
 # Reacts to a command that needs sudo, according to the current --sudo-mode. The first argument says why.
@@ -334,7 +382,6 @@ handle_sudo_request() {
         "Automatically use sudo")
             SUDO_MODE=auto
             sudo_prime
-            setup_temporary_sudo_timeout
             log log_message "INFO: Running '${command[*]}' with sudo (sudo-mode set to auto) ..."
             run_as_root "${command[@]}"
             ;;
@@ -346,7 +393,6 @@ handle_sudo_request() {
         ;;
     auto)
         sudo_prime
-        setup_temporary_sudo_timeout
         if ${is_pkg_manager_command}; then
             PKG_MANAGER_PERMISSION=true
         fi
@@ -440,7 +486,7 @@ show_help() {
             "Options:" \
             "  --psychopy-version=VERSION                   Set PsychoPy version (default: ${DEFAULT_OPTS[PSYCHOPY_VERSION]})" \
             "  --psychopy-app-version=VERSION               Set PsychoPy App (GUI) version, used from 2026.2.0 onward (default: ${DEFAULT_OPTS[PSYCHOPY_APP_VERSION]})" \
-            "  --python-version=3.8.x|3.9.x|3.10.x          Set Python version (default: ${DEFAULT_OPTS[PYTHON_VERSION]})" \
+            "  --python-version=3.8.x|3.9.x|3.10.x|3.11.x   Set Python version (default: ${DEFAULT_OPTS[PYTHON_VERSION]})" \
             "  --wxpython-version=VERSION                   Set wxPython version (default: ${DEFAULT_OPTS[WXPYTHON_VERSION]})" \
             "  --build-wxpython                             Build wxPython from source" \
             "  --wxpython-wheel-index=URL                   Custom wxPython wheel index" \
@@ -489,8 +535,8 @@ process_arguments() {
                 minor="${BASH_REMATCH[1]}"
                 if ((minor < 8)); then
                     log_message "ERROR: Unsupported Python version '${PYTHON_VERSION}'. Please use Python >= 3.8" nolog
-                elif ((minor > 10)); then
-                    log_message "WARNING: Unsupported Python version '${PYTHON_VERSION}'. Supported major versions: '3.8', '3.9', or '3.10'." nolog
+                elif ((minor > PYTHON_MAX_TESTED_MINOR)); then
+                    log_message "WARNING: Python version '${PYTHON_VERSION}' is untested. Tested versions: 3.8 to 3.${PYTHON_MAX_TESTED_MINOR}." nolog
                 fi
             else
                 log_message "ERROR: Python version '${PYTHON_VERSION}' is not in the expected format (3.x or 3.x.x)." nolog
@@ -575,16 +621,6 @@ process_arguments() {
             if [[ "${LOG_LEVEL}" != "debug" && "${LOG_LEVEL}" != "info" && "${LOG_LEVEL}" != "warning" && "${LOG_LEVEL}" != "error" ]]; then
                 log_message "ERROR: Invalid value for --log-level. Valid options are 'debug', 'info', 'warning', or 'error'." nolog
             fi
-            ;;
-        --version)
-            trap - EXIT
-            echo "${SCRIPT_VERSION}"
-            exit 0
-            ;;
-        -h | --help)
-            trap - EXIT
-            show_help
-            exit 0
             ;;
         *)
             show_help
@@ -866,14 +902,12 @@ show_gui() {
     if [ "${STUDIO}" = false ] && [[ "${checklist_result}" == *"Python version"* ]]; then
         patch_versions=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://www.python.org/ftp/python/" |
             grep -oP '(?<=href=")[^/]+(?=/")' |
-            grep -E '^(3\.(8|9|10)\.)' | sort -Vr)
+            grep -E '^(3\.(8|9|10|11)\.)' | sort -Vr)
 
-        python_versions=(TRUE "3.10" FALSE "3.9" FALSE "3.8")
+        python_versions=(TRUE "3.10" FALSE "3.11" FALSE "3.9" FALSE "3.8")
         if [ -n "${patch_versions}" ]; then
             for ver in ${patch_versions}; do
-                if [[ "${ver}" != "3.10" && "${ver}" != "3.9" && "${ver}" != "3.8" ]]; then
-                    python_versions+=(FALSE "${ver}")
-                fi
+                python_versions+=(FALSE "${ver}")
             done
         fi
 
@@ -936,7 +970,7 @@ show_gui() {
         mapfile -t all_users < <(get_real_users)
         checklist_items=()
         for username in "${all_users[@]}"; do
-            if [[ "${username}" == "${CURRENT_USER}" ]]; then
+            if [[ "${username}" == "${DEFAULT_OPTS[TARGET_USERS]}" ]]; then
                 checklist_items+=(TRUE  "${username}")
             else
                 checklist_items+=(FALSE "${username}")
@@ -1977,6 +2011,28 @@ uv_pip_install() {
     log "${UV_INSTALL_DIR}/uv" pip install "${@}"
 }
 
+# Writes compatibility pins to a constraints file every later 'uv pip install' obeys, so a conflicting package fails instead of breaking PsychoPy.
+write_pip_constraints() {
+    local constraints_file="${WORK_DIR}/constraints.txt"
+    local -a pins=()
+    # setuptools 82 dropped pkg_resources, which PsychoPy before 2024.2 and older plugins still import.
+    pins+=("setuptools<82")
+    if is_version_greater "2024.2.0" "${PSYCHOPY_VERSION}" || [[ "${PYTHON_VERSION}" =~ ^3\.9(\.|$) ]]; then
+        pins+=("numpy<2")
+    fi
+    # PsychoPy before 2023.1 saves trial data with DataFrame.append, which pandas 2 removed.
+    if is_version_greater "2023.1.0" "${PSYCHOPY_VERSION}"; then
+        pins+=("pandas<2")
+    fi
+    # Newer ffpyplayer has no Python 3.8 wheel and would be built from source.
+    if [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) ]]; then
+        pins+=("ffpyplayer==4.5.2")
+    fi
+    printf '%s\n' "${pins[@]}" >"${constraints_file}"
+    export UV_CONSTRAINT="${constraints_file}"
+    log_message "INFO: Pinning for compatibility: ${pins[*]}"
+}
+
 # Installs pip packages using uv, with a fallback to individual installations if batch fails.
 install_pip_packages_with_fallback() {
     local packages_csv="$1"
@@ -2091,6 +2147,14 @@ check_python_env() {
     if [[ "${py_version}" != "${PYTHON_VERSION}"* ]]; then
         log_message "ERROR: '${python_cmd}' version ${py_version} does not match required ${PYTHON_VERSION}."
     fi
+    # The venv must sit on the Python uv installed in PYTHON_INSTALL_DIR, never on a system interpreter.
+    local venv_home python_dir_real
+    venv_home=$(sed -n 's/^home *= *//p' "$(dirname "$(dirname "${python_cmd}")")/pyvenv.cfg" 2>/dev/null)
+    # Compare resolved paths, since the install directory may be reached through a symlink.
+    python_dir_real=$(readlink -f "${PYTHON_INSTALL_DIR}")
+    if [[ "$(readlink -f "${venv_home}")" != "${python_dir_real}/"* ]]; then
+        log_message "ERROR: The virtual environment uses the Python at '${venv_home}' instead of one installed by uv in '${PYTHON_INSTALL_DIR}'."
+    fi
 }
 
 # Sets up the uv environment, ensuring it is installed and configured correctly.
@@ -2098,7 +2162,6 @@ setup_uv() {
     # Set up uv environment
     UV_INSTALL_DIR="${INSTALL_DIR}/.uv"
     PYTHON_INSTALL_DIR="${INSTALL_DIR}/.python"
-    export UV_UNMANAGED_INSTALL="${UV_INSTALL_DIR}"
     export UV_CACHE_DIR="${UV_INSTALL_DIR}/cache"
     export UV_PYTHON_INSTALL_DIR="${PYTHON_INSTALL_DIR}"
     export UV_PYTHON_BIN_DIR="${PYTHON_INSTALL_DIR}/bin"
@@ -2112,27 +2175,71 @@ setup_uv() {
     sudo_wrapper mkdir -p "${PYTHON_INSTALL_DIR}"
     set_shared_permissions "${PYTHON_INSTALL_DIR}" recursive
 
-    # Check if 'uv' is already installed
-    if command -v "${UV_INSTALL_DIR}/uv" >/dev/null 2>&1; then
-        log_message "INFO: 'uv' is already installed."
+    local installed_version
+    installed_version=$("${UV_INSTALL_DIR}/uv" --version 2>/dev/null | awk '{print $2}')
+    if [ "${installed_version}" = "${UV_VERSION}" ]; then
+        log_message "INFO: 'uv' ${UV_VERSION} is already installed."
         return 0
     fi
-    log_message "INFO: 'uv' not found. Installing via official installer script ..."
-    if log curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${WORK_DIR}/uv-install.sh" https://astral.sh/uv/install.sh; then
-        if log sh "${WORK_DIR}/uv-install.sh"; then
-            rm -f "${WORK_DIR}/uv-install.sh"
-            if command -v "${UV_INSTALL_DIR}/uv" >/dev/null 2>&1; then
-                set_shared_permissions "${UV_INSTALL_DIR}" recursive
-                log_message "INFO: 'uv' installed successfully at '${UV_INSTALL_DIR}'."
-                return 0
-            fi
-        else
-            rm -f "${WORK_DIR}/uv-install.sh"
-            log_message "ERROR: install script failed."
-        fi
+    if [ -n "${installed_version}" ]; then
+        log_message "INFO: Replacing 'uv' ${installed_version} with the version this installer is tested with (${UV_VERSION}) ..."
     else
-        log_message "ERROR: Failed to download install script."
+        log_message "INFO: Installing 'uv' ${UV_VERSION} ..."
     fi
+    install_uv
+    set_shared_permissions "${UV_INSTALL_DIR}" recursive
+    log_message "INFO: 'uv' ${UV_VERSION} installed at '${UV_INSTALL_DIR}'."
+}
+
+# Maps this machine to the target name in uv's release archives.
+uv_target() {
+    case "$(uname -m)" in
+    x86_64) echo "x86_64-unknown-linux-gnu" ;;
+    aarch64 | arm64) echo "aarch64-unknown-linux-gnu" ;;
+    i686 | i386) echo "i686-unknown-linux-gnu" ;;
+    ppc64le) echo "powerpc64le-unknown-linux-gnu" ;;
+    s390x) echo "s390x-unknown-linux-gnu" ;;
+    riscv64) echo "riscv64gc-unknown-linux-gnu" ;;
+    armv7l) echo "armv7-unknown-linux-gnueabihf" ;;
+    *) return 1 ;;
+    esac
+}
+
+# Downloads the pinned uv release from GitHub, refuses it unless its sha256 matches, and puts uv and uvx in UV_INSTALL_DIR.
+install_uv() {
+    local target asset url archive expected actual extract_dir
+    target=$(uv_target) || log_message "ERROR: No uv build exists for this architecture ($(uname -m))."
+    asset="uv-${target}.tar.gz"
+    url="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${asset}"
+    archive="${WORK_DIR}/${asset}"
+
+    if ! log curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${archive}" "${url}"; then
+        log_message "ERROR: Failed to download uv from '${url}'."
+    fi
+
+    # The GitHub API is rate limited per IP, which shared lab networks hit; the .sha256 file published next to each archive is the fallback.
+    expected=$(github_asset_sha256 astral-sh/uv "${UV_VERSION}" "${asset}")
+    if [ -z "${expected}" ]; then
+        expected=$(curl -LsSf "${CURL_RETRY_OPTS[@]}" "${url}.sha256" 2>/dev/null | awk '{print $1}')
+    fi
+    if ! [[ "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+        log_message "ERROR: Could not get the published checksum for '${asset}', so uv can't be verified."
+    fi
+    actual=$(sha256sum "${archive}" | cut -d' ' -f1)
+    if [ "${actual}" != "${expected}" ]; then
+        log_message "ERROR: Checksum mismatch for '${asset}': expected '${expected}', got '${actual}'."
+    fi
+    log log_message "INFO: Verified the sha256 checksum of '${asset}'."
+
+    extract_dir="${WORK_DIR}/uv-extract"
+    mkdir -p "${extract_dir}"
+    if ! log tar -xzf "${archive}" -C "${extract_dir}"; then
+        log_message "ERROR: Failed to extract '${asset}'."
+    fi
+    if ! sudo_wrapper install -m 755 "${extract_dir}/uv-${target}/uv" "${extract_dir}/uv-${target}/uvx" "${UV_INSTALL_DIR}/"; then
+        log_message "ERROR: Failed to install uv into '${UV_INSTALL_DIR}'."
+    fi
+    rm -rf "${archive}" "${extract_dir}"
 }
 
 # True when the installed wxPython imports; pip installs a wheel just as happily when its system libraries are missing or incompatible.
@@ -2464,24 +2571,29 @@ build_wxpython() {
 # PSYCHOPY CONFIGURATION - Setup and configuration
 # ===============================================================================
 
-# Prepares the PsychoPy installation directory, handling overwrites and permissions.
+# Asks before an existing installation directory is replaced; exits when it must not be.
+confirm_directory_overwrite() {
+    local response
+    [ -d "${PSYCHOPY_DIR}" ] || return 0
+    if [ "${FORCE_OVERWRITE}" = true ]; then
+        return 0
+    elif [ "${NON_INTERACTIVE}" = "true" ]; then
+        log_message "ERROR: Directory '${PSYCHOPY_DIR}' already exists. Use --force-overwrite to overwrite."
+    else
+        response=$(prompt_user "Directory '${PSYCHOPY_DIR}' already exists.\n\nWhat would you like to do?" "Overwrite directory" "Cancel installation")
+        [ "${response}" != "Overwrite directory" ] && log_message "ERROR: Directory '${PSYCHOPY_DIR}' already exists. Use --force-overwrite to overwrite."
+    fi
+    return 0
+}
+
+# Replaces an existing installation directory (after confirm_directory_overwrite) and creates it with shared permissions.
 prepare_psychopy_directory() {
     local uninstaller="${PSYCHOPY_DIR}/start_psychopy"
     local install_dir_exists=false
-    local response
 
     [ -d "${INSTALL_DIR}" ] && install_dir_exists=true
 
     if [ -d "${PSYCHOPY_DIR}" ]; then
-        if [ "${FORCE_OVERWRITE}" = true ]; then
-            :
-        elif [ "${NON_INTERACTIVE}" = "true" ]; then
-            log_message "ERROR: Directory '${PSYCHOPY_DIR}' already exists. Use --force-overwrite to overwrite."
-        else
-            response=$(prompt_user "Directory '${PSYCHOPY_DIR}' already exists.\n\nWhat would you like to do?" "Overwrite directory" "Cancel installation")
-            [ "${response}" != "Overwrite directory" ] && log_message "ERROR: Directory '${PSYCHOPY_DIR}' already exists. Use --force-overwrite to overwrite."
-        fi
-
         if [ -x "${uninstaller}" ] && grep -q -- '--uninstall' "${uninstaller}" && grep -q -- '--non-interactive' "${uninstaller}"; then
             log_message "WARNING: Directory '${PSYCHOPY_DIR}' exists. Running uninstaller ..."
             log "${uninstaller}" --uninstall --non-interactive=n || sudo_wrapper rm -rf "${PSYCHOPY_DIR}"
@@ -2554,6 +2666,21 @@ setup_psychopy_group_and_limits() {
 }
 
 # Creates desktop shortcuts for PsychoPy applications.
+# Quotes a path for a desktop entry's Exec key: '%' doubles, and in quotes '"', '`', '$' and '\' take a backslash the file format doubles again.
+desktop_exec_arg() {
+    local arg="${1//%/%%}"
+    if [[ "${arg}" =~ [^A-Za-z0-9_./+,:@=-] ]]; then
+        arg=$(printf '%s' "${arg}" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g')
+        arg="\"${arg}\""
+    fi
+    printf '%s' "${arg}"
+}
+
+# Escapes a plain string value such as TryExec or Icon in a desktop entry, where only the backslash needs it.
+desktop_string_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g'
+}
+
 # Writes a single .desktop launcher file.
 write_desktop() {
     local dest_dir="$1" args="$2" label="$3" icon_file="$4"
@@ -2564,7 +2691,7 @@ write_desktop() {
 
     desktop_path="${dest_dir}/${label}.desktop"
     icon_line=""
-    [[ -f "${resources_dir}/${icon_file}" ]] && icon_line="Icon=${resources_dir}/${icon_file}"
+    [[ -f "${resources_dir}/${icon_file}" ]] && icon_line="Icon=$(desktop_string_escape "${resources_dir}/${icon_file}")"
 
     if [ "${STUDIO}" = true ]; then
         comment="Comment=Run PsychoPy Studio ${STUDIO_VERSION}"
@@ -2579,17 +2706,19 @@ write_desktop() {
         "Name=${label}" \
         "GenericName=PsychoPy Experiment Builder" \
         "${comment}" \
-        "Exec=${PSYCHOPY_DIR}/start_psychopy${args:+ ${args}}" \
+        "Exec=$(desktop_exec_arg "${PSYCHOPY_DIR}/start_psychopy")${args:+ ${args}}" \
         "${icon_line}" \
         "Terminal=false" \
         "Categories=Education;Science;Development;" \
         "MimeType=application/x-psyexp;" \
         "Keywords=psychopy;experiment;builder;psyexp;design;" \
-        "TryExec=${PSYCHOPY_DIR}/start_psychopy" \
+        "TryExec=$(desktop_string_escape "${PSYCHOPY_DIR}/start_psychopy")" \
         "StartupNotify=true" \
         "StartupWMClass=${wm_class}")"
 
-    sudo_wrapper sh -c "printf '%s\n' \"\$1\" > \"${desktop_path}\"" _ "${desktop_content}"
+    # The content and path are passed as arguments, never pasted into the script, so quotes or '$' in a path stay literal.
+    # shellcheck disable=SC2016
+    sudo_wrapper sh -c 'printf "%s\n" "$1" > "$2"' _ "${desktop_content}" "${desktop_path}"
     sudo_wrapper chmod +x "${desktop_path}"
 }
 
@@ -2710,7 +2839,7 @@ create_desktop_shortcut() {
             if [[ "${user}" == "${CURRENT_USER}" ]]; then
                 command -v gio &>/dev/null && sudo_wrapper gio set "${link_dst}" metadata::trusted true
             else
-                sudo_wrapper runuser -l "${user}" -c "command -v gio &>/dev/null && gio set '${link_dst}' metadata::trusted true"
+                command -v gio &>/dev/null && sudo_wrapper runuser -u "${user}" -- gio set "${link_dst}" metadata::trusted true
             fi
             DESKTOP_FILES+=("${link_dst}")
         done
@@ -2755,8 +2884,8 @@ add_psychopy_to_path() {
                 log_message "WARNING: Failed to link for ${user} at ${per_link}."
             fi
         else
-            sudo_wrapper runuser -l "${user}" -c "mkdir -p '${per_bin}'"
-            if sudo_wrapper runuser -l "${user}" -c "ln -sf '${launcher_source}' '${per_link}'"; then
+            sudo_wrapper runuser -u "${user}" -- mkdir -p "${per_bin}"
+            if sudo_wrapper runuser -u "${user}" -- ln -sf "${launcher_source}" "${per_link}"; then
                 PSYCHOPY_LAUNCHER_LINK+=("${per_link}")
                 log_message "INFO: PsychoPy added for ${user} at ${per_link}."
                 log_message "NOTE: User ${user} should verify that '${per_bin}' is in their PATH."
@@ -2775,243 +2904,368 @@ add_psychopy_to_path() {
     return 0
 }
 
-# Creates a wrapper script to start PsychoPy or uninstall it.
-create_start_psychopy_wrapper() {
-    local wrapper_path="${PSYCHOPY_DIR}/start_psychopy"
-    sudo_wrapper mkdir -p "${PSYCHOPY_DIR}/workspace"
+# The data file next to start_psychopy that records what this installation added.
+INSTALL_MANIFEST_NAME=".install_manifest"
 
-    local shortcut_block=""
-    local shortcut_quoted_files
-    printf -v shortcut_quoted_files '"%s" ' "${DESKTOP_FILES[@]}"
-    if [[ "${DESKTOP_SHORTCUTS}" != "none" ]]; then
-        shortcut_block=$(printf "%s\n" \
-            "    echo \"Removing desktop shortcuts: ${shortcut_quoted_files}\"" \
-            "    \${SUDO} rm -f ${shortcut_quoted_files}" \
-            "")
-    fi
+# Writes the manifest start_psychopy reads but never runs: one 'key=value' per line, a repeated key forms a list.
+write_install_manifest() {
+    local manifest="${PSYCHOPY_DIR}/${INSTALL_MANIFEST_NAME}" launcher line value
+    local -a lines=()
 
-    local symlink_block=""
-    printf -v symlink_quoted_files '"%s" ' "${PSYCHOPY_LAUNCHER_LINK[@]}"
-    if [ "${DISABLE_PATH}" = false ]; then
-        symlink_block=$(printf "%s\n" \
-            "    echo \"Removing symlink: ${symlink_quoted_files}\"" \
-            "    \${SUDO} rm -f ${symlink_quoted_files}" \
-            "")
-    fi
-
-    local packages_installed_by_script_string remove_cmd
-    packages_installed_by_script_string="${PACKAGES_INSTALLED_BY_SCRIPT[*]}"
-    case "${PKG_MANAGER}" in
-    apt-get) remove_cmd="\${SUDO} apt-get remove -y" ;;
-    yum) remove_cmd="\${SUDO} yum remove -y" ;;
-    dnf) remove_cmd="\${SUDO} dnf remove -y --setopt=clean_requirements_on_remove=False" ;;
-    pacman) remove_cmd="\${SUDO} pacman -R --noconfirm" ;;
-    zypper) remove_cmd="\${SUDO} zypper -n remove" ;;
-    *) remove_cmd="echo \"Unknown package manager: ${PKG_MANAGER}. Please remove packages manually.\"" ;;
-    esac
-
-    # Studio-only installs never created the Python/uv/.psychopy3 state remove_optionals cleans up; they get remove_studio_config instead.
-    local remove_optionals_call="    if [ \"\${mode}\" != \"n\" ]; then remove_optionals \"\${mode}\"; fi"
-    [ "${STUDIO}" = true ] && remove_optionals_call="    if [ \"\${mode}\" != \"n\" ]; then remove_studio_config \"\${mode}\"; fi"
-
-    # Classic execs psychopy (or the psychopy_app module from 2026.2.0+); Studio execs the AppImage, retrying with --appimage-extract-and-run if the first start fails quickly (likely FUSE).
-    local launch_line studio_appimage_basename
     if [ "${STUDIO}" = true ]; then
-        studio_appimage_basename=$(basename "${STUDIO_APPIMAGE_PATH}")
-        launch_line=$(printf "%s\n" \
-            "APPIMAGE=\"\${SCRIPT_DIR}/${studio_appimage_basename}\"" \
-            "launch_start=\${SECONDS}" \
-            "\"\${APPIMAGE}\" \"\${PSYCHOPY_ARGS[@]}\"" \
-            "# Capture before testing: inside 'if ! cmd', \$? is the negation's status, not the app's." \
-            "launch_status=\$?" \
-            "if [ \"\${launch_status}\" -ne 0 ]; then" \
-            "    # A FUSE failure shows up in seconds; a later non-zero exit is PsychoPy itself, which must not silently re-extract the AppImage to /tmp." \
-            "    if [ \$((SECONDS - launch_start)) -lt 10 ]; then" \
-            "        echo \"[start_psychopy] AppImage failed to start (often a missing FUSE library); retrying with --appimage-extract-and-run ...\" >&2" \
-            "        exec \"\${APPIMAGE}\" --appimage-extract-and-run \"\${PSYCHOPY_ARGS[@]}\"" \
-            "    fi" \
-            "    exit \"\${launch_status}\"" \
-            "fi")
+        launcher="studio"
     elif uses_psychopy_app_module; then
-        # Like '-m psychopy_app.psychopyApp', but without putting the shared workspace first on sys.path, where any group member could shadow a module.
-        launch_line="exec \"\${SCRIPT_DIR}/.venv/bin/python\" -c 'import runpy, sys; sys.path.pop(0); runpy.run_module(\"psychopy_app.psychopyApp\", run_name=\"__main__\", alter_sys=True)' \"\${PSYCHOPY_ARGS[@]}\""
+        launcher="psychopy_app"
     else
-        launch_line="exec \"\${SCRIPT_DIR}/.venv/bin/psychopy\" \"\${PSYCHOPY_ARGS[@]}\""
+        launcher="psychopy"
     fi
 
-    # '\$' stays escaped so it's evaluated later, when the generated wrapper runs.
-    local wrapper_script
-    wrapper_script=$(cat <<PSYCHOPY_WRAPPER_EOF
+    lines+=("installer_version=${SCRIPT_VERSION}" "launcher=${launcher}" "pkg_manager=${PKG_MANAGER}")
+    [ "${STUDIO}" = true ] && lines+=("studio_appimage=$(basename "${STUDIO_APPIMAGE_PATH}")")
+    for value in "${TARGET_USERS[@]}"; do
+        lines+=("target_user=${value}")
+    done
+    for value in "${DESKTOP_FILES[@]}"; do
+        lines+=("desktop_file=${value}")
+    done
+    for value in "${PSYCHOPY_LAUNCHER_LINK[@]}"; do
+        lines+=("path_link=${value}")
+    done
+    for value in "${PACKAGES_INSTALLED_BY_SCRIPT[@]}"; do
+        lines+=("package=${value}")
+    done
+
+    for line in "${lines[@]}"; do
+        if [[ "${line}" == *$'\n'* ]]; then
+            log_message "ERROR: Can't record '${line%%$'\n'*}...' for the uninstaller: names and paths must not contain line breaks."
+        fi
+    done
+
+    {
+        printf '%s\n' "# Written by psychopy_linux_installer ${SCRIPT_VERSION}; read (never run) by start_psychopy." \
+            "# One key=value per line; a repeated key is a list."
+        printf '%s\n' "${lines[@]}"
+    } >"${manifest}"
+    set_shared_permissions "${manifest}"
+}
+
+# Prints start_psychopy, the same for every installation; the quoted heredocs stay unexpanded and the package helpers are the installer's own.
+start_psychopy_script() {
+    cat <<'START_PSYCHOPY_HEAD'
 #!/bin/bash
 # ================================================================================
-#  PsychoPy Start/Uninstall Wrapper
+#  PsychoPy Start/Uninstall Wrapper, written by psychopy_linux_installer.
+#  What this installation added is listed in .install_manifest next to this script.
 # ================================================================================
 
-SCRIPT_DIR="\$(dirname "\$(readlink -f "\$0")")"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+MANIFEST="${SCRIPT_DIR}/.install_manifest"
+# A relocated uninstaller copy (see --uninstall) is told which installation it removes.
+PSYCHOPY_DIR="${_PSYCHOPY_UNINSTALL_DIR:-${SCRIPT_DIR}}"
+INSTALL_DIR="$(dirname "${PSYCHOPY_DIR}")"
+UV_INSTALL_DIR="${INSTALL_DIR}/.uv"
+PYTHON_INSTALL_DIR="${INSTALL_DIR}/.python"
+# Must match UNIVERSAL_PKG_FILE in the installer.
+UNIVERSAL_PKG_FILE="${INSTALL_DIR}/.pkgs_installed_psychopy_linux_installer.txt"
+LIMITS_FILE="/etc/security/limits.d/99-psychopylimits.conf"
 
-WORKSPACE_DIR=\${SCRIPT_DIR}/workspace
+LAUNCHER=""
+STUDIO_APPIMAGE=""
+PKG_MANAGER=""
+TARGET_USERS=()
+DESKTOP_FILES=()
+PATH_LINKS=()
+PACKAGES=()
+
+if [ ! -r "${MANIFEST}" ]; then
+    echo "[start_psychopy] ERROR: '${MANIFEST}' is missing or unreadable. Reinstall PsychoPy to fix this." >&2
+    exit 1
+fi
+while IFS='=' read -r key value; do
+    case "${key}" in
+    launcher) LAUNCHER="${value}" ;;
+    studio_appimage) STUDIO_APPIMAGE="${value}" ;;
+    pkg_manager) PKG_MANAGER="${value}" ;;
+    target_user) TARGET_USERS+=("${value}") ;;
+    desktop_file) DESKTOP_FILES+=("${value}") ;;
+    path_link) PATH_LINKS+=("${value}") ;;
+    package) PACKAGES+=("${value}") ;;
+    esac
+done <"${MANIFEST}"
+
+START_PSYCHOPY_HEAD
+    declare -f is_package_installed removal_is_contained removable_packages
+    cat <<'START_PSYCHOPY_BODY'
+
+confirm() {
+    local mode="$1" question="$2" resp
+    [ "${mode}" = "y" ] && return 0
+    read -r -p "${question} [y/N]: " resp
+    [[ "${resp}" =~ ^[Yy]$ ]]
+}
+
+# True when a shortcut's TryExec (the plain path, only '\\' escaped) starts this installation; a newer one may have taken over the file name.
+launches_this_installation() {
+    local try_exec
+    try_exec=$(sed -n 's/^TryExec=//p' "$1" 2>/dev/null | head -n1 | sed 's/\\\\/\\/g')
+    [ -n "${try_exec}" ] && [ "$(readlink -f "${try_exec}")" = "$(readlink -f "${PSYCHOPY_DIR}/start_psychopy")" ]
+}
+
+remove_shortcuts_and_links() {
+    local file
+    # Desktop links first: they are checked through the menu entry they point to, which is removed next.
+    for file in "${DESKTOP_FILES[@]}"; do
+        if [ -L "${file}" ] && launches_this_installation "${file}"; then
+            echo "Removing desktop shortcut: ${file}"
+            "${SUDO[@]}" rm -f "${file}"
+        fi
+    done
+    for file in "${DESKTOP_FILES[@]}"; do
+        if [ ! -L "${file}" ] && [ -f "${file}" ] && launches_this_installation "${file}"; then
+            echo "Removing menu entry: ${file}"
+            "${SUDO[@]}" rm -f "${file}"
+        fi
+    done
+    for file in "${PATH_LINKS[@]}"; do
+        if [ -L "${file}" ] && [ "$(readlink -f "${file}")" = "$(readlink -f "${PSYCHOPY_DIR}/start_psychopy")" ]; then
+            echo "Removing command: ${file}"
+            "${SUDO[@]}" rm -f "${file}"
+        fi
+    done
+}
+
+# Removes what the installations in the install directory share (group, limits file, settings, uv and its Python), only with the last one.
+remove_shared() {
+    local mode="$1" user user_home settings_dir dir
+    local -a shared_dirs=()
+    if [ "${LAUNCHER}" = "studio" ]; then
+        settings_dir=".config/psychopy4"
+    else
+        settings_dir=".psychopy3"
+        shared_dirs=("${UV_INSTALL_DIR}" "${PYTHON_INSTALL_DIR}")
+    fi
+
+    if [ -n "${OTHER_INSTALLS}" ]; then
+        echo "Keeping the 'psychopy' group, ${LIMITS_FILE}, user settings (~/${settings_dir}) and the shared files in ${INSTALL_DIR}; other PsychoPy installations there still use them:"
+        echo "${OTHER_INSTALLS}"
+        return 0
+    fi
+
+    if confirm "${mode}" "Remove ${LIMITS_FILE}?"; then
+        "${SUDO[@]}" rm -f "${LIMITS_FILE}"
+    fi
+    if confirm "${mode}" "Remove the 'psychopy' group?"; then
+        "${SUDO[@]}" groupdel psychopy || echo "Could not remove the 'psychopy' group (it may not exist or you lack permissions)."
+    fi
+    if confirm "${mode}" "Remove PsychoPy settings (~/${settings_dir}) for ${TARGET_USERS[*]}?"; then
+        for user in "${TARGET_USERS[@]}"; do
+            user_home=$(getent passwd "${user}" | cut -d: -f6)
+            if [ -z "${user_home}" ]; then
+                echo "WARNING: Could not determine home directory for user: ${user}"
+            elif [ -d "${user_home}/${settings_dir}" ]; then
+                "${SUDO[@]}" rm -rf "${user_home:?}/${settings_dir}"
+                echo "Removed ~/${settings_dir} for user: ${user}"
+            fi
+        done
+    fi
+    for dir in "${shared_dirs[@]}"; do
+        if [ -d "${dir}" ] && confirm "${mode}" "Remove ${dir} (uv, its cache and the Python versions it installed)?"; then
+            "${SUDO[@]}" rm -rf "${dir}"
+        fi
+    done
+}
+
+remove_with_package_manager() {
+    case "${PKG_MANAGER}" in
+    apt-get) "${SUDO[@]}" apt-get remove -y "$@" ;;
+    yum) "${SUDO[@]}" yum remove -y "$@" ;;
+    dnf) "${SUDO[@]}" dnf remove -y --setopt=clean_requirements_on_remove=False "$@" ;;
+    pacman) "${SUDO[@]}" pacman -R --noconfirm "$@" ;;
+    zypper) "${SUDO[@]}" zypper -n remove "$@" ;;
+    *)
+        echo "Unknown package manager '${PKG_MANAGER}'. Please remove these packages manually: $*"
+        return 1
+        ;;
+    esac
+}
+
+# Removes exactly the system packages the installer added, keeping any that other software now needs.
+remove_packages() {
+    local mode="$1" pkg resp
+    local -a candidates=() removable=() kept=()
+
+    if [ -n "${OTHER_INSTALLS}" ]; then
+        echo "Keeping system packages: other PsychoPy installations in ${INSTALL_DIR} still use them."
+        return 0
+    fi
+
+    for pkg in $({ printf '%s\n' "${PACKAGES[@]}"; [ -f "${UNIVERSAL_PKG_FILE}" ] && cat "${UNIVERSAL_PKG_FILE}"; } | sort -u); do
+        is_package_installed "${pkg}" && candidates+=("${pkg}")
+    done
+    mapfile -t removable < <(removable_packages "${candidates[@]}")
+    for pkg in "${candidates[@]}"; do
+        [[ " ${removable[*]} " == *" ${pkg} "* ]] || kept+=("${pkg}")
+    done
+    if [ ${#kept[@]} -gt 0 ]; then
+        echo "Keeping packages that other installed software now depends on: ${kept[*]}"
+    fi
+
+    if [ ${#removable[@]} -gt 0 ]; then
+        echo "System packages this installer added that nothing else needs:"
+        echo "${removable[*]}"
+        if [ "${mode}" = "prompt" ]; then
+            read -r -p "Remove these packages using ${PKG_MANAGER}? [y/N]: " resp
+            if [[ ! "${resp}" =~ ^[Yy]$ ]]; then
+                echo "Skipped removing system packages."
+                return 0
+            fi
+        fi
+        if ! remove_with_package_manager "${removable[@]}"; then
+            echo "WARNING: Removing the packages failed; their list stays in ${UNIVERSAL_PKG_FILE}."
+            return 1
+        fi
+    fi
+    [ -f "${UNIVERSAL_PKG_FILE}" ] && "${SUDO[@]}" rm -f "${UNIVERSAL_PKG_FILE}"
+    return 0
+}
+
+uninstall() {
+    local mode tmp_dir resp
+
+    # The manifest marks a directory as a PsychoPy installation, so nothing else is ever deleted.
+    if [ "${PSYCHOPY_DIR}" = "/" ] || [ ! -f "${PSYCHOPY_DIR}/start_psychopy" ] || [ ! -f "${PSYCHOPY_DIR}/.install_manifest" ]; then
+        echo "ERROR: '${PSYCHOPY_DIR}' is not a PsychoPy installation made by psychopy_linux_installer; not removing anything."
+        exit 1
+    fi
+
+    # The installation directory is about to be deleted, so carry on from a copy in /tmp.
+    if [ "${SCRIPT_DIR}" = "${PSYCHOPY_DIR}" ]; then
+        tmp_dir=$(mktemp -d /tmp/psychopy_uninstaller.XXXXXX) || { echo "Failed to create a temporary folder in /tmp"; exit 1; }
+        if ! cp "${SCRIPT_DIR}/start_psychopy" "${MANIFEST}" "${tmp_dir}/"; then
+            echo "Failed to copy the uninstaller to ${tmp_dir}"
+            rm -rf "${tmp_dir}"
+            exit 1
+        fi
+        _PSYCHOPY_UNINSTALL_DIR="${PSYCHOPY_DIR}" exec bash "${tmp_dir}/start_psychopy" "$@"
+    fi
+    if [[ "${SCRIPT_DIR}" == /tmp/psychopy_uninstaller.* ]]; then
+        trap 'rm -rf "${SCRIPT_DIR}"' EXIT
+    fi
+
+    case "${NON_INTERACTIVE_ARG,,}" in
+    y | n)
+        mode="${NON_INTERACTIVE_ARG,,}"
+        if [ "${EUID}" -ne 0 ] && sudo -n true 2>/dev/null; then SUDO=(sudo); else SUDO=(); fi
+        ;;
+    *)
+        mode="prompt"
+        if [ "${EUID}" -eq 0 ]; then
+            SUDO=()
+        elif sudo true 2>/dev/null; then
+            SUDO=(sudo)
+        else
+            SUDO=()
+            echo "WARNING: You do not have sudo rights. Uninstalling without sudo may result in a partially uninstalled app."
+            read -r -p "Do you want to continue without sudo? [y/N]: " resp
+            if [[ ! "${resp}" =~ ^[Yy]$ ]]; then
+                echo "Aborting uninstallation."
+                exit 1
+            fi
+        fi
+        ;;
+    esac
+
+    OTHER_INSTALLS=$(find "${INSTALL_DIR}" -mindepth 2 -maxdepth 2 -name start_psychopy ! -path "${PSYCHOPY_DIR}/*" 2>/dev/null)
+
+    remove_shortcuts_and_links
+    # Mode 'n' is a reinstall over this directory: the shared files and packages are still wanted.
+    if [ "${mode}" != "n" ]; then
+        remove_shared "${mode}"
+        remove_packages "${mode}"
+    fi
+
+    echo "Removing PsychoPy directory: ${PSYCHOPY_DIR}"
+    if ! "${SUDO[@]}" rm -rf "${PSYCHOPY_DIR}"; then
+        echo "ERROR: Failed to remove ${PSYCHOPY_DIR}. Exiting."
+        exit 1
+    fi
+
+    if [ -d "${INSTALL_DIR}" ] && [ -z "$(ls -A "${INSTALL_DIR}")" ]; then
+        echo "Removing empty directory: ${INSTALL_DIR}"
+        "${SUDO[@]}" rmdir "${INSTALL_DIR}"
+    else
+        echo "Keeping ${INSTALL_DIR}: it is not empty."
+    fi
+
+    echo "Uninstallation complete."
+    exit 0
+}
+
+launch() {
+    local launch_start launch_status appimage
+    case "${LAUNCHER}" in
+    studio)
+        appimage="${SCRIPT_DIR}/${STUDIO_APPIMAGE}"
+        launch_start=${SECONDS}
+        "${appimage}" "${PSYCHOPY_ARGS[@]}"
+        launch_status=$?
+        if [ "${launch_status}" -ne 0 ]; then
+            # A FUSE failure shows up in seconds; a later non-zero exit is PsychoPy itself, which must not silently re-extract the AppImage to /tmp.
+            if [ $((SECONDS - launch_start)) -lt 10 ]; then
+                echo "[start_psychopy] AppImage failed to start (often a missing FUSE library); retrying with --appimage-extract-and-run ..." >&2
+                exec "${appimage}" --appimage-extract-and-run "${PSYCHOPY_ARGS[@]}"
+            fi
+            exit "${launch_status}"
+        fi
+        ;;
+    psychopy_app)
+        # Like '-m psychopy_app.psychopyApp', but without putting the shared workspace first on sys.path, where any group member could shadow a module.
+        exec "${SCRIPT_DIR}/.venv/bin/python" -c 'import runpy, sys; sys.path.pop(0); runpy.run_module("psychopy_app.psychopyApp", run_name="__main__", alter_sys=True)' "${PSYCHOPY_ARGS[@]}"
+        ;;
+    psychopy)
+        exec "${SCRIPT_DIR}/.venv/bin/psychopy" "${PSYCHOPY_ARGS[@]}"
+        ;;
+    *)
+        echo "[start_psychopy] ERROR: Unknown launcher '${LAUNCHER}' in ${MANIFEST}. Reinstall PsychoPy to fix this." >&2
+        exit 1
+        ;;
+    esac
+}
+
+WORKSPACE_DIR="${SCRIPT_DIR}/workspace"
 UNINSTALL_ARG=false
 HELP_ARG=false
 NON_INTERACTIVE_ARG=""
 PSYCHOPY_ARGS=()
 
-remove_optionals() {
-    local mode="\$1"
-    if [ "\${mode}" = "y" ]; then
-        \${SUDO} rm -f /etc/security/limits.d/99-psychopylimits.conf
-        \${SUDO} groupdel psychopy || echo "Group may not exist."
-        for user in ${TARGET_USERS[*]}; do
-            user_home=\$(getent passwd "\${user}" | cut -d: -f6 2>/dev/null || echo "")
-            if [ -z "\${user_home}" ]; then
-                echo "WARNING: Could not determine home directory for user: \${user}"
-                continue
-            elif [ -d "\${user_home}/.psychopy3" ]; then
-                \${SUDO} rm -rf "\${user_home}/.psychopy3"
-                echo "Removed .psychopy3 for user: \${user}"
-            fi
-        done
-        \${SUDO} rm -rf "${UV_INSTALL_DIR}"
-        \${SUDO} rm -rf "${PYTHON_INSTALL_DIR}"
-    elif [ "\${mode}" = "prompt" ]; then
-        read -r -p "Remove /etc/security/limits.d/99-psychopylimits.conf? [y/N]: " resp
-        [[ "\${resp}" =~ ^[Yy]$ ]] && \${SUDO} rm -f /etc/security/limits.d/99-psychopylimits.conf
-        read -r -p "Remove psychopy group? [y/N]: " resp
-        [[ "\${resp}" =~ ^[Yy]$ ]] && { \${SUDO} groupdel psychopy || echo "Could not remove 'psychopy' group (it may not exist or you lack permissions)."; }
-        read -r -p "Remove PsychoPy user settings (.psychopy3) for all target users (${TARGET_USERS[*]})? [y/N]: " resp
-        if [[ "\${resp}" =~ ^[Yy]$ ]]; then
-            for user in ${TARGET_USERS[*]}; do
-                user_home=\$(getent passwd "\${user}" | cut -d: -f6 2>/dev/null || echo "")
-                if [ -z "\${user_home}" ]; then
-                    echo "WARNING: Could not determine home directory for user: \${user}"
-                    continue
-                elif [ -d "\${user_home}/.psychopy3" ]; then
-                    \${SUDO} rm -rf "\${user_home}/.psychopy3"
-                    echo "Removed .psychopy3 for user: \${user}"
-                fi
-            done
-        fi
-        read -r -p "Remove uv with cache? ("${UV_INSTALL_DIR}") [y/N]: " resp
-        [[ "\${resp}" =~ ^[Yy]$ ]] && \${SUDO} rm -rf "${UV_INSTALL_DIR}"
-        read -r -p "Remove python versions installed by this installer? ("${PYTHON_INSTALL_DIR}") [y/N]: " resp
-        [[ "\${resp}" =~ ^[Yy]$ ]] && \${SUDO} rm -rf "${PYTHON_INSTALL_DIR}"
-    fi
-}
-
-remove_studio_config() {
-    local mode="\$1"
-    if [ "\${mode}" = "y" ]; then
-        \${SUDO} rm -f /etc/security/limits.d/99-psychopylimits.conf
-        \${SUDO} groupdel psychopy || echo "Group may not exist."
-        for user in ${TARGET_USERS[*]}; do
-            user_home=\$(getent passwd "\${user}" | cut -d: -f6 2>/dev/null || echo "")
-            if [ -z "\${user_home}" ]; then
-                echo "WARNING: Could not determine home directory for user: \${user}"
-                continue
-            elif [ -d "\${user_home}/.config/psychopy4" ]; then
-                \${SUDO} rm -rf "\${user_home}/.config/psychopy4"
-                echo "Removed .config/psychopy4 for user: \${user}"
-            fi
-        done
-    elif [ "\${mode}" = "prompt" ]; then
-        read -r -p "Remove /etc/security/limits.d/99-psychopylimits.conf? [y/N]: " resp
-        [[ "\${resp}" =~ ^[Yy]$ ]] && \${SUDO} rm -f /etc/security/limits.d/99-psychopylimits.conf
-        read -r -p "Remove psychopy group? [y/N]: " resp
-        [[ "\${resp}" =~ ^[Yy]$ ]] && { \${SUDO} groupdel psychopy || echo "Could not remove 'psychopy' group (it may not exist or you lack permissions)."; }
-        read -r -p "Remove PsychoPy Studio settings (.config/psychopy4) for all target users (${TARGET_USERS[*]})? [y/N]: " resp
-        if [[ "\${resp}" =~ ^[Yy]$ ]]; then
-            for user in ${TARGET_USERS[*]}; do
-                user_home=\$(getent passwd "\${user}" | cut -d: -f6 2>/dev/null || echo "")
-                if [ -z "\${user_home}" ]; then
-                    echo "WARNING: Could not determine home directory for user: \${user}"
-                    continue
-                elif [ -d "\${user_home}/.config/psychopy4" ]; then
-                    \${SUDO} rm -rf "\${user_home}/.config/psychopy4"
-                    echo "Removed .config/psychopy4 for user: \${user}"
-                fi
-            done
-        fi
-    fi
-}
-
-# Shared with the installer, so the uninstaller removes exactly what it added and keeps what other software now needs.
-PKG_MANAGER="${PKG_MANAGER}"
-$(declare -f is_package_installed removal_is_contained removable_packages)
-
-remove_packages() {
-    local mode="\$1" pkg other_installs resp
-    local -a candidates=() removable=() kept=()
-    UNIVERSAL_PKG_FILE="${UNIVERSAL_PKG_FILE}"
-
-    # Mode 'n' is a reinstall over this directory: the packages are still wanted.
-    if [ "\${mode}" = "n" ]; then
-        echo "Non-interactive mode: Skipping removal of system packages."
-        return 0
-    fi
-    # Other PsychoPy installations in this directory use the same packages; only the last one to go removes them.
-    other_installs=\$(find "${INSTALL_DIR}" -mindepth 2 -maxdepth 2 -name start_psychopy ! -path "${PSYCHOPY_DIR}/*" 2>/dev/null)
-    if [ -n "\${other_installs}" ]; then
-        echo "Keeping system packages: other PsychoPy installations in ${INSTALL_DIR} still use them."
-        return 0
-    fi
-
-    for pkg in \$({ echo "${packages_installed_by_script_string}"; [ -f "\${UNIVERSAL_PKG_FILE}" ] && cat "\${UNIVERSAL_PKG_FILE}"; } | tr ' ' '\n' | sort -u); do
-        is_package_installed "\${pkg}" && candidates+=("\${pkg}")
-    done
-    mapfile -t removable < <(removable_packages "\${candidates[@]}")
-    for pkg in "\${candidates[@]}"; do
-        [[ " \${removable[*]} " == *" \${pkg} "* ]] || kept+=("\${pkg}")
-    done
-    if [ \${#kept[@]} -gt 0 ]; then
-        echo "Keeping packages that other installed software now depends on: \${kept[*]}"
-    fi
-
-    if [ \${#removable[@]} -gt 0 ]; then
-        echo "System packages this installer added that nothing else needs:"
-        echo "\${removable[*]}"
-        if [ "\${mode}" = "prompt" ]; then
-            read -r -p "Remove these packages using ${PKG_MANAGER}? [y/N]: " resp
-            if [[ ! "\${resp}" =~ ^[Yy]$ ]]; then
-                echo "Skipped removing system packages."
-                return 0
-            fi
-        fi
-        if ! ${remove_cmd} "\${removable[@]}"; then
-            echo "WARNING: Removing the packages failed; their list stays in \${UNIVERSAL_PKG_FILE}."
-            return 1
-        fi
-    fi
-    [ -f "\${UNIVERSAL_PKG_FILE}" ] && \${SUDO} rm -f "\${UNIVERSAL_PKG_FILE}"
-    return 0
-}
-
-for arg in "\$@"; do
-    case "\${arg}" in
-        --workspace-dir=*)
-            WORKSPACE_DIR="\${arg#*=}"
-            ;;
-        --uninstall)
-            UNINSTALL_ARG=true
-            ;;
-        --non-interactive=*)
-            NON_INTERACTIVE_ARG="\${arg#*=}"
-            PSYCHOPY_ARGS+=("\${arg}")
-            ;;
-        -h|--help)
-            HELP_ARG=true
-            PSYCHOPY_ARGS+=("\${arg}")
-            ;;
-        *)
-            PSYCHOPY_ARGS+=("\${arg}")
-            ;;
+for arg in "$@"; do
+    case "${arg}" in
+    --workspace-dir=*)
+        WORKSPACE_DIR="${arg#*=}"
+        ;;
+    --uninstall)
+        UNINSTALL_ARG=true
+        ;;
+    --non-interactive=*)
+        NON_INTERACTIVE_ARG="${arg#*=}"
+        PSYCHOPY_ARGS+=("${arg}")
+        ;;
+    -h | --help)
+        HELP_ARG=true
+        PSYCHOPY_ARGS+=("${arg}")
+        ;;
+    *)
+        PSYCHOPY_ARGS+=("${arg}")
+        ;;
     esac
 done
 
-if \${HELP_ARG}; then
+if ${HELP_ARG}; then
     echo '================ PsychoPy Start/Uninstall Wrapper ================='
     echo 'Usage:'
-    echo "  \$(basename \$0) --uninstall      # Uninstall PsychoPy and clean up files"
-    echo "  \$(basename \$0) --workspace-dir=DIR     # Set working directory for PsychoPy session"
-    echo "  \$(basename \$0) [args...]        # Forwards all arguments to PsychoPy"
+    echo "  $(basename "$0") --uninstall      # Uninstall PsychoPy and clean up files"
+    echo "  $(basename "$0") --workspace-dir=DIR     # Set working directory for PsychoPy session"
+    echo "  $(basename "$0") [args...]        # Forwards all arguments to PsychoPy"
     echo
     echo 'If not called with --uninstall, all arguments are passed directly to PsychoPy.'
     echo '---------------------------------------------------------------------'
@@ -3019,77 +3273,30 @@ if \${HELP_ARG}; then
     echo '---------------------------------------------------------------------'
 fi
 
-if \${UNINSTALL_ARG}; then
-    # Move self to /tmp and re-exec if running from inside the install dir
-    if [[ "\$(dirname "\$(readlink -f "\$0")")" == "${PSYCHOPY_DIR}" ]]; then
-        tmp_uninstaller=\$(mktemp /tmp/psychopy_uninstaller.XXXXXX) || { echo 'Failed to create a temporary uninstaller in /tmp'; exit 1; }
-        cp "\$0" "\${tmp_uninstaller}" || { echo 'Failed to copy uninstaller to /tmp'; exit 1; }
-        chmod +x "\${tmp_uninstaller}" || { echo 'Failed to chmod uninstaller in /tmp'; exit 1; }
-        exec "\${tmp_uninstaller}" "\$@"
-        exit 0
-    fi
-
-    case "\${NON_INTERACTIVE_ARG,,}" in
-        y|n)
-            mode="\${NON_INTERACTIVE_ARG,,}"
-            if sudo -n true 2>/dev/null; then SUDO="sudo"; else SUDO=""; fi
-            ;;
-        *)
-            mode="prompt"
-            if sudo true 2>/dev/null; then
-                SUDO="sudo"
-            else
-                SUDO=""
-                echo "WARNING: You do not have sudo rights. Uninstalling without sudo may result in a partially uninstalled app."
-                read -r -p "Do you want to continue without sudo? [y/N]: " resp
-                if [[ ! "\${resp}" =~ ^[Yy]$ ]]; then
-                    echo "Aborting uninstallation."
-                    exit 1
-                fi
-            fi
-            ;;
-    esac
-
-${shortcut_block}
-
-${symlink_block}
-
-${remove_optionals_call}
-    remove_packages "\${mode}"
-
-    echo "Removing PsychoPy directory: ${PSYCHOPY_DIR}"
-    \${SUDO} rm -rf "${PSYCHOPY_DIR}"
-    if [ \$? -ne 0 ]; then
-        echo "ERROR: Failed to remove ${PSYCHOPY_DIR}. Exiting."
-        exit 1
-    fi
-
-    # Check if ${INSTALL_DIR} is empty and remove if so
-    if [ -d "${INSTALL_DIR}" ] && [ "\$(ls -A "${INSTALL_DIR}")" == "" ]; then
-        echo "Removing empty directory: ${INSTALL_DIR}"
-        \${SUDO} rmdir "${INSTALL_DIR}"
-    else
-        echo "WARNING: ${INSTALL_DIR} is not empty. Not removing."
-    fi
-
-    echo "Uninstallation complete."
-    exit 0
+if ${UNINSTALL_ARG}; then
+    uninstall "$@"
 fi
 
-echo "[start_psychopy] Working directory: \${WORKSPACE_DIR}"
-if [ ! -d "\${WORKSPACE_DIR}" ]; then
-    mkdir -p "\${WORKSPACE_DIR}" 2>/dev/null || true
+echo "[start_psychopy] Working directory: ${WORKSPACE_DIR}"
+if [ ! -d "${WORKSPACE_DIR}" ]; then
+    mkdir -p "${WORKSPACE_DIR}" 2>/dev/null || true
 fi
-if ! cd "\${WORKSPACE_DIR}"; then
+if ! cd "${WORKSPACE_DIR}"; then
     echo "[start_psychopy] WARNING: Could not change to workspace directory."
-    WORKSPACE_DIR=\${HOME}
-    cd "\${WORKSPACE_DIR}" 2>/dev/null || true
+    WORKSPACE_DIR=${HOME}
+    cd "${WORKSPACE_DIR}" 2>/dev/null || true
 fi
 
-${launch_line}
-PSYCHOPY_WRAPPER_EOF
-    )
-    printf "%s\n" "${wrapper_script}" | tee "${wrapper_path}" >/dev/null
+launch
+START_PSYCHOPY_BODY
+}
+
+# Writes start_psychopy, which starts PsychoPy and, with --uninstall, removes what the manifest lists.
+create_start_psychopy_wrapper() {
+    local wrapper_path="${PSYCHOPY_DIR}/start_psychopy"
+    sudo_wrapper mkdir -p "${PSYCHOPY_DIR}/workspace"
+    write_install_manifest
+    start_psychopy_script >"${wrapper_path}"
     sudo_wrapper chmod +x "${wrapper_path}"
     set_shared_permissions "${wrapper_path}"
 }
@@ -3108,13 +3315,28 @@ main() {
     umask 022
     PKG_MANAGER_PERMISSION=false
     PSYCHOPY_GIT_TAG=false
-    TEMPORARY_SUDO_SETUP_DONE=false
+    SUDO_KEEPALIVE_PID=""
+    SUDO_CAN_PRESERVE_ENV=""
     USE_GUI=false
     STUDIO=false
     STUDIO_OFFER_DECIDED=false
     PKG_MANAGER_UPDATED=false
     BUILD_DEPS_READY=false
     SCRIPT_UPDATED=false
+
+    # Answered before anything is created or checked, so they work offline and leave nothing behind in /tmp.
+    for arg in "${@}"; do
+        case "${arg}" in
+        -h | --help)
+            show_help
+            exit 0
+            ;;
+        --version)
+            echo "${SCRIPT_VERSION}"
+            exit 0
+            ;;
+        esac
+    done
 
     # Ensure /tmp exists and is writable
     if [ ! -d /tmp ]; then
@@ -3135,8 +3357,6 @@ main() {
     register_cleanup "${WORK_DIR}"
     LOG_FILE="${tmp_log_file}"
 
-    check_connection
-
     for arg in "${@}"; do
         if [[ "${arg}" == "--gui" ]]; then
             if [[ "${#}" -eq 1 ]]; then
@@ -3152,11 +3372,13 @@ main() {
         if ! command -v zenity &>/dev/null; then
             log_message "ERROR: zenity is not installed or not available in PATH. Cannot use GUI mode." nolog
         else
+            check_connection
             check_script_update
             show_gui
         fi
     else
         process_arguments "${@}"
+        check_connection
     fi
 
     # The name becomes a directory under the install dir that a reinstall deletes, so it must not reach outside it.
@@ -3187,6 +3409,13 @@ main() {
         fi
     done
 
+    if [ "${EUID}" -eq 0 ] && [ -n "${SUDO_USER}" ] && [ "${SUDO_USER}" != "root" ]; then
+        log_message "WARNING: The installer runs as root through sudo, so the installation will belong to root and only root can add packages to it later. Running it without sudo is recommended; it asks for sudo itself where needed."
+        if [ "${TARGET_USERS[*]}" = "${SUDO_USER}" ]; then
+            log_message "NOTE: Installing for '${SUDO_USER}', who ran sudo, rather than root. Use --target-users to choose other users."
+        fi
+    fi
+
     if ${USE_GUI}; then
         rerun_cmd=$(create_rerun_command)
         log_message "NOTE: To re-run the installer with the current --gui settings, use: '${rerun_cmd}'"
@@ -3213,8 +3442,6 @@ main() {
     if [ "${NON_INTERACTIVE}" = false ]; then
         check_script_update
     fi
-
-    setup_psychopy_group_and_limits
 
     # Check if python version is valid
     if [ "${STUDIO}" = false ] && [[ "${PYTHON_VERSION}" =~ ^3\.([8-9]|[1-9][0-9]+)\.[0-9]+$ ]]; then
@@ -3273,6 +3500,11 @@ main() {
         VENV_NAME="${VENV_NAME:-PsychoPy-${PSYCHOPY_VERSION}-Python${PYTHON_VERSION}}"
     fi
     PSYCHOPY_DIR="${INSTALL_DIR}/${VENV_NAME}"
+    confirm_directory_overwrite
+
+    # Only after every check and the overwrite question, so a typo or cancel changes nothing, and before the directory exists, so it gets the group.
+    setup_psychopy_group_and_limits
+
     prepare_psychopy_directory
 
     # Transition logs into psychopy_dir
@@ -3320,7 +3552,8 @@ main() {
 
         log_message "INFO: Creating Python environment with uv ..."
 
-        if log "${UV_INSTALL_DIR}/uv" venv --python "${PYTHON_VERSION}" "${PSYCHOPY_DIR}/.venv"; then
+        # Always uv's own Python: a system interpreter changes with distro updates and lacks parts on some distros (venv, tkinter).
+        if log "${UV_INSTALL_DIR}/uv" venv --managed-python --python "${PYTHON_VERSION}" "${PSYCHOPY_DIR}/.venv"; then
             log_message "INFO: Successfully created 'Python${PYTHON_VERSION}' .venv in '${PSYCHOPY_DIR}'."
         else
             local major_minor available_versions uv_version
@@ -3333,8 +3566,7 @@ main() {
                 log_message "NOTE: Available Python ${major_minor}.x versions via uv: ${available_versions}"
                 log_message "NOTE: To fix this, change '# Python version: ${PYTHON_VERSION}' in your requirements.txt to one of the versions listed above."
             else
-                log_message "NOTE: No Python ${major_minor}.x versions found. uv (${uv_version}) may be outdated."
-                log_message "NOTE: Update uv by running: curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=${UV_INSTALL_DIR} sh"
+                log_message "NOTE: uv (${uv_version}) offers no Python ${major_minor}.x build for this system."
             fi
             log_message "ERROR: Failed to create Python virtual environment in '${PSYCHOPY_DIR}/.venv'."
         fi
@@ -3344,29 +3576,15 @@ main() {
         fi
         check_python_env "${PSYCHOPY_DIR}/.venv/bin/python"
 
+        write_pip_constraints
+
         # Upgrade pip and install required Python packages
         log_message "INFO: Upgrading 'pip' 'distro', 'sip', 'six', 'psychtoolbox', 'attrdict', 'setuptools', 'wheel' ..."
-        # setuptools 82 dropped pkg_resources, which PsychoPy before 2024.2 and older plugins still import.
-        uv_pip_install -U pip distro sip six psychtoolbox "setuptools<82" wheel
+        uv_pip_install -U pip distro sip six psychtoolbox setuptools wheel
         if [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) || "${PYTHON_VERSION}" =~ ^3\.9(\.|$) ]]; then
             uv_pip_install -U attrdict
         else
             uv_pip_install -U attrdict3
-        fi
-        # Install numpy<2 if PsychoPy version is < 2024.2.0 or Python version is 3.9.x
-        if is_version_greater "2024.2.0" "${PSYCHOPY_VERSION}" || [[ "${PYTHON_VERSION}" =~ ^3\.9(\.|$) ]]; then
-            log_message "INFO: Installing numpy<2"
-            uv_pip_install "numpy<2"
-        fi
-        # PsychoPy before 2023.1 saves trial data with DataFrame.append, which pandas 2 removed.
-        if is_version_greater "2023.1.0" "${PSYCHOPY_VERSION}"; then
-            log_message "INFO: Installing pandas<2"
-            uv_pip_install "pandas<2"
-        fi
-        # Install ffpyplayer==4.5.2 for python 3.8.x to prevent building
-        if [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) ]]; then
-            log_message "INFO: Installing ffpyplayer==4.5.2 to prevent building."
-            uv_pip_install ffpyplayer==4.5.2
         fi
         install_wxpython
 
