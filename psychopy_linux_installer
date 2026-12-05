@@ -44,6 +44,9 @@ WXPYTHON_LEGACY_VERSION="4.2.1"
 CLASSIC_ONLY_OPTS=(PSYCHOPY_VERSION PSYCHOPY_APP_VERSION PYTHON_VERSION WXPYTHON_VERSION WXPYTHON_WHEEL_INDEX BUILD_WXPYTHON ADDITIONAL_PACKAGES NO_FONTS REMOVE_PSYCHOPY_SETTINGS)
 STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
 
+# Compiled packages PsychoPy depends on. Their newest release can lack a wheel for an older Python or glibc, so uv takes the newest release that has one instead of compiling.
+PREFER_WHEEL_PACKAGES="cryptography,dukpy,ffpyplayer,gevent,greenlet,h5py,matplotlib,msgpack,numpy,opencv-python,pandas,pillow,pocketsphinx,psutil,psychtoolbox,pyqt5,pyqt6,pyyaml,pyzmq,scipy,tables,ujson,zope-interface"
+
 # Shared curl retry/timeout options: small lookups vs. larger file downloads.
 CURL_RETRY_OPTS=(--retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30)
 CURL_DOWNLOAD_OPTS=(--retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300)
@@ -1303,108 +1306,71 @@ is_package_installed() {
     esac
 }
 
-# Filters and returns a list of packages available for installation.
+# Resolves dependency entries to package names to install. An entry 'a/b' takes the first alternative already installed, else the first the repositories offer.
+# Library names change between releases, so an entry no repository offers is expected and only logged.
 filter_installable_packages() {
     local -n result_array=$1
     shift
     result_array=()
-    local candidates=()
-    local output pkg_name
+    local entry alt chosen output line
+    local -a names=() alts=() unavailable=()
+    local -A available=()
 
-    for package in "${@}"; do
-        case "${OS_VERSION}" in
-        ubuntu-24) [[ "${package}" == "libwebkit2gtk-4.0-dev" ]] && continue ;;
-        ubuntu-20) [[ "${package}" == "libwebkit2gtk-4.1-dev" ]] && continue ;;
-        debian-11) [[ "${package}" == "libwebkit2gtk-4.1-dev" ]] && continue ;;
-        pop-22) [[ "${package}" == "pulseaudio" ]] && continue ;;
-        fedora-*) [[ "${package}" == "pulseaudio" ]] && continue ;;
-        rocky-* | centos-*) [[ "${package}" == "pulseaudio" || "${package}" == "portaudio-devel" ]] && continue ;;
-        linuxmint-22) [[ "${package}" == "libwebkit2gtk-4.0-dev" ]] && continue ;;
-        esac
-        candidates+=("${package}")
+    for entry in "${@}"; do
+        IFS='/' read -r -a alts <<<"${entry}"
+        names+=("${alts[@]}")
     done
-
-    [ ${#candidates[@]} -eq 0 ] && return
+    [ ${#names[@]} -eq 0 ] && return
 
     case "${PKG_MANAGER}" in
-    apt-get)
-        output=$(apt-cache search --names-only . 2>/dev/null | awk '{print $1}' | sort)
-        for candidate in "${candidates[@]}"; do
-            if grep -qx "${candidate}" <<< "${output}"; then
-                result_array+=("${candidate}")
-            fi
-        done
-        ;;
-    yum|dnf)
-        output=$(${PKG_MANAGER} repoquery --queryformat='%{name}' "${candidates[@]}" 2>/dev/null | sort -u)
-        while IFS= read -r line; do
-            if [[ -n "${line}" ]]; then
-                for candidate in "${candidates[@]}"; do
-                    if [[ "${candidate}" == "${line}" ]]; then
-                        result_array+=("${candidate}")
-                        break
-                    fi
-                done
-            fi
-        done <<< "${output}"
-        ;;
-    pacman)
-        output=$(pacman -Slq 2>/dev/null | sort)
-        for candidate in "${candidates[@]}"; do
-            if grep -qx "${candidate}" <<< "${output}"; then
-                result_array+=("${candidate}")
-            fi
-        done
-        ;;
-    zypper)
-        if output=$(zypper search --match-exact "${candidates[@]}" 2>/dev/null); then
-            while IFS= read -r line; do
-                if [[ "${line}" =~ ^(Loading|Reading|S[[:space:]]*\||---) ]]; then
-                    continue
-                fi
-                if [[ "${line}" =~ \|[[:space:]]*([^[:space:]|]+)[[:space:]]*\| ]]; then
-                    pkg_name="${BASH_REMATCH[1]}"
-                    if [[ "${line}" =~ \|[[:space:]]*package[[:space:]]*$ ]]; then
-                        for candidate in "${candidates[@]}"; do
-                            if [[ "${candidate}" == "${pkg_name}" ]]; then
-                                result_array+=("${candidate}")
-                                break
-                            fi
-                        done
-                    fi
-                fi
-            done <<< "${output}"
-        fi
-        ;;
+    apt-get) output=$(apt-cache search --names-only . 2>/dev/null | awk '{print $1}') ;;
+    yum | dnf) output=$("${PKG_MANAGER}" -q repoquery --queryformat='%{name}\n' "${names[@]}" 2>/dev/null) ;;
+    pacman) output=$(pacman -Slq 2>/dev/null) ;;
+    zypper) output=$(zypper -q search --match-exact -t package "${names[@]}" 2>/dev/null | awk -F'|' 'NF > 2 {gsub(/ /, "", $2); print $2}') ;;
     esac
+    while IFS= read -r line; do
+        [ -n "${line}" ] && available["${line}"]=1
+    done <<<"${output}"
 
-    # Fallback: if bulk scan found nothing, do per-package checks
-    if [ ${#result_array[@]} -eq 0 ]; then
-        log log_message "WARNING: No packages found in bulk scan, checking each package individually."
-        for pkg in "${candidates[@]}"; do
+    # A failed bulk query would otherwise skip everything, so fall back to asking per package.
+    if [ ${#available[@]} -eq 0 ]; then
+        log log_message "WARNING: Bulk ${PKG_MANAGER} package query returned nothing, checking each package individually."
+        for alt in "${names[@]}"; do
             case "${PKG_MANAGER}" in
-            apt-get)
-                if apt-cache show "${pkg}" &>/dev/null; then
-                    result_array+=("${pkg}")
-                fi
-                ;;
-            yum|dnf)
-                if ${PKG_MANAGER} info "${pkg}" &>/dev/null; then
-                    result_array+=("${pkg}")
-                fi
-                ;;
-            pacman)
-                if pacman -Si "${pkg}" &>/dev/null; then
-                    result_array+=("${pkg}")
-                fi
-                ;;
-            zypper)
-                if zypper search --match-exact "${pkg}" &>/dev/null; then
-                    result_array+=("${pkg}")
-                fi
-                ;;
-            esac
+            apt-get) apt-cache show "${alt}" &>/dev/null ;;
+            yum | dnf) "${PKG_MANAGER}" info "${alt}" &>/dev/null ;;
+            pacman) pacman -Si "${alt}" &>/dev/null ;;
+            zypper) zypper -q search --match-exact -t package "${alt}" &>/dev/null ;;
+            esac && available["${alt}"]=1
         done
+    fi
+
+    for entry in "${@}"; do
+        IFS='/' read -r -a alts <<<"${entry}"
+        chosen=""
+        for alt in "${alts[@]}"; do
+            if is_package_installed "${alt}"; then
+                chosen="${alt}"
+                break
+            fi
+        done
+        if [ -z "${chosen}" ]; then
+            for alt in "${alts[@]}"; do
+                if [ -n "${available[${alt}]}" ]; then
+                    chosen="${alt}"
+                    break
+                fi
+            done
+        fi
+        if [ -n "${chosen}" ]; then
+            result_array+=("${chosen}")
+        else
+            unavailable+=("${entry}")
+        fi
+    done
+
+    if [ ${#unavailable[@]} -gt 0 ]; then
+        log log_message "INFO: Not offered by the ${PKG_MANAGER} repositories of this release, skipped: '${unavailable[*]}'"
     fi
 }
 
@@ -1435,13 +1401,9 @@ install_packages() {
     local to_install=()
     local already_installed=()
     local packages_installed_by_function=()
-    local available_packages diff package
+    local available_packages package
 
     filter_installable_packages available_packages "${packages[@]}"
-
-    # Using grep to compute the difference between packages and available_packages
-    diff=$(printf "%s\n" "${packages[@]}" | grep -vxFf <(printf "%s\n" "${available_packages[@]}") | paste -sd, -)
-    [ -n "${diff}" ] && log_message "WARNING: The following ${PKG_MANAGER} packages are not available and will be skipped: '${diff}'"
 
     for package in "${available_packages[@]}"; do
         if is_package_installed "${package}"; then
@@ -1456,22 +1418,20 @@ install_packages() {
     fi
 
     if [ ${#to_install[@]} -eq 0 ]; then
-        if [ ${#already_installed[@]} -gt 0 ] && [ -n "${diff}" ]; then
-            log log_message "INFO: Nothing to install - some ${PKG_MANAGER} packages already installed, others unavailable or skipped."
-        elif [ ${#already_installed[@]} -gt 0 ] && [ -z "${diff}" ]; then
-            log log_message "INFO: Nothing to install - all requested ${PKG_MANAGER} packages are already installed."
+        if [ ${#already_installed[@]} -gt 0 ]; then
+            log log_message "INFO: Nothing to install - the required ${PKG_MANAGER} packages are already installed."
         else
-            log_message "WARNING: Nothing to install - all requested ${PKG_MANAGER} packages unavailable or skipped."
+            log_message "WARNING: None of the requested ${PKG_MANAGER} packages are offered by the configured repositories."
         fi
     else
         log_message "INFO: Installing '${to_install[*]}'"
         if {
             case "${PKG_MANAGER}" in
-            apt-get) sudo_wrapper apt-get install -y -qq "${to_install[@]}" ;;
+            apt-get) sudo_wrapper apt-get install -y -qq --no-remove "${to_install[@]}" ;;
             yum) sudo_wrapper yum install -y -q "${to_install[@]}" ;;
             dnf) sudo_wrapper dnf install -y -q "${to_install[@]}" ;;
             pacman) sudo_wrapper pacman -S --needed --noconfirm "${to_install[@]}" ;;
-            zypper) sudo_wrapper zypper -n install --no-confirm --force-resolution "${to_install[@]}" ;;
+            zypper) sudo_wrapper zypper -n install "${to_install[@]}" ;;
             esac
         }; then
             :
@@ -1479,11 +1439,11 @@ install_packages() {
             log_message "WARNING: ${PKG_MANAGER} batch installation failed. Falling back to per-package installation. This might take sometime ..."
             for package in "${to_install[@]}"; do
                 case ${PKG_MANAGER} in
-                apt-get) sudo_wrapper apt-get install -y -qq "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
+                apt-get) sudo_wrapper apt-get install -y -qq --no-remove "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
                 yum) sudo_wrapper yum install -y -q "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
                 dnf) sudo_wrapper dnf install -y -q "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
                 pacman) sudo_wrapper pacman -S --needed --noconfirm "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
-                zypper) sudo_wrapper zypper -n install --no-confirm --force-resolution "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
+                zypper) sudo_wrapper zypper -n install "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
                 esac
             done
         fi
@@ -1508,9 +1468,11 @@ install_packages() {
     fi
 }
 
-# Installs dependency groups
+# Installs dependency groups.
+# psychopy_deps are runtime libraries only: pip wheels bundle the rest, so build_deps (compiler and headers) and wxpython_deps are installed only when something must be compiled.
+# An entry 'a/b' installs the first alternative already present or offered, for libraries renamed between releases (t64 transition, SDL2 -> sdl2-compat, JACK implementations).
 install_dependencies() {
-    local dep_type dependencies script_deps psychopy_deps fonts wxpython_deps studio_deps
+    local dep_type dependencies script_deps psychopy_deps build_deps fonts wxpython_deps studio_deps
 
     dep_type="${1}"
     dependencies=()
@@ -1523,35 +1485,35 @@ install_dependencies() {
     case ${PKG_MANAGER} in
     apt-get)
         script_deps=(curl git jq)
-        psychopy_deps=(libasound2-dev libegl1-mesa-dev libglib2.0-dev libgtk-3-dev libnotify4 libusb-1.0-0-dev libwebkit2gtk-4.0-dev libwebkit2gtk-4.1-dev libxcb-cursor0 libxcb-xinerama0 libxkbcommon-x11-0 libsdl2-dev libglu1-mesa-dev portaudio19-dev pulseaudio pulseaudio-utils)
-        build_deps=(build-essential python3-dev pkg-config tar file gnu-which)
+        psychopy_deps=(libgtk-3-0t64/libgtk-3-0 libwebkit2gtk-4.1-0 libwebkit2gtk-4.0-37 libsdl2-2.0-0 libnotify4 libpcre2-32-0 libglu1-mesa libegl1 libgl1 libsm6 libxtst6 libxxf86vm1 libasound2t64/libasound2 libportaudio2 libusb-1.0-0 libjack-jackd2-0/libjack0 libsndfile1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0)
+        build_deps=(gcc g++ make pkg-config libasound2-dev libusb-1.0-0-dev portaudio19-dev libx11-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev)
         fonts=(fonts-dejavu fonts-liberation fontconfig)
-        wxpython_deps=(freeglut3-dev gstreamer1.0-plugins-base gstreamer1.0-tools gstreamer1.0-x libgtk2.0-dev libjpeg-dev libnotify-dev libpng-dev libsm-dev libtiff-dev)
-        studio_deps=(libfuse2 libfuse2t64 libgtk-3-0 libgtk-3-0t64 libnss3 libnotify4 libxss1 libxtst6 xdg-utils libatspi2.0-0 libatspi2.0-0t64 libuuid1 libsecret-1-0 libasound2 libasound2t64)
+        wxpython_deps=(libgtk-3-dev libwebkit2gtk-4.1-dev libwebkit2gtk-4.0-dev libsdl2-dev libglu1-mesa-dev libegl-dev/libegl1-mesa-dev libnotify-dev libsm-dev libxtst-dev libxxf86vm-dev libjpeg-dev libpng-dev libtiff-dev)
+        studio_deps=(libfuse2t64/libfuse2 libgtk-3-0t64/libgtk-3-0 libnss3 libnotify4 libxss1 libxtst6 libgbm1 xdg-utils libatspi2.0-0t64/libatspi2.0-0 libuuid1 libsecret-1-0 libasound2t64/libasound2)
         ;;
     yum | dnf)
         script_deps=(curl git jq)
-        psychopy_deps=(alsa-lib-devel gtk3-devel libnotify mesa-libEGL-devel mesa-libGLU-devel portaudio-devel pulseaudio pulseaudio-utils SDL2-devel sdl2-compat-devel webkit2gtk3-devel webkit2gtk4.0-devel libusb1-devel)
-        build_deps=(gcc gcc-c++ make python3-devel pkgconf-pkg-config tar file which)
+        psychopy_deps=(gtk3 webkit2gtk4.1 webkit2gtk4.0/webkit2gtk3 sdl2-compat/SDL2 libnotify pcre2-utf32 mesa-libGLU mesa-libEGL mesa-libGL libSM libXtst libXxf86vm alsa-lib portaudio libusb1/libusbx pipewire-jack-audio-connection-kit-libs/jack-audio-connection-kit libsndfile libxcrypt-compat xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxkbcommon-x11)
+        build_deps=(gcc gcc-c++ make pkgconf-pkg-config which alsa-lib-devel libusb1-devel/libusbx-devel portaudio-devel libX11-devel libXext-devel libXfixes-devel libXi-devel libXrandr-devel)
         fonts=(fontconfig dejavu-sans-fonts dejavu-serif-fonts liberation-sans-fonts liberation-serif-fonts liberation-mono-fonts)
-        wxpython_deps=(freeglut-devel gstreamer1-devel gtk2-devel libSM-devel libjpeg-devel libjpeg-turbo-devel libnotify-devel libpng-devel libtiff-devel glib2-devel)
-        studio_deps=(fuse-libs gtk3 nss libnotify libXScrnSaver libXtst xdg-utils at-spi2-atk libuuid libsecret alsa-lib)
+        wxpython_deps=(gtk3-devel webkit2gtk4.1-devel webkit2gtk4.0-devel/webkit2gtk3-devel sdl2-compat-devel/SDL2-devel mesa-libGLU-devel mesa-libEGL-devel libnotify-devel libSM-devel libXtst-devel libXxf86vm-devel libjpeg-turbo-devel libpng-devel libtiff-devel)
+        studio_deps=(fuse-libs gtk3 nss libnotify libXScrnSaver libXtst mesa-libgbm xdg-utils at-spi2-atk libuuid libsecret alsa-lib)
         ;;
     pacman)
         script_deps=(curl git jq)
-        psychopy_deps=(alsa-lib gtk3 libnotify libusb mesa portaudio sdl2 sdl2-compat webkit2gtk-4.1 webkit2gtk xcb-util-cursor libxcb glu libxcrypt-compat)
-        build_deps=(gcc make base-devel python pkgconf tar file which)
-        fonts=(ttf-dejavu ttf-liberation noto-fonts gnu-free-fonts)
-        wxpython_deps=(freeglut glib2 gstreamer gtk2 libjpeg libpng libsm libtiff glu mesa)
-        studio_deps=(fuse2 gtk3 nss libnotify libxss libxtst xdg-utils at-spi2-atk libsecret alsa-lib)
+        psychopy_deps=(gtk3 webkit2gtk-4.1 sdl2-compat/sdl2 libnotify pcre2 glu libglvnd libsm libxtst libxxf86vm alsa-lib portaudio libusb pipewire-jack/jack2 libsndfile libxcrypt-compat xcb-util-cursor xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil libxkbcommon-x11)
+        build_deps=(base-devel alsa-lib libusb portaudio libx11 libxext libxfixes libxi libxrandr)
+        fonts=(ttf-dejavu ttf-liberation fontconfig)
+        wxpython_deps=(gtk3 webkit2gtk-4.1 sdl2-compat/sdl2 glu mesa libnotify libsm libxtst libxxf86vm libjpeg-turbo libpng libtiff)
+        studio_deps=(fuse2 gtk3 nss libnotify libxss libxtst mesa xdg-utils at-spi2-core libsecret alsa-lib)
         ;;
     zypper)
         script_deps=(curl git jq)
-        psychopy_deps=(alsa-devel gtk3-devel libnotify4 libSM6 libusb-1_0-devel libxcb-xinerama0 portaudio-devel pulseaudio pulseaudio-utils SDL2-devel)
-        build_deps=(gcc gcc-c++ make python3-devel pkg-config pkgconf-pkg-config tar file which)
+        psychopy_deps=(libgtk-3-0 libwebkit2gtk-4_1-0 libwebkit2gtk-4_0-37 libSDL2-2_0-0 libnotify4 libpcre2-32-0 libgthread-2_0-0 libjpeg8 libjpeg62 libGLU1 libglvnd libSM6 libXtst6 libXxf86vm1 libasound2 libportaudio2 libusb-1_0-0 libjack0 libsndfile1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0)
+        build_deps=(gcc gcc-c++ make pkgconf-pkg-config/pkg-config which alsa-devel libusb-1_0-devel portaudio-devel libX11-devel libXext-devel libXfixes-devel libXi-devel libXrandr-devel)
         fonts=(dejavu-fonts liberation-fonts fontconfig)
-        wxpython_deps=(freeglut-devel glib2-devel gstreamer-plugins-base libSM-devel libjpeg-turbo libnotify-devel libpng16-devel libtiff-devel)
-        studio_deps=(libfuse2 gtk3 mozilla-nss libnotify4 libXss1 libXtst6 xdg-utils at-spi2-atk libuuid1 libsecret-1-0 alsa)
+        wxpython_deps=(gtk3-devel webkit2gtk3-devel/webkitgtk3-devel webkit2gtk3-soup2-devel sdl2-compat-devel/SDL2-devel glu-devel Mesa-libEGL-devel libnotify-devel libSM-devel libXtst-devel libXxf86vm-devel libjpeg8-devel/libjpeg62-devel libpng16-devel libtiff-devel)
+        studio_deps=(libfuse2 libgtk-3-0 mozilla-nss libnotify4 libXss1 libXtst6 libgbm1 xdg-utils libatk-bridge-2_0-0 libuuid1 libsecret-1-0 libasound2)
         ;;
     esac
 
@@ -1864,6 +1826,30 @@ check_psychopy_python_floor() {
     fi
 }
 
+# Installs compilers and headers once, the first time a package has to be built from source.
+ensure_build_deps() {
+    [ "${BUILD_DEPS_READY}" = true ] && return 0
+    log_message "INFO: Installing compilers and headers to build packages that have no prebuilt wheel for this system ..."
+    install_dependencies build_deps
+    BUILD_DEPS_READY=true
+}
+
+# Runs 'uv pip install' preferring prebuilt wheels; installs build tools and retries only when a package has to be compiled.
+uv_pip_install() {
+    local log_size_before=0 output
+    [ -f "${LOG_FILE}" ] && log_size_before=$(wc -c <"${LOG_FILE}")
+    if log "${UV_INSTALL_DIR}/uv" pip install --only-binary "${PREFER_WHEEL_PACKAGES}" "${@}"; then
+        return 0
+    fi
+    output=$(tail -c +"$((log_size_before + 1))" "${LOG_FILE}" 2>/dev/null)
+    # Other failures (network, unknown version) would fail the same way again, so only a missing wheel or failed build retries.
+    if ! grep -qiE 'usable wheels|building from source|failed to build' <<<"${output}"; then
+        return 1
+    fi
+    ensure_build_deps
+    log "${UV_INSTALL_DIR}/uv" pip install "${@}"
+}
+
 # Installs pip packages using uv, with a fallback to individual installations if batch fails.
 install_pip_packages_with_fallback() {
     local packages_csv="$1"
@@ -1872,13 +1858,13 @@ install_pip_packages_with_fallback() {
     log_message "INFO: Installing extra uv(pip) packages from --additional-packages and/or --requirements-file."
 
     IFS=',' read -ra PACKAGES <<<"${packages_csv}"
-    if log "${UV_INSTALL_DIR}/uv" pip install "${PACKAGES[@]}"; then
+    if uv_pip_install "${PACKAGES[@]}"; then
         log_message "INFO: All extra uv(pip) packages installed successfully."
     else
         log_message "WARNING: Failed to install extra uv(pip) packages as batch. Installing one by one ..."
         for package in "${PACKAGES[@]}"; do
             log log_message "INFO: Installing '${package}' ..."
-            if log "${UV_INSTALL_DIR}/uv" pip install "${package}"; then
+            if uv_pip_install "${package}"; then
                 log log_message "INFO: '${package}' installed successfully."
                 continue
             fi
@@ -1886,7 +1872,7 @@ install_pip_packages_with_fallback() {
             if [[ "${package}" =~ ^([A-Za-z0-9._-]+)==([0-9][A-Za-z0-9._-]*)$ ]]; then
                 pkg_name="${BASH_REMATCH[1]}"
                 log log_message "WARNING: Installing '${package}' failed. Retrying as '${pkg_name}>=${BASH_REMATCH[2]}' ..."
-                if log "${UV_INSTALL_DIR}/uv" pip install "${pkg_name}>=${BASH_REMATCH[2]}"; then
+                if uv_pip_install "${pkg_name}>=${BASH_REMATCH[2]}"; then
                     log log_message "INFO: '${pkg_name}' installed at a newer version (exact pin '${package}' unavailable for this platform)."
                     continue
                 fi
@@ -2048,6 +2034,7 @@ install_wxpython() {
 
     if [ "${WXPYTHON_VERSION}" = "git" ]; then
         log_message "INFO: Installing wxPython build dependencies. This might take a while ..."
+        ensure_build_deps
         install_dependencies wxpython_deps
         log_message "INFO: Building wxPython from git. This might take a while ..."
         log "${UV_INSTALL_DIR}/uv" pip install git+https://github.com/wxWidgets/Phoenix
@@ -2187,7 +2174,7 @@ install_code_translator() {
     "${PSYCHOPY_DIR}/.venv/bin/python" -c "import metapensiero.pj.api" &>/dev/null && return 0
     log_message "INFO: Installing the Code component translator (metapensiero.pj) ..."
     # Same fork PsychoPy's own install prompt uses.
-    if ! log "${UV_INSTALL_DIR}/uv" pip install "git+https://gitlab.com/peircej/metapensiero.pj.git"; then
+    if ! uv_pip_install "git+https://gitlab.com/peircej/metapensiero.pj.git"; then
         log_message "WARNING: Installing the Code component translator failed; PsychoPy will offer to install it when a Code component is first opened."
     fi
 }
@@ -2222,6 +2209,7 @@ build_wxpython() {
     local src_dir sdist_url wx_src build_constraints sip_constraint wheel_out built_wheel cache_dir
 
     log_message "INFO: Installing wxPython build dependencies. This might take a while ..."
+    ensure_build_deps
     install_dependencies wxpython_deps
 
     # Check /tmp free space (not total size) and prompt to increase it if <4GB.
@@ -2981,6 +2969,7 @@ main() {
     STUDIO=false
     STUDIO_OFFER_DECIDED=false
     PKG_MANAGER_UPDATED=false
+    BUILD_DEPS_READY=false
     SCRIPT_UPDATED=false
 
     # Ensure /tmp exists and is writable
@@ -3167,8 +3156,6 @@ main() {
         # Install PsychoPy dependencies
         log_message "INFO: Installing PsychoPy dependencies. This might take a while ..."
         install_dependencies psychopy_deps
-        log_message "INFO: Installing build dependencies. This might take a while ..."
-        install_dependencies build_deps
 
         # Setup uv create virtual environment
         setup_uv
@@ -3201,21 +3188,22 @@ main() {
 
         # Upgrade pip and install required Python packages
         log_message "INFO: Upgrading 'pip' 'distro', 'sip', 'six', 'psychtoolbox', 'attrdict', 'setuptools', 'wheel' ..."
-        log "${UV_INSTALL_DIR}/uv" pip install -U pip distro sip six psychtoolbox setuptools wheel
+        # setuptools 82 dropped pkg_resources, which PsychoPy before 2024.2 and older plugins still import.
+        uv_pip_install -U pip distro sip six psychtoolbox "setuptools<82" wheel
         if [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) || "${PYTHON_VERSION}" =~ ^3\.9(\.|$) ]]; then
-            log "${UV_INSTALL_DIR}/uv" pip install -U attrdict
+            uv_pip_install -U attrdict
         else
-            log "${UV_INSTALL_DIR}/uv" pip install -U attrdict3
+            uv_pip_install -U attrdict3
         fi
         # Install numpy<2 if PsychoPy version is < 2024.2.0 or Python version is 3.9.x
         if is_version_greater "2024.2.0" "${PSYCHOPY_VERSION}" || [[ "${PYTHON_VERSION}" =~ ^3\.9(\.|$) ]]; then
             log_message "INFO: Installing numpy<2"
-            log "${UV_INSTALL_DIR}/uv" pip install "numpy<2"
+            uv_pip_install "numpy<2"
         fi
         # Install ffpyplayer==4.5.2 for python 3.8.x to prevent building
         if [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) ]]; then
             log_message "INFO: Installing ffpyplayer==4.5.2 to prevent building."
-            log "${UV_INSTALL_DIR}/uv" pip install ffpyplayer==4.5.2
+            uv_pip_install ffpyplayer==4.5.2
         fi
         install_wxpython
 
@@ -3227,17 +3215,17 @@ main() {
         # Install patched pypi-search if needed
         if check_pypi_search_dependency "${PSYCHOPY_VERSION}"; then
             log_message "INFO: Installing patched pypi-search dependency..."
-            log "${UV_INSTALL_DIR}/uv" pip install "git+https://github.com/wieluk/pypi-search"
+            uv_pip_install "git+https://github.com/wieluk/pypi-search"
         fi
 
         # Install PsychoPy
         log_message "INFO: Installing PsychoPy ${PSYCHOPY_VERSION} ..."
         if [ "${PSYCHOPY_VERSION}" == "git" ]; then
-            log "${UV_INSTALL_DIR}/uv" pip install "git+https://github.com/psychopy/psychopy.git@dev"
+            uv_pip_install "git+https://github.com/psychopy/psychopy.git@dev"
         elif [ "${PSYCHOPY_GIT_TAG}" = "true" ]; then
-            log "${UV_INSTALL_DIR}/uv" pip install "git+https://github.com/psychopy/psychopy.git@${PSYCHOPY_VERSION}"
+            uv_pip_install "git+https://github.com/psychopy/psychopy.git@${PSYCHOPY_VERSION}"
         else
-            log "${UV_INSTALL_DIR}/uv" pip install psychopy=="${PSYCHOPY_VERSION}"
+            uv_pip_install psychopy=="${PSYCHOPY_VERSION}"
         fi
 
         if ! "${UV_INSTALL_DIR}/uv" pip show psychopy &>/dev/null; then
@@ -3247,7 +3235,7 @@ main() {
         # From 2026.2.0 onward the classic GUI lives in a separate 'psychopy_app' package.
         if uses_psychopy_app_module; then
             log_message "INFO: Installing PsychoPy App ${PSYCHOPY_APP_VERSION} ..."
-            log "${UV_INSTALL_DIR}/uv" pip install "psychopy_app==${PSYCHOPY_APP_VERSION}"
+            uv_pip_install "psychopy_app==${PSYCHOPY_APP_VERSION}"
             if ! "${UV_INSTALL_DIR}/uv" pip show psychopy_app &>/dev/null; then
                 log_message "ERROR: PsychoPy App installation failed."
             fi
