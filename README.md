@@ -230,6 +230,7 @@ If you have other PsychoPy environments installed on your system, it is recommen
 - Ensure your package manager is working and not locked by another process.
 - If prebuilt wheels fail, use `--build-wxpython` to build from source.
 - Make sure `/tmp` has enough space when building wxPython.
+- On RHEL, Rocky or Alma Linux, PortAudio (needed by the `sounddevice` audio backend) is only in EPEL: run `sudo dnf install epel-release` and re-run the installer.
 - Review the log file (path shown in the terminal) for details on errors.
 - Before opening a new issue, search [existing GitHub issues](https://github.com/wieluk/psychopy_linux_installer/issues?q=is%3Aissue) to see if your problem is already reported or resolved.
 
