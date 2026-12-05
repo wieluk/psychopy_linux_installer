@@ -716,6 +716,60 @@ rc=$?
 assert_eq "main --studio with exported PYTHON_VERSION gets past argument checks" "0" "${rc}"
 assert_contains "exported PYTHON_VERSION is replaced by the default" "${output}" "python='${DEFAULT_OPTS[PYTHON_VERSION]}' studio='true'"
 
+print_header "filter_installable_packages"
+
+# shellcheck disable=SC2034,SC2154  # PKG_MANAGER is read and 'picked' is filled by the sourced installer
+(
+    PKG_MANAGER=pacman
+    pacman() { printf '%s\n' gtk3 sdl2-compat pipewire-jack jack2; }
+    is_package_installed() { [[ " ${INSTALLED_PKGS} " == *" $1 "* ]]; }
+    log() { :; }
+
+    INSTALLED_PKGS=""
+    filter_installable_packages picked gtk3 sdl2-compat/sdl2 pipewire-jack/jack2 not-in-repo
+    assert_eq "takes the first offered alternative and skips unknown names" "gtk3 sdl2-compat pipewire-jack" "${picked[*]}"
+
+    INSTALLED_PKGS="jack2"
+    filter_installable_packages picked pipewire-jack/jack2
+    assert_eq "an installed alternative wins over an earlier offered one" "jack2" "${picked[*]}"
+
+    INSTALLED_PKGS="sdl2"
+    filter_installable_packages picked sdl2-compat/sdl2
+    assert_eq "an installed alternative counts even if no repository offers it" "sdl2" "${picked[*]}"
+    exit "${ERRORS}"
+)
+ERRORS=$((ERRORS + $?)); CHECKS=$((CHECKS + 3))
+
+print_header "uv_pip_install"
+
+# log stands in for uv: it appends the scripted output to the log and fails while UV_FAILURES lasts.
+uv_retry_case() {
+    (
+        LOG_FILE="$(mktemp)"
+        # shellcheck disable=SC2034  # read by the sourced uv_pip_install
+        UV_INSTALL_DIR="/nonexistent"
+        BUILD_DEPS_READY=false
+        attempts=0
+        log() {
+            attempts=$((attempts + 1))
+            if [ "${attempts}" -le "${UV_FAILURES}" ]; then
+                echo "${UV_OUTPUT}" >>"${LOG_FILE}"
+                return 1
+            fi
+            return 0
+        }
+        ensure_build_deps() { BUILD_DEPS_READY=true; }
+        uv_pip_install somepkg
+        rc=$?
+        echo "rc=${rc} attempts=${attempts} build_deps=${BUILD_DEPS_READY}"
+        rm -f "${LOG_FILE}"
+    )
+}
+assert_eq "wheels suffice: one attempt, no build tools" "rc=0 attempts=1 build_deps=false" "$(UV_FAILURES=0 uv_retry_case)"
+assert_eq "no usable wheel: installs build tools and retries" "rc=0 attempts=2 build_deps=true" "$(UV_FAILURES=1 UV_OUTPUT='Because all versions of pocketsphinx have no usable wheels' uv_retry_case)"
+assert_eq "failed build: installs build tools and retries" "rc=0 attempts=2 build_deps=true" "$(UV_FAILURES=1 UV_OUTPUT='error: Failed to build `dukpy==0.2.3`' uv_retry_case)"
+assert_eq "unrelated failure: no build tools, no retry" "rc=1 attempts=1 build_deps=false" "$(UV_FAILURES=1 UV_OUTPUT='error: Request failed after 3 retries' uv_retry_case)"
+
 # ===============================================================================
 # Regression guards for installer hygiene fixes
 # ===============================================================================

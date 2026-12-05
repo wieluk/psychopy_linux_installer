@@ -295,28 +295,43 @@ jobs:
 
           case "$PKG_MANAGER" in
               apt-get)
-                  for pkg in $all_deps; do
-                      $SUDO apt-get install -y "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO apt-get install -y "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               dnf)
-                  for pkg in $all_deps; do
-                      $SUDO dnf install -y "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO dnf install -y "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               yum)
-                  for pkg in $all_deps; do
-                      $SUDO yum install -y "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO yum install -y "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               pacman)
-                  for pkg in $all_deps; do
-                      $SUDO pacman -S --noconfirm "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO pacman -S --noconfirm "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               zypper)
-                  for pkg in $all_deps; do
-                      $SUDO zypper install -y "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO zypper install -y "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               *)
@@ -749,28 +764,43 @@ jobs:
 
           case "$PKG_MANAGER" in
               apt-get)
-                  for pkg in $all_deps; do
-                      $SUDO apt-get install -y "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO apt-get install -y "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               dnf)
-                  for pkg in $all_deps; do
-                      $SUDO dnf install -y "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO dnf install -y "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               yum)
-                  for pkg in $all_deps; do
-                      $SUDO yum install -y "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO yum install -y "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               pacman)
-                  for pkg in $all_deps; do
-                      $SUDO pacman -S --noconfirm "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO pacman -S --noconfirm "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               zypper)
-                  for pkg in $all_deps; do
-                      $SUDO zypper install -y "$pkg" || echo "Warning: Package $pkg not found, skipping."
+                  for entry in $all_deps; do
+                      # "a/b" entries name alternatives; install the first one available.
+                      for pkg in ${entry//\// }; do
+                          $SUDO zypper install -y "$pkg" && break
+                      done || echo "Warning: Package $entry not found, skipping."
                   done
                   ;;
               *)

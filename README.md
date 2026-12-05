@@ -155,7 +155,7 @@ bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/la
 ## How the Installer Works
 
 - Detects your Linux distribution and package manager (supports apt, yum, dnf, pacman, and zypper).
-- Installs all necessary system dependencies for PsychoPy and wxPython.
+- Installs the runtime libraries PsychoPy needs. Compilers and headers are only installed when a package has no prebuilt wheel for your system and must be built from source.
 - Installs [uv](https://docs.astral.sh/uv/) (a fast Python package manager) and uses it to install the specified Python version (3.8, 3.9, or 3.10).
 - Sets up the PsychoPy installation directory at `${INSTALL_DIR}/PsychoPy-${PSYCHOPY_VERSION}-Python${PYTHON_VERSION}` (default: `/opt/psychopy`). You can customize this with `--install-dir` and `--venv-name`.
 - Creates a virtual environment and installs wxPython (downloads prebuilt wheels, tries GitHub releases, or builds from source if needed), logging a warning for each fallback tier it has to skip past.
