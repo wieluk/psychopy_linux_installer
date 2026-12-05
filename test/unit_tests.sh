@@ -875,24 +875,93 @@ else
     echo "Skipped: running as root."
 fi
 
-print_header "generated start_psychopy"
+print_header "start_psychopy and its manifest"
 
-wrapper_dir="$(mktemp -d)"
-# shellcheck disable=SC2034  # read by the sourced create_start_psychopy_wrapper
-wrapper_output=$(
-    PSYCHOPY_DIR="${wrapper_dir}/PsychoPy-test" INSTALL_DIR="${wrapper_dir}" PKG_MANAGER=apt-get
-    UNIVERSAL_PKG_FILE="${wrapper_dir}/.pkgs" UV_INSTALL_DIR="${wrapper_dir}/.uv" PYTHON_INSTALL_DIR="${wrapper_dir}/.python"
-    TARGET_USERS=("$(id -un)") DESKTOP_SHORTCUTS=none DISABLE_PATH=true STUDIO=false PSYCHOPY_VERSION=2026.2.5 PSYCHOPY_GIT_TAG=false
-    PACKAGES_INSTALLED_BY_SCRIPT=(libfoo) DESKTOP_FILES=() PSYCHOPY_LAUNCHER_LINK=()
-    mkdir -p "${PSYCHOPY_DIR}"
-    set_shared_permissions() { :; }
-    create_start_psychopy_wrapper
-    bash -n "${PSYCHOPY_DIR}/start_psychopy" && echo "SYNTAX_OK"
-    grep -c '^removable_packages ()' "${PSYCHOPY_DIR}/start_psychopy"
-)
-assert_contains "start_psychopy is valid bash" "${wrapper_output}" "SYNTAX_OK"
-assert_contains "start_psychopy carries the shared removal logic" "${wrapper_output}" $'\n1'
-rm -rf "${wrapper_dir}"
+# Builds a fake installation the way the installer does: start_psychopy, its manifest, a stand-in psychopy and the shared uv/Python folders.
+# A desktop entry and a PATH link point at it; a foreign entry and link listed in the manifest point elsewhere and must survive.
+# shellcheck disable=SC2034  # read by the sourced installer functions
+make_fake_install() {
+    (
+        INSTALL_DIR="$1" PSYCHOPY_DIR="$1/$2"
+        PKG_MANAGER=none STUDIO=false PSYCHOPY_VERSION=2024.2.4 PSYCHOPY_GIT_TAG=false
+        TARGET_USERS=("$(id -un)") PACKAGES_INSTALLED_BY_SCRIPT=()
+        DESKTOP_FILES=("${INSTALL_DIR}/apps/$2.desktop" "${INSTALL_DIR}/apps/foreign.desktop")
+        PSYCHOPY_LAUNCHER_LINK=("${INSTALL_DIR}/bin/$2" "${INSTALL_DIR}/bin/foreign")
+        set_shared_permissions() { :; }
+        mkdir -p "${PSYCHOPY_DIR}/.venv/bin" "${INSTALL_DIR}/.uv" "${INSTALL_DIR}/.python" "${INSTALL_DIR}/apps" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/elsewhere"
+        printf '#!/bin/bash\necho "FAKE_PSYCHOPY $*"\n' >"${PSYCHOPY_DIR}/.venv/bin/psychopy"
+        chmod +x "${PSYCHOPY_DIR}/.venv/bin/psychopy"
+        create_start_psychopy_wrapper
+        resources_dir="${PSYCHOPY_DIR}/Resources"
+        write_desktop "${INSTALL_DIR}/apps" "--no-splash" "$2" "psychopy.png"
+        printf '[Desktop Entry]\nExec=%s/elsewhere/start_psychopy\nTryExec=%s/elsewhere/start_psychopy\n' "${INSTALL_DIR}" "${INSTALL_DIR}" >"${INSTALL_DIR}/apps/foreign.desktop"
+        ln -sf "${PSYCHOPY_DIR}/start_psychopy" "${INSTALL_DIR}/bin/$2"
+        ln -sf "${INSTALL_DIR}/elsewhere" "${INSTALL_DIR}/bin/foreign"
+    )
+}
+
+# sudo that always refuses and a groupdel that only reports, so uninstall tests never touch the real group or /etc.
+fake_bin="$(mktemp -d)"
+printf '#!/bin/sh\nexit 1\n' >"${fake_bin}/sudo"
+printf '#!/bin/sh\necho "GROUPDEL $*"\n' >"${fake_bin}/groupdel"
+chmod +x "${fake_bin}/sudo" "${fake_bin}/groupdel"
+
+# Quotes, a dollar sign and spaces in the path used to break the generated script or get expanded when it ran.
+wrapper_root="$(mktemp -d)"
+odd_dir="${wrapper_root}/lab \"A\" \$HOME dir"
+make_fake_install "${odd_dir}" "PsychoPy-test"
+odd_wrapper="${odd_dir}/PsychoPy-test/start_psychopy"
+
+assert_true "start_psychopy is valid bash" -- bash -n "${odd_wrapper}"
+if command -v shellcheck >/dev/null 2>&1; then
+    assert_true "start_psychopy passes shellcheck" -- shellcheck "${odd_wrapper}"
+fi
+assert_eq "start_psychopy carries the shared removal logic" "1" "$(grep -c '^removable_packages ()' "${odd_wrapper}")"
+assert_eq "start_psychopy is identical for every installation" "" "$(grep -F "${odd_dir}" "${odd_wrapper}")"
+assert_contains "the manifest records the launcher" "$(cat "${odd_dir}/PsychoPy-test/.install_manifest")" $'\nlauncher=psychopy\n'
+# shellcheck disable=SC2016,SC2034  # the installer's own line is matched literally
+assert_contains "start_psychopy looks for the installer's package list" "$(cat "${odd_wrapper}")" "/$(basename "$(UNIVERSAL_PKG_FILE=x; INSTALL_DIR=/x; grep -o 'UNIVERSAL_PKG_FILE="${INSTALL_DIR}/[^"]*"' "${INSTALLER}" | head -n1 | sed 's/.*\/\([^"]*\)"/\1/')")\""
+assert_contains "start_psychopy launches PsychoPy from a path with quotes and \$" "$("${odd_wrapper}" -v 2>&1)" "FAKE_PSYCHOPY -v"
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    assert_true "the desktop entry for a path with quotes and \$ is valid" -- desktop-file-validate "${odd_dir}/apps/PsychoPy-test.desktop"
+fi
+
+# A second installation in the same directory still needs the shared uv, Python, group and limits file.
+make_fake_install "${odd_dir}" "PsychoPy-other"
+output=$(PATH="${fake_bin}:${PATH}" "${odd_wrapper}" --uninstall --non-interactive=y 2>&1)
+assert_contains "uninstall completes" "${output}" "Uninstallation complete."
+assert_false "the installation directory is gone" -- test -e "${odd_dir}/PsychoPy-test"
+assert_true "the other installation is untouched" -- test -x "${odd_dir}/PsychoPy-other/start_psychopy"
+assert_true "uv stays while another installation uses it" -- test -d "${odd_dir}/.uv"
+assert_true "the uv Python stays while another installation uses it" -- test -d "${odd_dir}/.python"
+assert_false "the psychopy group stays while another installation uses it" -- grep -q "GROUPDEL" <<<"${output}"
+assert_false "its desktop entry is removed" -- test -e "${odd_dir}/apps/PsychoPy-test.desktop"
+assert_false "its PATH link is removed" -- test -L "${odd_dir}/bin/PsychoPy-test"
+assert_true "an entry that starts something else stays" -- test -e "${odd_dir}/apps/foreign.desktop"
+assert_true "a link that points elsewhere stays" -- test -L "${odd_dir}/bin/foreign"
+assert_eq "the /tmp copy of the uninstaller is cleaned up" "" "$(find /tmp -maxdepth 1 -name 'psychopy_uninstaller.*' -newer "${odd_dir}/PsychoPy-other/start_psychopy" 2>/dev/null)"
+
+# The last installation takes the shared files with it.
+output=$(PATH="${fake_bin}:${PATH}" "${odd_dir}/PsychoPy-other/start_psychopy" --uninstall --non-interactive=y 2>&1)
+assert_false "uv goes with the last installation" -- test -e "${odd_dir}/.uv"
+assert_false "the uv Python goes with the last installation" -- test -e "${odd_dir}/.python"
+assert_contains "the psychopy group goes with the last installation" "${output}" "GROUPDEL psychopy"
+
+# Mode 'n' is a reinstall: only this installation's own files go.
+make_fake_install "${wrapper_root}/reinstall" "PsychoPy-test"
+PATH="${fake_bin}:${PATH}" "${wrapper_root}/reinstall/PsychoPy-test/start_psychopy" --uninstall --non-interactive=n >/dev/null 2>&1
+assert_false "a reinstall removes the installation" -- test -e "${wrapper_root}/reinstall/PsychoPy-test"
+assert_true "a reinstall keeps uv" -- test -d "${wrapper_root}/reinstall/.uv"
+
+# The relocated uninstaller is told which directory to remove; it must refuse one that isn't an installation.
+mkdir -p "${wrapper_root}/precious"
+touch "${wrapper_root}/precious/start_psychopy"
+make_fake_install "${wrapper_root}/guard" "PsychoPy-test"
+output=$(_PSYCHOPY_UNINSTALL_DIR="${wrapper_root}/precious" PATH="${fake_bin}:${PATH}" "${wrapper_root}/guard/PsychoPy-test/start_psychopy" --uninstall --non-interactive=y 2>&1)
+assert_contains "a directory without a manifest is refused" "${output}" "not a PsychoPy installation"
+assert_true "the refused directory is untouched" -- test -e "${wrapper_root}/precious/start_psychopy"
+
+rm -rf "${wrapper_root}" "${fake_bin}"
 
 # ===============================================================================
 # Regression guards for installer hygiene fixes
@@ -939,17 +1008,6 @@ else
 fi
 
 ((CHECKS++))
-# The generated start_psychopy heredoc should never contain a literal backslash-quote.
-# shellcheck disable=SC2016  # single-quoted sed pattern is intentional, not a missed expansion
-heredoc_body=$(sed -n '/wrapper_script=\$(cat <<PSYCHOPY_WRAPPER_EOF/,/^PSYCHOPY_WRAPPER_EOF$/p' "${INSTALLER}")
-if [[ "${heredoc_body}" != *'\"'* ]]; then
-    echo -e "${GREEN}${PASS_SYMBOL} PASS${NC}: no stray backslash-quotes in the generated uninstaller heredoc"
-else
-    echo -e "${RED}${FAIL_SYMBOL} FAIL${NC}: no stray backslash-quotes in the generated uninstaller heredoc"
-    ((ERRORS++))
-fi
-
-((CHECKS++))
 if ! grep -qE '^\s+[a-zA-Z_][a-zA-Z0-9_]*\(\) \{' "${INSTALLER}"; then
     echo -e "${GREEN}${PASS_SYMBOL} PASS${NC}: no nested function definitions (all hoisted to top level)"
 else
@@ -980,6 +1038,90 @@ else
     echo -e "${RED}${FAIL_SYMBOL} FAIL${NC}: no eval usage"
     ((ERRORS++))
 fi
+
+print_header "main ordering"
+
+output=$(
+    check_connection() { echo "CHECKED_CONNECTION"; }
+    mktemp() { echo "CREATED_TEMP_FILE"; return 1; }
+    main --non-interactive --version 2>&1
+)
+assert_eq "--version answers before any network check or temp file" "${SCRIPT_VERSION}" "${output}"
+output=$(
+    check_connection() { echo "CHECKED_CONNECTION"; }
+    mktemp() { echo "CREATED_TEMP_FILE"; return 1; }
+    main --help 2>&1
+)
+assert_contains "--help shows the usage" "${output}" "Usage:"
+assert_false "--help needs no network check" -- grep -q "CHECKED_CONNECTION" <<<"${output}"
+
+# A version that doesn't exist must stop the run before the group, limits file or install directory are touched.
+# shellcheck disable=SC2034  # read by the sourced main
+output=$(
+    check_connection() { :; }
+    detect_os_version() { OS_VERSION_FULL="test"; }
+    detect_package_manager() { PKG_MANAGER="apt-get"; }
+    curl() { return 22; }
+    setup_psychopy_group_and_limits() { echo "CHANGED_SYSTEM"; }
+    prepare_psychopy_directory() { echo "CHANGED_SYSTEM"; }
+    main --psychopy-version=0.0.0 --non-interactive 2>&1
+)
+assert_contains "an unknown PsychoPy version is rejected" "${output}" "not found on PyPI"
+assert_false "an unknown PsychoPy version changes nothing on the system" -- grep -q "CHANGED_SYSTEM" <<<"${output}"
+
+# Refusing to overwrite an existing installation must also leave the group and limits file alone.
+existing_root="$(mktemp -d)"
+mkdir -p "${existing_root}/existing"
+# shellcheck disable=SC2034  # read by the sourced main
+output=$(
+    check_connection() { :; }
+    detect_os_version() { OS_VERSION_FULL="test"; }
+    detect_package_manager() { PKG_MANAGER="apt-get"; }
+    check_pypi_for_version() { :; }
+    check_pypi_python_compatibility() { :; }
+    setup_psychopy_group_and_limits() { echo "CHANGED_SYSTEM"; }
+    prepare_psychopy_directory() { echo "CHANGED_SYSTEM"; }
+    main --psychopy-version=2024.2.4 "--install-dir=${existing_root}" --venv-name=existing --non-interactive 2>&1
+)
+assert_contains "an existing installation is not overwritten without --force-overwrite" "${output}" "already exists"
+assert_false "declining the overwrite changes nothing on the system" -- grep -q "CHANGED_SYSTEM" <<<"${output}"
+rm -rf "${existing_root}"
+
+print_header "write_pip_constraints"
+
+constraints_case() {
+    (
+        WORK_DIR="$(mktemp -d)"
+        PSYCHOPY_VERSION="$1" PYTHON_VERSION="$2"
+        write_pip_constraints
+        tr '\n' ' ' <"${UV_CONSTRAINT}"
+        rm -rf "${WORK_DIR}"
+    )
+}
+assert_eq "current PsychoPy only caps setuptools" "setuptools<82 " "$(constraints_case 2026.2.5 3.10)"
+assert_eq "old PsychoPy on Python 3.8 pins numpy, pandas and ffpyplayer" "setuptools<82 numpy<2 pandas<2 ffpyplayer==4.5.2 " "$(constraints_case 2022.2.5 3.8)"
+assert_eq "Python 3.9 keeps numpy<2" "setuptools<82 numpy<2 " "$(constraints_case 2024.2.4 3.9.13)"
+
+print_header "uv download"
+
+assert_eq "x86_64 maps to uv's glibc build" "x86_64-unknown-linux-gnu" "$(uname() { echo x86_64; }; uv_target)"
+assert_false "unknown architectures are refused" -- bash -c "source '${INSTALLER}'; uname() { echo mips; }; uv_target"
+# shellcheck disable=SC2034  # read by the sourced install_uv
+output=$(
+    WORK_DIR="$(mktemp -d)"
+    UV_INSTALL_DIR="${WORK_DIR}/.uv"
+    log() { "$@"; }
+    curl() {
+        local out=""
+        while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
+        [ -n "${out}" ] && echo "tampered" >"${out}"
+        return 0
+    }
+    github_asset_sha256() { printf '%064d\n' 0; }
+    install_uv 2>&1
+    echo "rc=$?"
+)
+assert_contains "a uv archive that doesn't match its checksum is refused" "${output}" "Checksum mismatch"
 
 # ===============================================================================
 # Summary

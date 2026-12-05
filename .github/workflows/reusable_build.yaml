@@ -13,7 +13,7 @@ jobs:
           - ubuntu-26
           - ubuntu-24
           - ubuntu-22
-        python_version: ["3.8", "3.9", "3.10"]
+        python_version: ["3.8", "3.9", "3.10", "3.11"]
         wxpython_version: ["grab", "grab-legacy"]
         include:
           - os: ubuntu-26
@@ -28,8 +28,10 @@ jobs:
             wxpython_version: "grab"
           - python_version: "3.9"
             wxpython_version: "grab"
-          # "grab-legacy" uses the script's default for Python <3.10; "grab" already covers 3.10.
+          # "grab-legacy" uses the script's default for Python <3.10; "grab" already covers 3.10 and newer.
           - python_version: "3.10"
+            wxpython_version: "grab-legacy"
+          - python_version: "3.11"
             wxpython_version: "grab-legacy"
       fail-fast: false
     permissions:
@@ -347,7 +349,6 @@ jobs:
           # Set up uv environment in /tmp
           UV_INSTALL_DIR="/tmp/.uv"
           PYTHON_INSTALL_DIR="/tmp/.python"
-          export UV_UNMANAGED_INSTALL="${UV_INSTALL_DIR}"
           export UV_CACHE_DIR="${UV_INSTALL_DIR}/cache"
           export UV_PYTHON_INSTALL_DIR="${PYTHON_INSTALL_DIR}"
           export UV_PYTHON_BIN_DIR="${PYTHON_INSTALL_DIR}/bin"
@@ -358,27 +359,27 @@ jobs:
           mkdir -p "${UV_INSTALL_DIR}"
           mkdir -p "${PYTHON_INSTALL_DIR}"
 
-          # Check if 'uv' is already installed
-          if command -v "${UV_INSTALL_DIR}/uv" >/dev/null 2>&1; then
-              echo "INFO: 'uv' is already installed."
-          else
-              echo "INFO: 'uv' not found. Installing via official installer script ..."
-              curl -LsSf -o /tmp/uv-install.sh https://astral.sh/uv/install.sh
-              sh /tmp/uv-install.sh
-              rm -f /tmp/uv-install.sh
-          fi
+          # Same pinned uv as the installer, verified against the checksum published with the release.
+          UV_VERSION=$(grep -m1 '^UV_VERSION=' psychopy_linux_installer | sed -n 's/.*="\([^"]*\)".*/\1/p')
+          UV_ASSET="uv-$(uname -m)-unknown-linux-gnu.tar.gz"
+          UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ASSET}"
+          curl -LsSf -o "/tmp/${UV_ASSET}" "${UV_URL}"
+          echo "$(curl -LsSf "${UV_URL}.sha256" | awk '{print $1}')  /tmp/${UV_ASSET}" | sha256sum -c -
+          tar -xzf "/tmp/${UV_ASSET}" -C /tmp
+          install -m 755 "/tmp/uv-$(uname -m)-unknown-linux-gnu/uv" "${UV_INSTALL_DIR}/"
 
           # Use the installed uv
           UV_BIN="${UV_INSTALL_DIR}/uv"
 
-          $UV_BIN venv --python "python${PYTHON_VERSION}" --seed "/tmp_dir/psychopy_venv"
+          # Build on uv's own Python, the interpreter the installer gives users, never the runner's system Python.
+          $UV_BIN venv --managed-python --python "${PYTHON_VERSION}" --seed "/tmp_dir/psychopy_venv"
 
           source /tmp_dir/psychopy_venv/bin/activate
           pip install -U pip distro sip six psychtoolbox setuptools wheel
 
           if [[ "$PYTHON_VERSION" == "3.8" || "$PYTHON_VERSION" == "3.9" ]]; then
               pip install attrdict
-          elif [[ "$PYTHON_VERSION" == "3.10" ]]; then
+          else
               pip install attrdict3
           fi
 
@@ -471,7 +472,7 @@ jobs:
           - fedora-latest
           - arch
           - opensuse-leap-latest
-        python_version: ["3.8", "3.9", "3.10"]
+        python_version: ["3.8", "3.9", "3.10", "3.11"]
         # Only the script defaults get prebuilt wheels; other versions fall back to the official index or a source build.
         wxpython_version: ["grab", "grab-legacy"]
         include:
@@ -494,8 +495,10 @@ jobs:
             wxpython_version: "grab"
           - python_version: "3.9"
             wxpython_version: "grab"
-          # "grab-legacy" uses the script's default for Python <3.10; "grab" already covers 3.10.
+          # "grab-legacy" uses the script's default for Python <3.10; "grab" already covers 3.10 and newer.
           - python_version: "3.10"
+            wxpython_version: "grab-legacy"
+          - python_version: "3.11"
             wxpython_version: "grab-legacy"
       fail-fast: false
     permissions:
@@ -816,7 +819,6 @@ jobs:
           # Set up uv environment in /tmp
           UV_INSTALL_DIR="/tmp/.uv"
           PYTHON_INSTALL_DIR="/tmp/.python"
-          export UV_UNMANAGED_INSTALL="${UV_INSTALL_DIR}"
           export UV_CACHE_DIR="${UV_INSTALL_DIR}/cache"
           export UV_PYTHON_INSTALL_DIR="${PYTHON_INSTALL_DIR}"
           export UV_PYTHON_BIN_DIR="${PYTHON_INSTALL_DIR}/bin"
@@ -827,27 +829,27 @@ jobs:
           mkdir -p "${UV_INSTALL_DIR}"
           mkdir -p "${PYTHON_INSTALL_DIR}"
 
-          # Check if 'uv' is already installed
-          if command -v "${UV_INSTALL_DIR}/uv" >/dev/null 2>&1; then
-              echo "INFO: 'uv' is already installed."
-          else
-              echo "INFO: 'uv' not found. Installing via official installer script ..."
-              curl -LsSf -o /tmp/uv-install.sh https://astral.sh/uv/install.sh
-              sh /tmp/uv-install.sh
-              rm -f /tmp/uv-install.sh
-          fi
+          # Same pinned uv as the installer, verified against the checksum published with the release.
+          UV_VERSION=$(grep -m1 '^UV_VERSION=' psychopy_linux_installer | sed -n 's/.*="\([^"]*\)".*/\1/p')
+          UV_ASSET="uv-$(uname -m)-unknown-linux-gnu.tar.gz"
+          UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ASSET}"
+          curl -LsSf -o "/tmp/${UV_ASSET}" "${UV_URL}"
+          echo "$(curl -LsSf "${UV_URL}.sha256" | awk '{print $1}')  /tmp/${UV_ASSET}" | sha256sum -c -
+          tar -xzf "/tmp/${UV_ASSET}" -C /tmp
+          install -m 755 "/tmp/uv-$(uname -m)-unknown-linux-gnu/uv" "${UV_INSTALL_DIR}/"
 
           # Use the installed uv
           UV_BIN="${UV_INSTALL_DIR}/uv"
 
-          $UV_BIN venv --python "python${PYTHON_VERSION}" --seed "/tmp_dir/psychopy_venv"
+          # Build on uv's own Python, the interpreter the installer gives users, never the runner's system Python.
+          $UV_BIN venv --managed-python --python "${PYTHON_VERSION}" --seed "/tmp_dir/psychopy_venv"
 
           source /tmp_dir/psychopy_venv/bin/activate
           pip install -U pip distro sip six psychtoolbox setuptools wheel
 
           if [[ "$PYTHON_VERSION" == "3.8" || "$PYTHON_VERSION" == "3.9" ]]; then
               pip install attrdict
-          elif [[ "$PYTHON_VERSION" == "3.10" ]]; then
+          else
               pip install attrdict3
           fi
 

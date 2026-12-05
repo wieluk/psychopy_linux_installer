@@ -1,0 +1,39 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "ignorePaths": [
+    "**/node_modules/**",
+    "**/test/**",
+    "**/tests/**",
+    ".github/psychopy_tests/**"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "uv version the installer and the wheel builds download and verify",
+      "managerFilePatterns": ["/^psychopy_linux_installer$/"],
+      "matchStrings": ["\\nUV_VERSION=\"(?<currentValue>[^\"]+)\""],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "astral-sh/uv"
+    },
+    {
+      "customType": "regex",
+      "description": "Default wxPython version; the release workflow builds wheels for whatever this is",
+      "managerFilePatterns": ["/^psychopy_linux_installer$/", "/^README\\.md$/"],
+      "matchStrings": [
+        "\\[WXPYTHON_VERSION\\]=\"(?<currentValue>[^\"]+)\"",
+        "`--wxpython-version=VERSION` \\|[^\\n]*\\| `(?<currentValue>[^`]+)` \\|"
+      ],
+      "datasourceTemplate": "pypi",
+      "depNameTemplate": "wxpython"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "A new wxPython default means new wheel builds for every distro; review it rather than batching it with other updates",
+      "matchDepNames": ["wxpython"],
+      "separateMinorPatch": true,
+      "labels": ["wxpython"]
+    }
+  ]
+}
