@@ -1085,7 +1085,11 @@ prompt_user() {
             for i in "${!opts[@]}"; do
                 printf "  %d) %s\n" $((i + 1)) "${opts[${i}]}" >&2
             done
-            read -r -p "Enter choice [1-${count}]: " input
+            # Without this, closed input (no terminal, input piped in) re-asks forever.
+            if ! read -r -p "Enter choice [1-${count}]: " input; then
+                echo "No answer could be read; re-run with --non-interactive to install without prompts." >&2
+                exit 1
+            fi
             if [[ "${input}" =~ ^[1-9][0-9]*$ ]] && ((input >= 1 && input <= count)); then
                 choice="${opts[$((input - 1))]}"
                 break
@@ -1720,7 +1724,7 @@ get_latest_pypi_version() {
     local version
     version=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://pypi.org/pypi/${pkg}/json" | jq -r '.info.version')
     if [ -z "${version}" ] || [ "${version}" = "null" ]; then
-        log_message "ERROR: Unable to fetch the latest version for pip package '${package_name}'."
+        log_message "ERROR: Unable to fetch the latest version for pip package '${pkg}'."
     fi
     declare -n result=${var_name}
     # shellcheck disable=SC2034
@@ -2021,6 +2025,14 @@ wxpython_loads() {
     return 1
 }
 
+# wxPython built without WebKitGTK still imports, but its WebView, which the Pavlovia login uses, can't open.
+check_wxpython_webview() {
+    local check='import wx.html2 as h; available = getattr(h.WebView, "IsBackendAvailable", None); raise SystemExit(0 if available is None or available(h.WebViewBackendDefault) else 1)'
+    if ! "${PSYCHOPY_DIR}/.venv/bin/python" -c "${check}" &>/dev/null; then
+        log_message "WARNING: wxPython '${WXPYTHON_VERSION}' has no WebView backend, so logging in to Pavlovia won't work. Re-run with '--build-wxpython' to build it against this system's WebKitGTK."
+    fi
+}
+
 # Installs wxPython using the specified method and version.
 install_wxpython() {
     log_message "INFO: Installing wxpython '${WXPYTHON_VERSION}' ..."
@@ -2063,7 +2075,7 @@ install_wxpython() {
                 WXPYTHON_WHEEL_INDEX=$(select_wxpython_wheel_index)
                 if [ -n "${WXPYTHON_WHEEL_INDEX}" ]; then
                     log_message "INFO: Installing wxPython '${WXPYTHON_VERSION}' from user-selected wheel index: '${WXPYTHON_WHEEL_INDEX}'"
-                    if log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: --find-links "${WXPYTHON_WHEEL_INDEX}" "wxpython==${WXPYTHON_VERSION}"; then
+                    if log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: --find-links "${WXPYTHON_WHEEL_INDEX}" "wxpython==${WXPYTHON_VERSION}" && wxpython_loads; then
                         log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from user-selected wheel index."
                     else
                         log_message "WARNING: Installation from selected wheel index failed. Building from source ..."
@@ -2088,6 +2100,7 @@ install_wxpython() {
     elif ! wxpython_loads; then
         log_message "ERROR: wxPython '${WXPYTHON_VERSION}' is installed but cannot be imported. Re-run with '--build-wxpython' to build it from source against this system's libraries."
     fi
+    check_wxpython_webview
 }
 
 # Directory for wxPython wheels built from source on this system, keyed by OS so a distro upgrade never reuses an old build.
@@ -2542,9 +2555,12 @@ create_desktop_shortcut() {
                         continue
                     fi
                     ;;
-                continue | exit)
+                continue)
                     log_message "WARNING: skipping Desktop for shortcut creation for ${user}. Because sudo mode is '${SUDO_MODE}'."
                     continue
+                    ;;
+                error)
+                    log_message "ERROR: Creating the Desktop shortcut for '${user}' needs sudo, but sudo mode is 'error'."
                     ;;
             esac
             sudo_prime
