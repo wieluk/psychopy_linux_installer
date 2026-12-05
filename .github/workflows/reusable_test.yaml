@@ -1,6 +1,7 @@
 name: reusable test workflow
 
-# The steps live in .github/scripts/ci_test.sh; each job only picks the system and the installer options.
+# Installs, checks and uninstalls PsychoPy on every system .github/scripts/test_matrix.sh lists for the mode.
+# The steps themselves are in .github/scripts/ci_test.sh.
 
 on:
   workflow_call:
@@ -19,98 +20,75 @@ on:
         description: "The test mode to run (normal, build, quick)"
 
 jobs:
-  # Ubuntu LTS releases get real hosted VMs.
-  run-installer-ubuntu:
+  plan:
+    name: Plan ${{ inputs.test-mode }} tests
+    runs-on: ubuntu-latest
+    outputs:
+      ubuntu: ${{ steps.matrix.outputs.ubuntu }}
+      containers: ${{ steps.matrix.outputs.containers }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: matrix
+        run: bash .github/scripts/test_matrix.sh "${{ inputs.test-mode }}" | tee -a "$GITHUB_OUTPUT"
+
+  # Ubuntu LTS releases run on real hosted VMs.
+  ubuntu:
+    name: ${{ matrix.name }}
+    needs: plan
     runs-on: ${{ matrix.runs_on }}
     strategy:
-      matrix:
-        os:
-          - ubuntu-26
-          - ubuntu-24
-          - ubuntu-22
-        python_version: ${{ (inputs.test-mode == 'quick' || inputs.test-mode == 'build') && fromJson('["3.10"]') || fromJson('["3.8", "3.9", "3.10"]') }}
-        psychopy_version: ${{ (inputs.test-mode == 'quick' || inputs.test-mode == 'build') && fromJson('["latest"]') || fromJson('["latest", "2024.1.4", "2023.2.3"]') }}
-        # Normal mode also covers 2026.1.x, a pinned psychopy_app release and Python 3.11 (PsychoPy 2025.2 and newer).
-        include: ${{ inputs.test-mode == 'normal' && fromJson('[{"os":"ubuntu-26","runs_on":"ubuntu-26.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04"},{"os":"ubuntu-22","runs_on":"ubuntu-22.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04","python_version":"3.10","psychopy_version":"2026.1.3"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04","python_version":"3.10","psychopy_version":"2026.2.0","psychopy_app_version":"2026.2.0"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04","python_version":"3.11","psychopy_version":"latest"}]') || fromJson('[{"os":"ubuntu-26","runs_on":"ubuntu-26.04"},{"os":"ubuntu-24","runs_on":"ubuntu-24.04"},{"os":"ubuntu-22","runs_on":"ubuntu-22.04"}]') }}
-        exclude:
-          # "latest" (2026.2.x) requires Python >=3.10; older Python is an error by design (see check_pypi_python_compatibility in the installer).
-          - python_version: "3.8"
-            psychopy_version: "latest"
-          - python_version: "3.9"
-            psychopy_version: "latest"
       fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.ubuntu) }}
     env:
-      # -y alone doesn't guarantee non-interactive apt-get; some packages still prompt via debconf.
       DEBIAN_FRONTEND: noninteractive
     steps:
       - uses: actions/checkout@v7
-
-      - name: Create test user, Xvfb and audio stack
+      - name: Set up test user, Xvfb and audio
         run: bash .github/scripts/ci_test.sh setup
-
       - name: Install
-        # No wheel index argument, so the automatic lookup gets tested.
-        run: >-
-          bash .github/scripts/ci_test.sh install
-          --python-version=${{ matrix.python_version }} --psychopy-version=${{ matrix.psychopy_version }} --additional-packages=pytest
-          ${{ inputs.test-mode == 'build' && '--build-wxpython' || '' }}
-          ${{ matrix.psychopy_app_version && format('--psychopy-app-version={0}', matrix.psychopy_app_version) || '' }}
-
-      - name: Show installation logs
+        run: bash .github/scripts/ci_test.sh install ${{ matrix.args }}
+      - name: Show installer log
         if: always()
         run: bash .github/scripts/ci_test.sh show-log
-
-      - name: Verify PsychoPy installation, PATH, and version
-        run: bash .github/scripts/ci_test.sh verify "${{ matrix.psychopy_version }}"
-
-      - name: Run PsychoPy pytest
+      - name: Verify
+        run: bash .github/scripts/ci_test.sh verify ${{ matrix.kind }} "${{ matrix.version }}"
+      - name: Compare with the requirements file
+        if: matrix.req_file
+        run: bash .github/scripts/ci_test.sh compare-requirements "${{ matrix.req_file }}"
+      - name: Run PsychoPy tests
+        if: matrix.kind != 'studio'
         run: bash .github/scripts/ci_test.sh pytest
-
-      - name: Run PsychoPy program
-        # Runs once per mode, for the newest version tested, since "latest" now installs classic by default.
-        if: ${{ matrix.psychopy_version == 'latest' }}
+      - name: Run the test experiment
+        if: matrix.kind == 'requirements' || matrix.version == 'latest'
         run: bash .github/scripts/ci_test.sh program
-
-      - name: Uninstall PsychoPy and verify cleanup
+      - name: Uninstall and check nothing is left
         if: always()
         run: bash .github/scripts/ci_test.sh uninstall
-
-      - name: Cleanup
+      - name: Clean up
         if: always()
         run: bash .github/scripts/ci_test.sh cleanup
 
-  # Distros without a native GitHub-hosted VM image run inside an official Docker base image instead.
-  run-installer-container:
+  # Other distros run in their official Docker images.
+  containers:
+    name: ${{ matrix.name }}
+    needs: plan
     runs-on: ubuntu-latest
     container:
       image: ${{ matrix.image }}
-      # Restores caps Docker drops by default, needed so PAM can apply the installer's nice/rtprio/memlock group limits without breaking later "su -" sessions (hit on opensuse-leap-15).
+      # Restores caps Docker drops by default, so PAM can apply the installer's nice/rtprio/memlock limits without breaking later "su -" sessions (seen on openSUSE Leap).
       options: --cap-add=SYS_NICE --cap-add=SYS_RESOURCE --cap-add=IPC_LOCK
     defaults:
       run:
         shell: bash
     strategy:
-      matrix:
-        # "quick": breadth (many distros, shallow). "normal"/"build": full depth. Pop!_OS/Mint omitted (same package base as ubuntu-22/24, no separate image).
-        os: ${{ inputs.test-mode == 'quick' && fromJson('["debian-stable", "fedora-latest", "arch", "opensuse-leap-latest"]') || fromJson('["debian-stable", "debian-oldstable", "fedora-latest", "arch", "opensuse-leap-latest"]') }}
-        python_version: ${{ (inputs.test-mode == 'quick' || inputs.test-mode == 'build') && fromJson('["3.10"]') || fromJson('["3.8", "3.9", "3.10"]') }}
-        # Studio is only offered interactively, so latest installs the classic app.
-        psychopy_version: ${{ (inputs.test-mode == 'quick' || inputs.test-mode == 'build') && fromJson('["latest"]') || fromJson('["latest", "2024.1.4", "2023.2.3"]') }}
-        # "include" must mirror the active "os" list exactly, or unmatched entries become orphaned combos missing python_version/psychopy_version.
-        # Mint gets no wheels of its own, so these cover the Ubuntu base wheel fallback.
-        include: ${{ inputs.test-mode == 'quick' && fromJson('[{"os":"debian-stable","image":"debian:stable"},{"os":"fedora-latest","image":"fedora:latest"},{"os":"arch","image":"archlinux:latest"},{"os":"opensuse-leap-latest","image":"opensuse/leap:latest"}]') || inputs.test-mode == 'normal' && fromJson('[{"os":"debian-stable","image":"debian:stable"},{"os":"debian-oldstable","image":"debian:oldstable"},{"os":"fedora-latest","image":"fedora:latest"},{"os":"arch","image":"archlinux:latest"},{"os":"opensuse-leap-latest","image":"opensuse/leap:latest"},{"os":"linuxmint-22","image":"ubuntu:24.04","python_version":"3.10","psychopy_version":"latest"},{"os":"linuxmint-22","image":"ubuntu:24.04","python_version":"3.9","psychopy_version":"2024.1.4"}]') || fromJson('[{"os":"debian-stable","image":"debian:stable"},{"os":"debian-oldstable","image":"debian:oldstable"},{"os":"fedora-latest","image":"fedora:latest"},{"os":"arch","image":"archlinux:latest"},{"os":"opensuse-leap-latest","image":"opensuse/leap:latest"}]') }}
-        exclude:
-          # "latest" (2026.2.x) requires Python >=3.10; older Python is an error by design (see check_pypi_python_compatibility in the installer).
-          - python_version: "3.8"
-            psychopy_version: "latest"
-          - python_version: "3.9"
-            psychopy_version: "latest"
       fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.containers) }}
     env:
-      # -y alone doesn't guarantee non-interactive apt-get; some packages still prompt via debconf.
       DEBIAN_FRONTEND: noninteractive
     steps:
-      # Some minimal images (e.g. opensuse/leap) lack git+tar, which actions/checkout needs internally.
+      # Minimal images (e.g. openSUSE Leap) lack git and tar, which actions/checkout needs.
       - name: Install checkout prerequisites
         run: |
           if command -v apt-get > /dev/null; then
@@ -125,129 +103,27 @@ jobs:
             echo "Unsupported package manager"
             exit 1
           fi
-
       - uses: actions/checkout@v7
-
-      - name: Pretend to be Linux Mint 22
-        if: ${{ matrix.os == 'linuxmint-22' }}
-        run: |
-          rm -f /etc/os-release
-          cat > /etc/os-release <<'EOF'
-          NAME="Linux Mint"
-          VERSION="22.1 (Xia)"
-          ID=linuxmint
-          ID_LIKE="ubuntu debian"
-          PRETTY_NAME="Linux Mint 22.1"
-          VERSION_ID="22.1"
-          VERSION_CODENAME=xia
-          UBUNTU_CODENAME=noble
-          EOF
-          cat /etc/os-release
-
-      - name: Create test user, Xvfb and audio stack
+      - name: Pretend to be ${{ matrix.pretend }}
+        if: matrix.pretend
+        run: bash .github/scripts/ci_test.sh pretend "${{ matrix.pretend }}"
+      - name: Set up test user, Xvfb and audio
         run: bash .github/scripts/ci_test.sh setup
-
       - name: Install
-        run: >-
-          bash .github/scripts/ci_test.sh install
-          --python-version=${{ matrix.python_version }} --psychopy-version=${{ matrix.psychopy_version }} --additional-packages=pytest
-          ${{ inputs.test-mode == 'build' && '--build-wxpython' || '' }}
-
-      - name: Show installation logs
+        run: bash .github/scripts/ci_test.sh install ${{ matrix.args }}
+      - name: Show installer log
         if: always()
         run: bash .github/scripts/ci_test.sh show-log
-
-      - name: Verify PsychoPy installation, PATH, and version
-        run: bash .github/scripts/ci_test.sh verify "${{ matrix.psychopy_version }}"
-
-      - name: Run PsychoPy pytest
+      - name: Verify
+        run: bash .github/scripts/ci_test.sh verify ${{ matrix.kind }} "${{ matrix.version }}"
+      - name: Run PsychoPy tests
         run: bash .github/scripts/ci_test.sh pytest
-
-      - name: Run PsychoPy program
-        # Runs once per mode, for the newest version tested, since "latest" now installs classic by default.
-        if: ${{ matrix.psychopy_version == 'latest' }}
+      - name: Run the test experiment
+        if: matrix.version == 'latest'
         run: bash .github/scripts/ci_test.sh program
-
-      - name: Uninstall PsychoPy and verify cleanup
+      - name: Uninstall and check nothing is left
         if: always()
         run: bash .github/scripts/ci_test.sh uninstall
-
-      - name: Cleanup
-        if: always()
-        run: bash .github/scripts/ci_test.sh cleanup
-
-  # Explicit --studio coverage; always "latest" since Studio AppImages only exist for versions where Studio exists.
-  test-studio:
-    name: Test explicit --studio install
-    if: ${{ inputs.test-mode != 'build' }}
-    runs-on: ubuntu-26.04
-    env:
-      DEBIAN_FRONTEND: noninteractive
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Create test user, Xvfb and audio stack
-        run: bash .github/scripts/ci_test.sh setup
-
-      - name: Install
-        run: bash .github/scripts/ci_test.sh install --studio
-
-      - name: Show installation logs
-        if: always()
-        run: bash .github/scripts/ci_test.sh show-log
-
-      - name: Verify PsychoPy Studio installation
-        run: bash .github/scripts/ci_test.sh verify-studio
-
-      - name: Uninstall PsychoPy and verify cleanup
-        if: always()
-        run: bash .github/scripts/ci_test.sh uninstall
-
-      - name: Cleanup
-        if: always()
-        run: bash .github/scripts/ci_test.sh cleanup
-
-  run-installer-with-requirements-txt:
-    name: Run installer with requirements file
-    if: ${{ inputs.test-mode != 'build' }}
-    runs-on: ubuntu-26.04
-    strategy:
-      matrix:
-        req_file:
-          - ".github/psychopy_tests/test_windows_requirements.txt"
-          - ".github/psychopy_tests/test_linux_requirements.txt"
-      fail-fast: false
-    env:
-      DEBIAN_FRONTEND: noninteractive
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Create test user, Xvfb and audio stack
-        run: bash .github/scripts/ci_test.sh setup
-
-      - name: Install from requirements file
-        run: bash .github/scripts/ci_test.sh install --requirements-file=${{ matrix.req_file }} --additional-packages=pytest
-
-      - name: Show installation logs
-        if: always()
-        run: bash .github/scripts/ci_test.sh show-log
-
-      - name: Verify PsychoPy installation and version
-        run: sudo su - testpsychopyuser -c "/tmp_dir/psychopy/start_psychopy -v"
-
-      - name: Compare installed packages with requirements.txt
-        run: bash .github/scripts/ci_test.sh compare-requirements "${{ matrix.req_file }}"
-
-      - name: Run PsychoPy pytest
-        run: bash .github/scripts/ci_test.sh pytest
-
-      - name: Run PsychoPy program
-        run: bash .github/scripts/ci_test.sh program
-
-      - name: Uninstall PsychoPy and verify cleanup
-        if: always()
-        run: bash .github/scripts/ci_test.sh uninstall
-
-      - name: Cleanup
+      - name: Clean up
         if: always()
         run: bash .github/scripts/ci_test.sh cleanup

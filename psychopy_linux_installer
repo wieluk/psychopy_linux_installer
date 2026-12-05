@@ -9,7 +9,7 @@
 #  License:       GNU General Public License v3.0
 # ===============================================================================
 
-SCRIPT_VERSION="3.1.0"
+SCRIPT_VERSION="3.2.0"
 
 # Define default values
 CURRENT_USER="$(id -un)"
@@ -61,8 +61,8 @@ CODE_TRANSLATOR_URL="git+https://gitlab.com/peircej/metapensiero.pj.git@4bdd1c0b
 PYPI_SEARCH_URL="git+https://github.com/wieluk/pypi-search@d77a58ee219b042fb4dc53c8912f3742aa6b31bd"
 
 # Shared curl retry/timeout options: small lookups vs. larger file downloads.
-CURL_RETRY_OPTS=(--retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30)
-CURL_DOWNLOAD_OPTS=(--retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300)
+CURL_RETRY_OPTS=(--retry 3 --retry-connrefused --retry-delay 2 --connect-timeout 10 --max-time 30)
+CURL_DOWNLOAD_OPTS=(--retry 3 --retry-connrefused --retry-delay 2 --connect-timeout 10 --max-time 300)
 
 # ===============================================================================
 # CORE UTILITY FUNCTIONS - Basic utilities used throughout the script
@@ -585,39 +585,39 @@ suggested_wxpython_wheel_url() {
     echo "${wx_url}/ubuntu-${release:-24.04}/"
 }
 
-# Lets the user pick a wxPython wheel folder on extras.wxpython.org or enter another index; prints its URL, or nothing on 'Cancel'.
+# Lets the user pick a wxPython wheel folder on extras.wxpython.org or enter another index; prints its URL, prints nothing for 'Build from source' and fails for 'Cancel installation'.
 select_wxpython_wheel_index() {
     local wx_url="https://extras.wxpython.org/wxPython4/extras/linux/gtk3"
-    local custom="Other_(enter_custom_URL)" selected response wx_version abi python_version
+    local custom="Other_(enter_custom_URL)" build="Build from source" cancel="Cancel installation" selected wx_version abi python_version
     local -a folders=()
-    command -v curl >/dev/null 2>&1 || return 1
 
-    mapfile -t folders < <(curl -s "${CURL_RETRY_OPTS[@]}" "${wx_url}/" | grep -oP '(?<=href=")[^/]+(?=/")' | grep -vE 'Parent|^$' | sort)
-    if [ ${#folders[@]} -eq 0 ]; then
-        log_message "WARNING: Could not fetch folder list from ${wx_url}." nolog
-        return 1
-    fi
-    folders+=("${custom}")
+    command -v curl >/dev/null 2>&1 && mapfile -t folders < <(curl -s "${CURL_RETRY_OPTS[@]}" "${wx_url}/" | grep -oP '(?<=href=")[^/]+(?=/")' | grep -vE 'Parent|^$' | sort)
+    [ ${#folders[@]} -eq 0 ] && log_message "WARNING: Could not fetch folder list from ${wx_url}." nolog
+    folders+=("${custom}" "${build}" "${cancel}")
     python_version="${PYTHON_VERSION:-${DEFAULT_OPTS[PYTHON_VERSION]}}"
     wx_version="${WXPYTHON_VERSION:-$(default_wxpython_version "${python_version}")}"
     abi=$(python_abi "${python_version}")
 
     while true; do
         selected=$(prompt_user "Select the folder matching your Linux distribution/version, or choose 'Other' to enter a custom URL.\nThis option might be useful if you are using a derivative of an available distro.\n\nWARNING: Selecting an incompatible wheel may cause the installation to fail, or PsychoPy may install but not work correctly." "${folders[@]}")
-        [ -z "${selected}" ] && return 1
-
-        if [ "${selected}" != "${custom}" ]; then
+        case "${selected}" in
+        "${build}") return 0 ;;
+        "${cancel}" | "") return 1 ;;
+        "${custom}") ;;
+        *)
             if curl -s "${CURL_RETRY_OPTS[@]}" "${wx_url}/${selected}/" | grep -qi "wx[pP]ython-${wx_version}-.*${abi}.*\.whl"; then
                 echo "${wx_url}/${selected}/"
                 return 0
             fi
-            response=$(prompt_user "No matching wxPython wheel was found in '${wx_url}/${selected}/' for wxPython version '${wx_version}' and Python ${python_version}.\nWould you like to try another folder or enter a custom URL?" \
-                "Try another folder" \
-                "Enter custom URL" \
-                "Cancel")
-            [ "${response}" = "Cancel" ] && return 0
-            [ "${response}" = "Try another folder" ] && continue
-        fi
+            case "$(prompt_user "No matching wxPython wheel was found in '${wx_url}/${selected}/' for wxPython version '${wx_version}' and Python ${python_version}.\nWhat would you like to do?" \
+                "Try another folder" "Enter custom URL" "${build}" "${cancel}")" in
+            "Try another folder") continue ;;
+            "Enter custom URL") ;;
+            "${build}") return 0 ;;
+            *) return 1 ;;
+            esac
+            ;;
+        esac
 
         selected=$(prompt_text_input "Enter the URL for a custom wxPython wheel index. You can find pre-built wheels for many Linux distributions here:\n ${wx_url}/" "$(suggested_wxpython_wheel_url)")
         [ -z "${selected}" ] && return 1
@@ -749,6 +749,7 @@ show_gui() {
         fi
         if [[ "${chosen}" == *"Custom wxPython wheel index"* ]]; then
             WXPYTHON_WHEEL_INDEX=$(select_wxpython_wheel_index) || exit 0
+            [ -z "${WXPYTHON_WHEEL_INDEX}" ] && BUILD_WXPYTHON=true
         fi
         if [[ "${chosen}" == *"Additional pip packages"* ]]; then
             ADDITIONAL_PACKAGES=$(gui_dialog --entry --title="Additional Packages" --entry-text="" \
@@ -778,7 +779,7 @@ show_gui() {
     rows=(TRUE "Add PsychoPy to system PATH" FALSE "Run in non-interactive mode" FALSE "Force overwrite of existing directory")
     if [ "${STUDIO}" = false ]; then
         rows+=(FALSE "Remove PsychoPy user settings (${HOME}/.psychopy3)" TRUE "Install font packages" FALSE "Remove build packages and uv cache after installation")
-        [ -z "${WXPYTHON_WHEEL_INDEX}" ] && rows+=(FALSE "Build wxPython from source")
+        [ -z "${WXPYTHON_WHEEL_INDEX}" ] && [ "${BUILD_WXPYTHON}" != true ] && rows+=(FALSE "Build wxPython from source")
     fi
     options=$(gui_dialog --list --checklist --title="Additional Options" --text="Select additional options:" \
         --column="Select" --column="Option" "${rows[@]}") || exit 0
@@ -1725,10 +1726,13 @@ install_wxpython() {
             log_message "WARNING: All automatic wxPython wheel installations failed."
             suggest_wxpython_wheel_index
             index=""
-            if [ "${NON_INTERACTIVE}" = false ] && [ "$(prompt_user "No suitable wxPython wheel was found.\nWould you like to manually select a wheel index before building from source?" \
-                "Select wheel index" \
-                "Build from source")" = "Select wheel index" ]; then
-                index=$(select_wxpython_wheel_index)
+            if [ "${NON_INTERACTIVE}" = false ]; then
+                case "$(prompt_user "No suitable wxPython wheel was found.\nWould you like to select a wheel index, or build wxPython from source (this can take 30 minutes or more)?" \
+                    "Select wheel index" "Build from source" "Cancel installation")" in
+                "Select wheel index") index=$(select_wxpython_wheel_index) || cancel_installation ;;
+                "Build from source") ;;
+                *) cancel_installation ;;
+                esac
             fi
             if [ -z "${index}" ] || ! install_wxpython_from_index "${index}"; then
                 log_message "INFO: Building wxPython from source ..."
@@ -1743,6 +1747,11 @@ install_wxpython() {
         log_message "ERROR: wxPython '${WXPYTHON_VERSION}' is installed but cannot be imported. Re-run with '--build-wxpython' to build it from source against this system's libraries."
     fi
     check_wxpython_webview
+}
+
+# Stops at the user's request once the installation directory exists; a later run replaces what is there.
+cancel_installation() {
+    log_message "ERROR: Installation cancelled by user. Running the installer again replaces the unfinished installation in '${PSYCHOPY_DIR}'." nolog
 }
 
 # Installs a prebuilt wxPython wheel with the given uv options, such as '--find-links URL', and keeps it only if it loads.

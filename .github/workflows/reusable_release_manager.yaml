@@ -1,207 +1,63 @@
 name: reusable release manager
 
+# check-release: compares the installer's version with the newest release and outputs no-release, patch-release or release.
+# create-pre-release: creates the version's release as a pre-release if it doesn't exist yet and uploads the installer and README.
+# create-release: turns the pre-release into the latest full release.
+
 on:
   workflow_call:
     inputs:
       release-method:
         required: true
         type: string
-        description: "Specify the release method: check-release, create-pre-release, or create-release"
+        description: "check-release, create-pre-release or create-release"
     outputs:
       result:
-        description: "Result of the check-release step"
-        value: ${{ jobs.check-release.outputs.result }}
+        description: "Result of check-release"
+        value: ${{ jobs.release.outputs.result }}
 
 jobs:
-  extract-version:
+  release:
+    name: ${{ inputs.release-method }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
-      installer-version: ${{ steps.extract.outputs.installer_version }}
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v7
-        with:
-          token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
-      - name: Extract Installer Version
-        id: extract
-        run: |
-          INSTALLER_VERSION=$(./psychopy_linux_installer --version)
-          if [ -z "$INSTALLER_VERSION" ]; then
-            echo "Error: Failed to extract version from script."
-            exit 1
-          fi
-          echo "installer_version=$INSTALLER_VERSION" >> $GITHUB_OUTPUT
-
-  check-release:
-    if: ${{ inputs.release-method == 'check-release' }}
-    needs: extract-version
-    runs-on: ubuntu-latest
-    outputs:
-      result: ${{ steps.release-checker.outputs.result }}
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v7
-        with:
-          token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
-      - name: Check if release exists and detect version bump type
-        id: release-checker
-        env:
-          GITHUB_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          INSTALLER_VERSION: ${{ needs.extract-version.outputs.installer-version }}
-        run: |
-          API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases"
-          RESPONSE=$(curl -s -H "Authorization: token $GITHUB_TOKEN" "$API_URL")
-
-          # Find the latest release tag
-          LATEST_TAG=$(echo "$RESPONSE" | jq -r '[.[].tag_name | sub("^v";"")] | sort_by(split(".") | map(tonumber)) | last')
-          if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" == "null" ]; then
-            # No previous release, so this is a normal release
-            echo "result=release" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          CUR="${INSTALLER_VERSION}"
-          PREV="${LATEST_TAG}"
-
-          # Parse versions into major, minor, patch
-          IFS='.' read -r CUR_MAJ CUR_MIN CUR_PATCH <<< "$CUR"
-          IFS='.' read -r PREV_MAJ PREV_MIN PREV_PATCH <<< "$PREV"
-
-          # 1. If versions are identical, no release
-          if [ "$CUR_MAJ" = "$PREV_MAJ" ] && [ "$CUR_MIN" = "$PREV_MIN" ] && [ "$CUR_PATCH" = "$PREV_PATCH" ]; then
-            echo "No version increase."
-            echo "result=no-release" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # 2. If major or minor increased, it's a release
-          if [ "$CUR_MAJ" != "$PREV_MAJ" ] || [ "$CUR_MIN" != "$PREV_MIN" ]; then
-            echo "Major or minor version increased."
-            echo "result=release" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # 3. If only patch increased, it's a patch-release
-          if [ "$CUR_PATCH" != "$PREV_PATCH" ]; then
-            echo "Only patch version increased."
-            echo "result=patch-release" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # 4. Should not reach here, error
-          echo "Unexpected version comparison result."
-          exit 1
-
-  create-pre-release:
-    if: ${{ inputs.release-method == 'create-pre-release' }}
-    needs: extract-version
-    runs-on: ubuntu-latest
+      result: ${{ steps.check.outputs.result }}
+    env:
+      # The PAT secret is used when it is set, as before.
+      GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
-      - name: Create release if not exists
-        env:
-          GITHUB_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          INSTALLER_VERSION: ${{ needs.extract-version.outputs.installer-version }}
+
+      - name: Read the installer version
+        run: echo "VERSION=$(./psychopy_linux_installer --version)" >> "$GITHUB_ENV"
+
+      - name: Check whether this version needs a release
+        id: check
+        if: inputs.release-method == 'check-release'
         run: |
-          RELEASE_TAG="v${INSTALLER_VERSION}"
-          API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}"
-          RESPONSE=$(curl -s -H "Authorization: token $GITHUB_TOKEN" "$API_URL")
-          if echo "$RESPONSE" | grep -q '"id":'; then
-            echo "Release ${RELEASE_TAG} already exists."
-            echo "release_exists=true" >> $GITHUB_ENV
-            UPLOAD_URL=$(echo "$RESPONSE" | jq -r '.upload_url' | sed 's/{?name,label}//')
-            echo "upload_url=$UPLOAD_URL" >> $GITHUB_ENV
+          latest=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | sed 's/^v//' | sort -V | tail -n1)
+          # A new major or minor version (or the first release) is a full release with new wheels; a new patch version reuses the wheels.
+          if [ -z "${latest}" ] || [ "${VERSION%.*}" != "${latest%.*}" ]; then
+            result=release
+          elif [ "${VERSION}" != "${latest}" ]; then
+            result=patch-release
           else
-            echo "Release ${RELEASE_TAG} does not exist. Creating release with auto-generated notes."
-            CREATE_RESPONSE=$(curl -s -X POST \
-              -H "Authorization: token $GITHUB_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d @- "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" <<EOF
-          {
-            "tag_name": "${RELEASE_TAG}",
-            "name": "${RELEASE_TAG}",
-            "draft": false,
-            "prerelease": true,
-            "generate_release_notes": true
-          }
-          EOF
-          )
-            
-            if echo "$CREATE_RESPONSE" | grep -q '"id":'; then
-              echo "release_exists=false" >> $GITHUB_ENV
-              UPLOAD_URL=$(echo "$CREATE_RESPONSE" | jq -r '.upload_url' | sed 's/{?name,label}//')
-              echo "upload_url=$UPLOAD_URL" >> $GITHUB_ENV
-            else
-              echo "Failed to create release."
-              echo "Error response: $CREATE_RESPONSE"
-              exit 1
-            fi
+            result=no-release
           fi
+          echo "Installer ${VERSION}, newest release ${latest:-none}: ${result}"
+          echo "result=${result}" >> "$GITHUB_OUTPUT"
 
-          RELEASE_ID=$(curl -s -H "Authorization: token $GITHUB_TOKEN" "$API_URL" | jq -r '.id')
-
-          # Uploading an existing asset name fails and would leave a stale script on the release.
-          upload_asset() {
-            local file="$1" content_type="$2" asset_id
-            asset_id=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" |
-              jq -r --arg name "$file" '.[] | select(.name == $name) | .id')
-            if [ -n "$asset_id" ]; then
-              echo "Replacing existing release asset '$file' (id $asset_id)."
-              curl -sS --fail -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
-                "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
-            fi
-            curl -sS --fail -o /dev/null -H "Authorization: token $GITHUB_TOKEN" \
-              -H "Content-Type: ${content_type}" \
-              --data-binary @"$file" \
-              "${UPLOAD_URL}?name=${file}"
-          }
-
-          if [ -f "README.md" ]; then
-            upload_asset README.md text/markdown
-          fi
-
-          if [ -f "psychopy_linux_installer" ]; then
-            upload_asset psychopy_linux_installer application/x-shellscript
-          fi
-
-  create-release:
-    if: ${{ inputs.release-method == 'create-release' }}
-    needs: extract-version
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          token: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
-      - name: Update release from pre-release to full release
-        env:
-          GITHUB_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          INSTALLER_VERSION: ${{ needs.extract-version.outputs.installer-version }}
+      # The tag goes on the commit this run tests, even if main has moved on since.
+      - name: Create the pre-release and upload the installer
+        if: inputs.release-method == 'create-pre-release'
         run: |
-          RELEASE_TAG="v${INSTALLER_VERSION}"
-          API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}"
-          RESPONSE=$(curl -s -H "Authorization: token $GITHUB_TOKEN" "$API_URL")
-          RELEASE_ID=$(echo "$RESPONSE" | jq -r '.id')
-          if [ -z "$RELEASE_ID" ] || [ "$RELEASE_ID" == "null" ]; then
-            echo "Failed to retrieve release ID for tag ${RELEASE_TAG}"
-            exit 1
-          fi
+          gh release view "v${VERSION}" > /dev/null 2>&1 ||
+            gh release create "v${VERSION}" --target "${GITHUB_SHA}" --title "v${VERSION}" --prerelease --generate-notes
+          gh release upload "v${VERSION}" psychopy_linux_installer README.md --clobber
 
-          PATCH_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
-          PATCH_RESPONSE=$(curl -s -X PATCH \
-            -H "Authorization: token $GITHUB_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d '{"prerelease": false}' \
-            "$PATCH_URL")
-          if echo "$PATCH_RESPONSE" | grep -q '"id":'; then
-            echo "Successfully updated release ${RELEASE_TAG} to a full release."
-          else
-            echo "Failed to update release."
-            echo "Response: $PATCH_RESPONSE"
-            exit 1
-          fi
+      - name: Turn the pre-release into the latest release
+        if: inputs.release-method == 'create-release'
+        run: gh release edit "v${VERSION}" --prerelease=false --latest

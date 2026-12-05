@@ -4,10 +4,10 @@
 #
 # Usage: ci_test.sh COMMAND [ARGS...]
 #   setup                       create the test user and install Xvfb and a null ALSA device
+#   pretend linuxmint-22        make the system report itself as that distribution
 #   install INSTALLER_ARGS...   run the installer into /tmp_dir/psychopy
 #   show-log                    print the newest installer log
-#   verify VERSION              check the version via start_psychopy and PATH, and that wx imports
-#   verify-studio               check that the Studio wrapper and AppImage are executable
+#   verify KIND [VERSION]       classic or requirements: start_psychopy and PATH report the version and wx imports; studio: the AppImage is in place
 #   compare-requirements FILE   report packages that differ from a requirements file
 #   pytest                      run the PsychoPy tests under Xvfb
 #   program                     run the test experiment under Xvfb
@@ -55,8 +55,10 @@ setup() {
     esac
 
     ${SUDO} useradd -m -s /bin/bash "${TEST_USER}"
-    # !requiretty: some distros (e.g. opensuse) default to requiring a tty for sudo even with NOPASSWD.
-    printf '%s\n' "${TEST_USER} ALL=(ALL) NOPASSWD:ALL" "Defaults:${TEST_USER} !requiretty" | ${SUDO} tee "/etc/sudoers.d/${TEST_USER}" >/dev/null
+    local rules="${TEST_USER} ALL=(ALL) NOPASSWD:ALL"
+    # Some distros (openSUSE) make classic sudo require a tty even with NOPASSWD; sudo-rs (Ubuntu 26.04) doesn't know the setting.
+    sudo --version 2>/dev/null | grep -q '^Sudo version' && rules+=$'\n'"Defaults:${TEST_USER} !requiretty"
+    echo "${rules}" | ${SUDO} tee "/etc/sudoers.d/${TEST_USER}" >/dev/null
     ${SUDO} chmod 0440 "/etc/sudoers.d/${TEST_USER}"
     ${SUDO} mkdir -p "/home/${TEST_USER}/work"
     ${SUDO} cp -r "${GITHUB_WORKSPACE}"/. "/home/${TEST_USER}/work/"
@@ -76,6 +78,22 @@ pcm.surround71 { type plug; slave.pcm "null"; }
 EOF
 }
 
+# Linux Mint has no container image; Ubuntu 24.04 that reports itself as Mint 22 tests the Ubuntu base wheel fallback.
+pretend() {
+    [ "$1" = "linuxmint-22" ] || { echo "Unknown distribution '$1'" >&2; exit 1; }
+    ${SUDO} rm -f /etc/os-release
+    ${SUDO} tee /etc/os-release <<'EOF'
+NAME="Linux Mint"
+VERSION="22.1 (Xia)"
+ID=linuxmint
+ID_LIKE="ubuntu debian"
+PRETTY_NAME="Linux Mint 22.1"
+VERSION_ID="22.1"
+VERSION_CODENAME=xia
+UBUNTU_CODENAME=noble
+EOF
+}
+
 install() {
     ${SUDO} rm -rf /tmp_dir
     ${SUDO} mkdir /tmp_dir
@@ -85,40 +103,33 @@ install() {
 
 show_log() {
     local log_file
-    log_file=$(find /tmp /tmp_dir -name 'psychopy_linux_installer_*.log' -type f -print0 2>/dev/null | xargs -r -0 ls -t 2>/dev/null | head -n1)
-    if [ -n "${log_file}" ]; then
-        echo "=== Found installation log: ${log_file} ==="
-        cat "${log_file}"
-        echo "==== End of log ===="
-    else
+    log_file=$(${SUDO} find /tmp /tmp_dir -name 'psychopy_linux_installer_*.log' -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-)
+    if [ -z "${log_file}" ]; then
         echo "No installation logs found in either /tmp or /tmp_dir"
+        return 0
     fi
+    echo "=== Found installation log: ${log_file} ==="
+    # The log is private to the test user.
+    ${SUDO} cat "${log_file}"
+    echo "==== End of log ===="
 }
 
 verify() {
-    local version="$1"
+    local kind="$1" version="${2:-}" pattern="PsychoPy3, version"
+    if [ "${kind}" = "studio" ]; then
+        # Studio is a GUI app; "-v" launches it instead of printing a version, so only check that the wrapper and AppImage are executable.
+        as_test_user "[ -x ${INSTALL}/start_psychopy ] && find ${INSTALL} -maxdepth 1 -name 'PsychoPy_Studio_*.AppImage' -executable | grep -q ." ||
+            { echo "PsychoPy Studio installation verification failed: wrapper or AppImage missing/not executable."; exit 1; }
+        return 0
+    fi
     [ "${version}" = "latest" ] && version=$(curl -s "https://pypi.org/pypi/psychopy/json" | jq -r .info.version)
-    if ! as_test_user "${INSTALL}/start_psychopy -v" | grep -qE "PsychoPy3, version ${version}"; then
-        echo "PsychoPy version check failed in venv. Expected version: ${version}"
-        exit 1
-    fi
-    if ! as_test_user "psychopy -v" | grep -qE "PsychoPy3, version ${version}"; then
-        echo "psychopy not found in PATH or wrong version. Expected version: ${version}"
-        exit 1
-    fi
+    [ -n "${version}" ] && pattern+=" ${version}"
+    as_test_user "${INSTALL}/start_psychopy -v" | grep -qE "${pattern}" ||
+        { echo "start_psychopy -v doesn't report '${pattern}'"; exit 1; }
+    as_test_user "psychopy -v" | grep -qE "${pattern}" ||
+        { echo "psychopy not found in PATH or it doesn't report '${pattern}'"; exit 1; }
     # Neither -v nor pytest imports wx, so a missing runtime library would otherwise only break the GUI.
-    if ! as_test_user "${INSTALL}/.venv/bin/python -c 'import wx'"; then
-        echo "wxPython cannot be imported"
-        exit 1
-    fi
-}
-
-# Studio is a GUI app; "-v" launches it instead of printing a version, so only check that the wrapper and AppImage are executable.
-verify_studio() {
-    if ! as_test_user "[ -x ${INSTALL}/start_psychopy ] && find ${INSTALL} -maxdepth 1 -name 'PsychoPy_Studio_*.AppImage' -executable | grep -q ."; then
-        echo "PsychoPy Studio installation verification failed: wrapper or AppImage missing/not executable."
-        exit 1
-    fi
+    as_test_user "${INSTALL}/.venv/bin/python -c 'import wx'" || { echo "wxPython cannot be imported"; exit 1; }
 }
 
 # Only reports: requirements the installer adjusts for Linux are expected to differ.
@@ -172,6 +183,11 @@ run_program() {
 
 uninstall() {
     local path fail=0
+    # A failed install has already failed the job; there is nothing to uninstall then.
+    if [ ! -e "${INSTALL}/start_psychopy" ]; then
+        echo "Nothing to uninstall: ${INSTALL}/start_psychopy doesn't exist."
+        return 0
+    fi
     as_test_user "${INSTALL}/start_psychopy --uninstall --non-interactive=y"
     sleep 5
     for path in "/usr/local/bin/psychopy" "/home/${TEST_USER}/.local/bin/psychopy" \
@@ -183,6 +199,8 @@ uninstall() {
         fi
     done
     [ "${fail}" -eq 0 ] || exit 1
+    # The uninstaller removes system packages; sudo must still work afterwards.
+    as_test_user "sudo -n true" || { echo "FAIL: sudo no longer works after uninstalling"; exit 1; }
     echo "Uninstall cleanup verified: venv, PATH symlink, and desktop shortcuts were all removed."
 }
 
@@ -195,10 +213,10 @@ command="${1:?Usage: $0 COMMAND [ARGS...]}"
 shift
 case "${command}" in
 setup) setup ;;
+pretend) pretend "$@" ;;
 install) install "$@" ;;
 show-log) show_log ;;
 verify) verify "$@" ;;
-verify-studio) verify_studio ;;
 compare-requirements) compare_requirements "$@" ;;
 pytest) run_pytest ;;
 program) run_program ;;

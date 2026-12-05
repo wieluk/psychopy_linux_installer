@@ -1204,6 +1204,35 @@ assert_eq "a given wheel index is tried first" "index cache pypi extras github b
 assert_eq "the first source that works ends the search" "cache pypi extras" "$(FIRST_WORKING=extras wx_order_case)"
 assert_eq "--build-wxpython skips the wheels" "build" "$(FORCE_BUILD=true FIRST_WORKING=none wx_order_case)"
 
+# No wheel anywhere and the user is asked: ANSWER is the reply to the first prompt, PICKED what the folder picker returns ("cancel" fails it).
+# shellcheck disable=SC2034  # read by the sourced install_wxpython
+wx_prompt_case() {
+    (
+        UV_INSTALL_DIR="$(mktemp -d)"
+        printf '#!/bin/sh\nexit 0\n' >"${UV_INSTALL_DIR}/uv" && chmod +x "${UV_INSTALL_DIR}/uv"
+        WXPYTHON_VERSION=4.3.2 BUILD_WXPYTHON=false NON_INTERACTIVE=false WXPYTHON_WHEEL_INDEX="" PSYCHOPY_DIR=/opt/psychopy/x
+        resolve_pypi_version() { :; }
+        check_pypi_python_compatibility() { :; }
+        wxpython_loads() { :; }
+        check_wxpython_webview() { :; }
+        suggest_wxpython_wheel_index() { :; }
+        install_wxpython_from_local_cache() { return 1; }
+        install_wxpython_wheel() { return 1; }
+        install_wxpython_from_github() { return 1; }
+        prompt_user() { echo "${ANSWER}"; }
+        select_wxpython_wheel_index() { [ "${PICKED}" = "cancel" ] && return 1; echo "${PICKED}"; }
+        install_wxpython_from_index() { echo "INDEX $1"; }
+        build_wxpython() { echo "BUILD"; }
+        log_message() { case "$1" in ERROR:*) echo "STOPPED"; exit 1 ;; esac; }
+        install_wxpython
+    ) 2>&1 | tr '\n' ' ' | xargs
+}
+assert_eq "'Build from source' builds" "BUILD" "$(ANSWER="Build from source" wx_prompt_case)"
+assert_eq "'Cancel installation' stops without building" "STOPPED" "$(ANSWER="Cancel installation" wx_prompt_case)"
+assert_eq "a picked index is installed" "INDEX https://x/" "$(ANSWER="Select wheel index" PICKED="https://x/" wx_prompt_case)"
+assert_eq "'Build from source' in the folder picker builds" "BUILD" "$(ANSWER="Select wheel index" PICKED="" wx_prompt_case)"
+assert_eq "'Cancel installation' in the folder picker stops without building" "STOPPED" "$(ANSWER="Select wheel index" PICKED="cancel" wx_prompt_case)"
+
 # ===============================================================================
 # Summary
 # ===============================================================================
