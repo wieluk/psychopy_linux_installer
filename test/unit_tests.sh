@@ -814,6 +814,86 @@ RELEASE_JSON='{"assets":[]}'
 assert_true  "no published checksum falls back to HTTPS only" -- verify_case
 rm -f "${asset_file}"
 
+print_header "removable_packages"
+
+# Installed packages and what each depends on; 'other' was installed by the user and needs libB.
+declare -A FAKE_DEPENDS=([other]="libB" [libA]="libC" [libB]="" [libC]="")
+# Removal fails when a package staying installed depends on one being removed, like 'pacman -Rp' and 'rpm -e --test'.
+fake_noncascading_remove() {
+    local pkg dep
+    for pkg in "${!FAKE_DEPENDS[@]}"; do
+        [[ " $* " == *" ${pkg} "* ]] && continue
+        for dep in ${FAKE_DEPENDS[${pkg}]}; do
+            [[ " $* " == *" ${dep} "* ]] && return 1
+        done
+    done
+    return 0
+}
+assert_eq "pacman: keeps what other software needs, removes the rest" "libA libC" "$(
+    PKG_MANAGER=pacman
+    pacman() { shift; fake_noncascading_remove "$@"; }
+    removable_packages libA libB libC | sort | xargs
+)"
+assert_eq "rpm: everything goes when nothing outside depends on it" "libA libC" "$(
+    PKG_MANAGER=dnf
+    rpm() { shift 2; fake_noncascading_remove "$@"; }
+    removable_packages libA libC | sort | xargs
+)"
+# apt cascades: removing libB would also remove 'other', which isn't ours.
+assert_eq "apt: a removal that would cascade outside the set is skipped" "libA libC" "$(
+    PKG_MANAGER=apt-get
+    apt-get() {
+        local pkg
+        shift 2
+        for pkg in "$@"; do
+            echo "Remv ${pkg} [1.0]"
+            [ "${pkg}" = libB ] && echo "Remv other:amd64 [1.0]"
+        done
+        return 0
+    }
+    removable_packages libA libB libC | sort | xargs
+)"
+
+print_header "needs_sudo"
+
+assert_true  "permission denied asks for sudo" -- needs_sudo 1 "mkdir: cannot create directory '/opt/x': Permission denied"
+assert_true  "apt lock file asks for sudo" -- needs_sudo 100 "E: Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied)"
+assert_true  "pacman root message asks for sudo" -- needs_sudo 1 "error: you cannot perform this operation unless you are root."
+assert_false "a missing package is not a permission problem" -- needs_sudo 100 "E: Unable to locate package foo"
+assert_false "success never asks for sudo" -- needs_sudo 0 ""
+
+print_header "command_needs_root"
+
+if [ "${EUID}" -ne 0 ]; then
+    root_dir="$(mktemp -d)"
+    assert_true  "the package manager needs root" -- bash -c "$(declare -f command_needs_root); PKG_MANAGER=apt-get; command_needs_root apt-get install x"
+    assert_true  "a path under an unwritable directory needs root" -- command_needs_root mkdir -p /proc/psychopy/x
+    assert_true  "writing into /etc from sh -c needs root" -- command_needs_root sh -c "printf x > /etc/x"
+    assert_false "a path the user can write does not" -- command_needs_root mkdir -p "${root_dir}/new/dir"
+    rm -rf "${root_dir}"
+else
+    echo "Skipped: running as root."
+fi
+
+print_header "generated start_psychopy"
+
+wrapper_dir="$(mktemp -d)"
+# shellcheck disable=SC2034  # read by the sourced create_start_psychopy_wrapper
+wrapper_output=$(
+    PSYCHOPY_DIR="${wrapper_dir}/PsychoPy-test" INSTALL_DIR="${wrapper_dir}" PKG_MANAGER=apt-get
+    UNIVERSAL_PKG_FILE="${wrapper_dir}/.pkgs" UV_INSTALL_DIR="${wrapper_dir}/.uv" PYTHON_INSTALL_DIR="${wrapper_dir}/.python"
+    TARGET_USERS=("$(id -un)") DESKTOP_SHORTCUTS=none DISABLE_PATH=true STUDIO=false PSYCHOPY_VERSION=2026.2.5 PSYCHOPY_GIT_TAG=false
+    PACKAGES_INSTALLED_BY_SCRIPT=(libfoo) DESKTOP_FILES=() PSYCHOPY_LAUNCHER_LINK=()
+    mkdir -p "${PSYCHOPY_DIR}"
+    set_shared_permissions() { :; }
+    create_start_psychopy_wrapper
+    bash -n "${PSYCHOPY_DIR}/start_psychopy" && echo "SYNTAX_OK"
+    grep -c '^removable_packages ()' "${PSYCHOPY_DIR}/start_psychopy"
+)
+assert_contains "start_psychopy is valid bash" "${wrapper_output}" "SYNTAX_OK"
+assert_contains "start_psychopy carries the shared removal logic" "${wrapper_output}" $'\n1'
+rm -rf "${wrapper_dir}"
+
 # ===============================================================================
 # Regression guards for installer hygiene fixes
 # ===============================================================================

@@ -240,23 +240,50 @@ uses_psychopy_app_module() {
         is_version_greater "${PSYCHOPY_VERSION}" "2026.1.99"
 }
 
-# Decides whether a failed command's exit code looks like a permission problem.
+# Decides from its output whether a failed command lacked permissions; other failures are reported as they are instead of being retried with sudo.
 needs_sudo() {
     local exit_code="${1}"
     local error_output="${2}"
 
-    case ${exit_code} in
-    0) return 1 ;;
-    1 | 2 | 5 | 10 | 13 | 32 | 77 | 100 | 126 | 127) return 0 ;;
-    *)
-        log_message "WARNING: Unhandled exit code '${exit_code}'. Error output: '${error_output}'. Attempting to continue ..."
-        return 1
-        ;;
-    esac
+    [ "${exit_code}" -eq 0 ] && return 1
+    grep -qiE 'permission denied|operation not permitted|are you root|must be root|unless you are root|only root|superuser|root privileges|could not open lock file|unable to acquire' <<<"${error_output}"
 }
 
+# True when a command can't work without root: system administration tools, or a path argument this user can't write.
+command_needs_root() {
+    local arg path
+    [ "${EUID}" -eq 0 ] && return 1
+    case "${1}" in
+    "${PKG_MANAGER}" | groupadd | groupdel | usermod | runuser | mount) return 0 ;;
+    esac
+    for arg in "${@:2}"; do
+        case "${arg}" in
+        /*)
+            path="${arg}"
+            while [ ! -e "${path}" ] && [ "${path}" != "/" ]; do
+                path=$(dirname "${path}")
+            done
+            [ -w "${path}" ] || return 0
+            ;;
+        *" /etc/"* | *" /usr/"* | *'"/etc/'* | *'"/usr/'*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# A NOPASSWD rule doesn't stop 'sudo -v' from asking for a password when another rule needs one, so try without a prompt first.
 sudo_prime() {
-    sudo -v
+    sudo -n true 2>/dev/null || sudo -v
+}
+
+# Runs a command as root; root itself, as in containers, may have no sudo installed.
+run_as_root() {
+    if [ "${EUID}" -eq 0 ]; then
+        log "${@}"
+    else
+        sudo_prime
+        log sudo -E "${@}"
+    fi
 }
 
 # Raises the sudo timestamp timeout so 'auto' mode doesn't re-prompt for a password repeatedly.
@@ -272,20 +299,22 @@ setup_temporary_sudo_timeout() {
     sudo_wrapper chmod 440 ${TEMP_SUDOERS}
 }
 
-# Reacts to a command that appears to need sudo, according to the current --sudo-mode.
+# Reacts to a command that needs sudo, according to the current --sudo-mode. The first argument says why.
 handle_sudo_request() {
     local response retry_text
+    local reason="${1}"
+    shift
     local command=("${@}")
 
     case "${SUDO_MODE}" in
     ask)
         if ${is_pkg_manager_command}; then
-            retry_text="Retry with sudo (this and future '${PKG_MANAGER}' commands)"
+            retry_text="Use sudo (this and future '${PKG_MANAGER}' commands)"
         else
-            retry_text="Retry with sudo"
+            retry_text="Use sudo"
         fi
 
-        response=$(prompt_user "Command '${command[*]}' failed with error: \n'${error_output}'.\n\nHow would you like to proceed?" \
+        response=$(prompt_user "Command '${command[*]}' ${reason}\n\nHow would you like to proceed?" \
             "${retry_text}" \
             "Automatically use sudo" \
             "Continue without sudo" \
@@ -296,9 +325,8 @@ handle_sudo_request() {
             if ${is_pkg_manager_command}; then
                 PKG_MANAGER_PERMISSION=true
             fi
-            log_message "INFO: Retrying command '${command[*]}' with sudo ..."
-            sudo_prime
-            log sudo -E "${command[@]}"
+            log log_message "INFO: Running '${command[*]}' with sudo ..."
+            run_as_root "${command[@]}"
             ;;
         "Continue without sudo")
             return 1
@@ -307,12 +335,8 @@ handle_sudo_request() {
             SUDO_MODE=auto
             sudo_prime
             setup_temporary_sudo_timeout
-            log_message "INFO: Retrying command '${command[*]}' with sudo (sudo-mode set to auto) ..."
-            log sudo -E "${command[@]}"
-            ;;
-        "Quit")
-            log_message "INFO: Exiting."
-            exit 0
+            log log_message "INFO: Running '${command[*]}' with sudo (sudo-mode set to auto) ..."
+            run_as_root "${command[@]}"
             ;;
         *)
             log_message "INFO: Exiting."
@@ -326,32 +350,42 @@ handle_sudo_request() {
         if ${is_pkg_manager_command}; then
             PKG_MANAGER_PERMISSION=true
         fi
-        log log_message "WARNING: Command '${command[*]}' failed with: '${error_output}'. Using sudo ..."
-        log sudo -E "${command[@]}"
+        log log_message "INFO: Command '${command[*]}' ${reason} Using sudo ..."
+        run_as_root "${command[@]}"
         ;;
     continue)
-        log log_message "WARNING: Command '${command[*]}' failed with: '${error_output}'. Continuing without sudo ..."
+        log log_message "WARNING: Command '${command[*]}' ${reason} Continuing without sudo ..."
         return 1
         ;;
     error)
-        log_message "WARNING: Command '${command[*]}' failed with '${error_output}'. Sudo is required, but mode is set to 'error'."
+        log_message "WARNING: Command '${command[*]}' ${reason} Sudo is required, but mode is set to 'error'."
         exit 1
         ;;
     esac
 }
 
-# Manages sudo usage and command retries when permissions are insufficient.
+# Runs a command, using sudo according to --sudo-mode when it needs root.
 sudo_wrapper() {
     local error_output exit_code
     local command=("${@}")
     local is_pkg_manager_command=false
     local log_size_before=0
 
-    is_pkg_manager_command=$([ "${1}" == "${PKG_MANAGER}" ] && echo true || echo false)
+    [ "${1}" == "${PKG_MANAGER}" ] && is_pkg_manager_command=true
+
+    if [ "${EUID}" -eq 0 ]; then
+        log "${command[@]}"
+        return
+    fi
 
     if [[ "${SUDO_MODE}" == "force" || ("${is_pkg_manager_command}" == true && "${PKG_MANAGER_PERMISSION}" == true) ]]; then
-        sudo_prime
-        log sudo -E "${command[@]}"
+        run_as_root "${command[@]}"
+        return
+    fi
+
+    # Known to need root: go to sudo straight away rather than running it once just to see it fail.
+    if command_needs_root "${command[@]}"; then
+        handle_sudo_request "needs administrator rights." "${command[@]}"
         return
     fi
 
@@ -359,12 +393,13 @@ sudo_wrapper() {
     [ -f "${LOG_FILE}" ] && log_size_before=$(wc -c <"${LOG_FILE}")
     log "${command[@]}"
     exit_code=$?
-    if [ "${exit_code}" -ne 0 ]; then
-        error_output=$(tail -c +"$((log_size_before + 1))" "${LOG_FILE}" 2>/dev/null)
-    fi
+    [ "${exit_code}" -eq 0 ] && return 0
+    error_output=$(tail -c +"$((log_size_before + 1))" "${LOG_FILE}" 2>/dev/null)
     if needs_sudo "${exit_code}" "${error_output}"; then
-        handle_sudo_request "${command[@]}"
+        handle_sudo_request "failed with error: '${error_output}'." "${command[@]}"
+        return
     fi
+    return "${exit_code}"
 }
 
 # Makes a path owned by the current user and readable/executable by all users.
@@ -1136,15 +1171,22 @@ prompt_text_input() {
 # ENVIRONMENT DETECTION - System information gathering
 # ===============================================================================
 
-# Try to connect to github.com
+# Checks internet access the way the downloads reach it: curl honours https_proxy and friends, a raw /dev/tcp connection does not.
 check_connection() {
-    if (bash -c "echo >/dev/tcp/github.com/443" &>/dev/null); then
-        return 0
-    elif (bash -c "echo >/dev/tcp/google.com/443" &>/dev/null); then
+    local url host
+    if command -v curl >/dev/null 2>&1; then
+        for url in https://github.com https://pypi.org; do
+            curl -s --head -o /dev/null "${CURL_RETRY_OPTS[@]}" --retry 0 "${url}" && return 0
+        done
+    elif [ -n "${https_proxy}${HTTPS_PROXY}${all_proxy}${ALL_PROXY}" ]; then
+        # Without curl a proxy can't be tested here; the first download reports a real problem.
         return 0
     else
-        log_message "ERROR: No internet connection. This script requires internet access to download packages." nolog
+        for host in github.com pypi.org; do
+            (echo >"/dev/tcp/${host}/443") &>/dev/null && return 0
+        done
     fi
+    log_message "ERROR: No internet connection. This script requires internet access to download packages. Behind a proxy, set 'https_proxy' (and install curl)." nolog
 }
 
 # Downloads the latest installer to a file and checks it against its published checksum, keeping the current script's permissions.
@@ -1326,7 +1368,7 @@ update_package_manager() {
 # Checks if the provided package is installed.
 is_package_installed() {
     case "${PKG_MANAGER}" in
-    apt-get) dpkg -s "$1" &>/dev/null ;;
+    apt-get) dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null | grep -q '^ii' ;;
     yum | dnf) rpm -q "$1" &>/dev/null ;;
     pacman) pacman -Q "$1" &>/dev/null ;;
     zypper) rpm -q "$1" &>/dev/null ;;
@@ -1402,6 +1444,56 @@ filter_installable_packages() {
     fi
 }
 
+# Lists the names of all installed packages, to tell exactly what an install command added.
+list_installed_packages() {
+    case "${PKG_MANAGER}" in
+    apt-get) dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1 == "ii" {print $2}' ;;
+    yum | dnf | zypper) rpm -qa --queryformat '%{NAME}\n' 2>/dev/null ;;
+    pacman) pacman -Qq 2>/dev/null ;;
+    esac | sort -u
+}
+
+# True when removing the given packages takes nothing outside the allowed list (first argument, space separated).
+removal_is_contained() {
+    local allowed=" ${1} " pkg output
+    shift
+    case "${PKG_MANAGER}" in
+    apt-get)
+        output=$(apt-get -s remove "${@}" 2>/dev/null) || return 1
+        while read -r pkg; do
+            [[ "${allowed}" == *" ${pkg%%:*} "* ]] || return 1
+        done < <(awk '/^Remv / {print $2}' <<<"${output}")
+        ;;
+    yum | dnf | zypper) rpm -e --test "${@}" &>/dev/null ;;
+    pacman) pacman -Rp "${@}" &>/dev/null ;;
+    *) return 1 ;;
+    esac
+}
+
+# Prints the packages from the arguments that can be removed without taking anything else along, so packages other software has come to depend on stay.
+removable_packages() {
+    local -a keep=()
+    local pkg changed=true
+    [ ${#} -eq 0 ] && return 0
+    if removal_is_contained "${*}" "${@}"; then
+        printf '%s\n' "${@}"
+        return 0
+    fi
+    # Grow the set one package at a time: a package only the set itself needs joins once its dependents have.
+    while [ "${changed}" = true ]; do
+        changed=false
+        for pkg in "${@}"; do
+            [[ " ${keep[*]} " == *" ${pkg} "* ]] && continue
+            if removal_is_contained "${*}" "${keep[@]}" "${pkg}"; then
+                keep+=("${pkg}")
+                changed=true
+            fi
+        done
+    done
+    [ ${#keep[@]} -gt 0 ] && printf '%s\n' "${keep[@]}"
+    return 0
+}
+
 # Saves installed packages to a file and updates the file with new packages.
 save_installed_packages() {
     local packages=("${@}")
@@ -1429,7 +1521,8 @@ install_packages() {
     local to_install=()
     local already_installed=()
     local packages_installed_by_function=()
-    local available_packages package
+    local newly_installed=()
+    local available_packages package installed_before
 
     filter_installable_packages available_packages "${packages[@]}"
 
@@ -1453,6 +1546,8 @@ install_packages() {
         fi
     else
         log_message "INFO: Installing '${to_install[*]}'"
+        # The package manager's lock keeps anything else from installing meanwhile, so the difference is exactly what this added, dependencies included.
+        installed_before=$(list_installed_packages)
         if {
             case "${PKG_MANAGER}" in
             apt-get) sudo_wrapper apt-get install -y -qq --no-remove "${to_install[@]}" ;;
@@ -1476,21 +1571,21 @@ install_packages() {
             done
         fi
 
-        for package in "${to_install[@]}"; do
-            if is_package_installed "${package}"; then
-                if [[ "${dep_type}" == "wxpython_deps" ]] && [ "${CLEANUP}" = true ]; then
-                    WXPYTHON_DEPS_INSTALLED+=("${package}")
-                elif [[ "${dep_type}" == "build_deps" ]] && [ "${CLEANUP}" = true ]; then
-                    BUILD_DEPS_INSTALLED+=("${package}")
-                else
-                    PACKAGES_INSTALLED_BY_SCRIPT+=("${package}")
-                    packages_installed_by_function+=("${package}")
-                fi
+        mapfile -t newly_installed < <(comm -13 <(echo "${installed_before}") <(list_installed_packages))
+        for package in "${newly_installed[@]}"; do
+            [ -z "${package}" ] && continue
+            if [[ "${dep_type}" == "wxpython_deps" ]] && [ "${CLEANUP}" = true ]; then
+                WXPYTHON_DEPS_INSTALLED+=("${package}")
+            elif [[ "${dep_type}" == "build_deps" ]] && [ "${CLEANUP}" = true ]; then
+                BUILD_DEPS_INSTALLED+=("${package}")
+            else
+                PACKAGES_INSTALLED_BY_SCRIPT+=("${package}")
+                packages_installed_by_function+=("${package}")
             fi
         done
         if (( ${#packages_installed_by_function[@]} > 0 )); then
             save_installed_packages "${packages_installed_by_function[@]}"
-        else
+        elif (( ${#newly_installed[@]} == 0 )); then
             log_message "WARNING: None of the requested packages could be installed."
         fi
     fi
@@ -1560,51 +1655,34 @@ install_dependencies() {
     install_packages "${dep_type}" "${dependencies[@]}"
 }
 
-# Removes specified system packages, falling back to per-package removal if the batch fails.
+# Removes system packages this installer added, keeping any that other software has come to depend on.
 remove_system_packages() {
-    local packages=("$@")
-    local installed_packages=()
-    local failed_packages=()
     local pkg
-    for pkg in "${packages[@]}"; do
-        if is_package_installed "${pkg}"; then
-            installed_packages+=("${pkg}")
-        fi
+    local -a installed=() removable=() kept=()
+    for pkg in "${@}"; do
+        is_package_installed "${pkg}" && installed+=("${pkg}")
     done
-
-    if [ ${#installed_packages[@]} -eq 0 ]; then
+    if [ ${#installed[@]} -eq 0 ]; then
         log log_message "INFO: No packages to remove."
         return 0
     fi
 
-    if {
-        case "${PKG_MANAGER}" in
-        apt-get) sudo_wrapper apt-get remove -y "${installed_packages[@]}" ;;
-        yum) sudo_wrapper yum remove -y "${installed_packages[@]}" ;;
-        dnf) sudo_wrapper dnf remove -y "${installed_packages[@]}" ;;
-        pacman) sudo_wrapper pacman -Rs --noconfirm "${installed_packages[@]}" ;;
-        zypper) sudo_wrapper zypper -n remove -y "${installed_packages[@]}" ;;
-        esac
-    }; then
-        return 0
-    fi
-
-    log_message "WARNING: ${PKG_MANAGER} batch removal failed. Falling back to per-package removal ..."
-    for pkg in "${installed_packages[@]}"; do
-        case "${PKG_MANAGER}" in
-        apt-get) sudo_wrapper apt-get remove -y "${pkg}" || failed_packages+=("${pkg}") ;;
-        yum) sudo_wrapper yum remove -y "${pkg}" || failed_packages+=("${pkg}") ;;
-        dnf) sudo_wrapper dnf remove -y "${pkg}" || failed_packages+=("${pkg}") ;;
-        pacman) sudo_wrapper pacman -Rs --noconfirm "${pkg}" || failed_packages+=("${pkg}") ;;
-        zypper) sudo_wrapper zypper -n remove -y "${pkg}" || failed_packages+=("${pkg}") ;;
-        esac
+    mapfile -t removable < <(removable_packages "${installed[@]}")
+    for pkg in "${installed[@]}"; do
+        [[ " ${removable[*]} " == *" ${pkg} "* ]] || kept+=("${pkg}")
     done
-
-    if [ ${#failed_packages[@]} -gt 0 ]; then
-        log_message "WARNING: Could not remove the following packages (they may still be required by other installed software): '${failed_packages[*]}'"
-        return 1
+    if [ ${#kept[@]} -gt 0 ]; then
+        log_message "INFO: Keeping packages that other installed software depends on: '${kept[*]}'"
     fi
-    return 0
+    [ ${#removable[@]} -eq 0 ] && return 0
+
+    case "${PKG_MANAGER}" in
+    apt-get) sudo_wrapper apt-get remove -y -qq "${removable[@]}" ;;
+    yum) sudo_wrapper yum remove -y -q "${removable[@]}" ;;
+    dnf) sudo_wrapper dnf remove -y -q --setopt=clean_requirements_on_remove=False "${removable[@]}" ;;
+    pacman) sudo_wrapper pacman -R --noconfirm "${removable[@]}" ;;
+    zypper) sudo_wrapper zypper -n remove "${removable[@]}" ;;
+    esac
 }
 
 # ===============================================================================
@@ -2105,11 +2183,11 @@ install_wxpython() {
             log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from custom wheel index."
         elif install_wxpython_from_local_cache && wxpython_loads; then
             log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from the wheel built on an earlier run."
-        elif log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: "wxpython==${WXPYTHON_VERSION}" || { log_message "WARNING: Installing wxPython '${WXPYTHON_VERSION}' from PyPI failed."; false; } && wxpython_loads; then
+        elif log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: "wxpython==${WXPYTHON_VERSION}" || { log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel on PyPI for this system."; false; } && wxpython_loads; then
             log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from PyPI."
-        elif log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: --find-links "https://extras.wxpython.org/wxPython4/extras/linux/gtk3/${OS_VERSION_LINK}/" "wxPython==${WXPYTHON_VERSION}" || { log_message "WARNING: Installing wxPython '${WXPYTHON_VERSION}' from extras.wxpython.org (${OS_VERSION_LINK}) failed."; false; } && wxpython_loads; then
+        elif log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: --find-links "https://extras.wxpython.org/wxPython4/extras/linux/gtk3/${OS_VERSION_LINK}/" "wxPython==${WXPYTHON_VERSION}" || { log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel on extras.wxpython.org for '${OS_VERSION_LINK}'."; false; } && wxpython_loads; then
             log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from extras.wxpython.org."
-        elif install_wxpython_from_github || { log_message "WARNING: Installing wxPython '${WXPYTHON_VERSION}' from GitHub release failed."; false; }; then
+        elif install_wxpython_from_github || { log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel in the GitHub release."; false; }; then
             log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from GitHub release."
         # Prompt for manual wheel index if all else fails and interactive
         elif [ "${NON_INTERACTIVE}" = false ]; then
@@ -2197,7 +2275,7 @@ install_wxpython_from_github() {
         download_url="https://github.com/wieluk/psychopy_linux_installer/releases/download/v${SCRIPT_VERSION}/${wheel_name}"
 
         if ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${download_url}" >/dev/null; then
-            log_message "WARNING: No matching wxPython wheel found at '${download_url}'."
+            log log_message "INFO: No matching wxPython wheel at '${download_url}'."
             continue
         fi
 
@@ -2205,7 +2283,7 @@ install_wxpython_from_github() {
         [ "${os_tag}" != "${OS_VERSION}" ] && log_message "NOTE: Using the wheel built for '${os_tag}', the distribution this system is based on."
         # Only the Ubuntu wheels are built on real VMs.
         if [[ "${os_tag}" != "ubuntu-22" && "${os_tag}" != "ubuntu-24" && "${os_tag}" != "ubuntu-26" ]]; then
-            log_message "WARNING: '${wheel_name}' was built in a Docker container, not on real hardware for this distro; if you run into problems with wxPython/PsychoPy, retry with --build-wxpython."
+            log_message "NOTE: '${wheel_name}' was built in a container, not on a real installation of this distro; if you run into problems with wxPython/PsychoPy, retry with --build-wxpython."
         fi
 
         download_path="${WORK_DIR}/${wheel_name}"
@@ -2728,9 +2806,9 @@ create_start_psychopy_wrapper() {
     case "${PKG_MANAGER}" in
     apt-get) remove_cmd="\${SUDO} apt-get remove -y" ;;
     yum) remove_cmd="\${SUDO} yum remove -y" ;;
-    dnf) remove_cmd="\${SUDO} dnf remove -y" ;;
-    pacman) remove_cmd="\${SUDO} pacman -Rs --noconfirm" ;;
-    zypper) remove_cmd="\${SUDO} zypper remove -y" ;;
+    dnf) remove_cmd="\${SUDO} dnf remove -y --setopt=clean_requirements_on_remove=False" ;;
+    pacman) remove_cmd="\${SUDO} pacman -R --noconfirm" ;;
+    zypper) remove_cmd="\${SUDO} zypper -n remove" ;;
     *) remove_cmd="echo \"Unknown package manager: ${PKG_MANAGER}. Please remove packages manually.\"" ;;
     esac
 
@@ -2857,56 +2935,55 @@ remove_studio_config() {
     fi
 }
 
-# Tries a batch removal first, falling back to removing packages one at a time.
-attempt_package_removal() {
-    local pkgs="\$1"
-    local pkg failed=""
-    if ${remove_cmd} \${pkgs}; then
-        return 0
-    fi
-    echo "WARNING: Batch package removal failed. Falling back to removing packages one by one ..."
-    for pkg in \${pkgs}; do
-        ${remove_cmd} "\${pkg}" || failed="\${failed} \${pkg}"
-    done
-    if [ -n "\${failed}" ]; then
-        echo "WARNING: Could not remove the following packages (they may still be required by other installed software):\${failed}"
-        return 1
-    fi
-    return 0
-}
+# Shared with the installer, so the uninstaller removes exactly what it added and keeps what other software now needs.
+PKG_MANAGER="${PKG_MANAGER}"
+$(declare -f is_package_installed removal_is_contained removable_packages)
 
 remove_packages() {
-    local mode="\$1"
+    local mode="\$1" pkg other_installs resp
+    local -a candidates=() removable=() kept=()
     UNIVERSAL_PKG_FILE="${UNIVERSAL_PKG_FILE}"
-    combined_pkgs="${packages_installed_by_script_string}"
-    [ -f "\${UNIVERSAL_PKG_FILE}" ] && universal_pkgs=\$(tr '\n' ' ' < "\${UNIVERSAL_PKG_FILE}" | xargs) && combined_pkgs="\${combined_pkgs} \${universal_pkgs}"
-    all_pkgs=\$(echo \${combined_pkgs} | tr ' ' '\n' | sort -u | tr '\n' ' ' | xargs)
-    if [ -n "\${all_pkgs}" ]; then
-        if [ "\${mode}" = "y" ]; then
-            echo "Removing the following system packages using ${PKG_MANAGER} (non-interactive):"
-            echo "\${all_pkgs}"
-            if attempt_package_removal "\${all_pkgs}"; then
-                [ -f "\${UNIVERSAL_PKG_FILE}" ] && echo "Removing universal package tracking file: \${UNIVERSAL_PKG_FILE}" && \${SUDO} rm -f "\${UNIVERSAL_PKG_FILE}"
-            else
-                echo "WARNING: Not removing universal package tracking file at \${UNIVERSAL_PKG_FILE} since some packages remain."
-            fi
-        elif [ "\${mode}" = "prompt" ]; then
-            echo "The following system packages were installed by this script (including all environments):"
-            echo "\${all_pkgs}"
-            read -p "Do you want to remove these packages using ${PKG_MANAGER}? [y/N]: " resp
-            if [[ "\${resp}" =~ ^[Yy]$ ]]; then
-                if attempt_package_removal "\${all_pkgs}"; then
-                    [ -f "\${UNIVERSAL_PKG_FILE}" ] && echo "Removing universal package tracking file: \${UNIVERSAL_PKG_FILE}" && \${SUDO} rm -f "\${UNIVERSAL_PKG_FILE}"
-                else
-                    echo "WARNING: Not removing universal package tracking file at \${UNIVERSAL_PKG_FILE} since some packages remain."
-                fi
-            else
+
+    # Mode 'n' is a reinstall over this directory: the packages are still wanted.
+    if [ "\${mode}" = "n" ]; then
+        echo "Non-interactive mode: Skipping removal of system packages."
+        return 0
+    fi
+    # Other PsychoPy installations in this directory use the same packages; only the last one to go removes them.
+    other_installs=\$(find "${INSTALL_DIR}" -mindepth 2 -maxdepth 2 -name start_psychopy ! -path "${PSYCHOPY_DIR}/*" 2>/dev/null)
+    if [ -n "\${other_installs}" ]; then
+        echo "Keeping system packages: other PsychoPy installations in ${INSTALL_DIR} still use them."
+        return 0
+    fi
+
+    for pkg in \$({ echo "${packages_installed_by_script_string}"; [ -f "\${UNIVERSAL_PKG_FILE}" ] && cat "\${UNIVERSAL_PKG_FILE}"; } | tr ' ' '\n' | sort -u); do
+        is_package_installed "\${pkg}" && candidates+=("\${pkg}")
+    done
+    mapfile -t removable < <(removable_packages "\${candidates[@]}")
+    for pkg in "\${candidates[@]}"; do
+        [[ " \${removable[*]} " == *" \${pkg} "* ]] || kept+=("\${pkg}")
+    done
+    if [ \${#kept[@]} -gt 0 ]; then
+        echo "Keeping packages that other installed software now depends on: \${kept[*]}"
+    fi
+
+    if [ \${#removable[@]} -gt 0 ]; then
+        echo "System packages this installer added that nothing else needs:"
+        echo "\${removable[*]}"
+        if [ "\${mode}" = "prompt" ]; then
+            read -r -p "Remove these packages using ${PKG_MANAGER}? [y/N]: " resp
+            if [[ ! "\${resp}" =~ ^[Yy]$ ]]; then
                 echo "Skipped removing system packages."
+                return 0
             fi
-        else
-            echo "Non-interactive mode: Skipping removal of system packages."
+        fi
+        if ! ${remove_cmd} "\${removable[@]}"; then
+            echo "WARNING: Removing the packages failed; their list stays in \${UNIVERSAL_PKG_FILE}."
+            return 1
         fi
     fi
+    [ -f "\${UNIVERSAL_PKG_FILE}" ] && \${SUDO} rm -f "\${UNIVERSAL_PKG_FILE}"
+    return 0
 }
 
 for arg in "\$@"; do

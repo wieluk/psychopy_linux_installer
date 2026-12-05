@@ -158,12 +158,12 @@ bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/la
 - Installs the runtime libraries PsychoPy needs. Compilers and headers are only installed when a package has no prebuilt wheel for your system and must be built from source.
 - Installs [uv](https://docs.astral.sh/uv/) (a fast Python package manager) and uses it to install the specified Python version (3.8, 3.9, or 3.10).
 - Sets up the PsychoPy installation directory at `${INSTALL_DIR}/PsychoPy-${PSYCHOPY_VERSION}-Python${PYTHON_VERSION}` (default: `/opt/psychopy`). You can customize this with `--install-dir` and `--venv-name`.
-- Creates a virtual environment and installs wxPython (downloads prebuilt wheels, tries GitHub releases, or builds from source if needed), logging a warning for each fallback tier it has to skip past.
+- Creates a virtual environment and installs wxPython (downloads prebuilt wheels, tries GitHub releases, or builds from source if needed). Sources without a matching wheel are noted in the log file; the terminal only warns when all of them fail.
 - Upgrades pip and required Python packages, then installs the specified PsychoPy version.
 - Adds user to `psychopy` group and sets security limits.
 - Makes the installation readable by all users but writable only by the user who installed it. The `workspace` folder is shared: `psychopy` group members can add files there but not delete or replace each other's.
 - Verifies downloaded wxPython wheels, PsychoPy Studio AppImages and installer updates against the SHA-256 checksums GitHub publishes for them.
-- Generates a startup wrapper script (`start_psychopy`) with uninstaller (--unistall).
+- Generates a startup wrapper script (`start_psychopy`) with uninstaller (`--uninstall`).
 - Optionally creates a desktop shortcut and a symbolic link in `/usr/local/bin/` or `~/local/bin`.
 - Logs all actions to a file (initially in `/tmp`, then moved to the install directory). Use `--log-level=debug` for detailed terminal output.
 - `--studio` mode skips all of the above except distro/package-manager detection, the install directory, the desktop shortcut, and the PATH symlink. It downloads the [PsychoPy Studio](https://github.com/psychopy/psychopy-studio) AppImage (self-contained; it manages its own Python environment internally) plus a small set of runtime libraries (notably `libfuse2`, needed for the AppImage to self-mount) instead of installing Python, wxPython, or PsychoPy itself.
@@ -217,7 +217,9 @@ During uninstallation, you may be prompted to remove additional files and settin
 - user settings at `~/.psychopy3`
 - the `uv` binary and related data
 - python versions installed by `uv`
-- installed packages that have been added by psychopy_linux_installer
+- system packages that psychopy_linux_installer added (including their dependencies)
+
+Only packages that were not installed before are offered for removal. Packages that other software has come to depend on since are kept, and nothing is removed while other PsychoPy installations remain in the same install directory.
 
 If you have other PsychoPy environments installed on your system, it is recommended to answer **"n"** to these prompts to avoid affecting other installations.
 
