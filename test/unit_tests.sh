@@ -1103,6 +1103,26 @@ output=$(
 assert_contains "an install directory created during this run is handed to the user as a whole" "${output}" "SHARED ${new_dir_root} recursive"
 rm -rf "${new_dir_root}"
 
+print_header "install_packages records only what it asked for"
+
+# The install pulls in a dependency (systemd) along with the two requested packages; only those two may be recorded for removal.
+# shellcheck disable=SC2016  # expanded by the inner shell
+output=$(bash -c '
+    source "$1"
+    LOG_FILE=/dev/null PKG_MANAGER=apt-get CLEANUP=false
+    INSTALLED="base"
+    filter_installable_packages() { local -n out=$1; shift; out=("$@"); }
+    is_package_installed() { [[ " ${INSTALLED} " == *" $1 "* ]]; }
+    list_installed_packages() { printf "%s\n" ${INSTALLED} | sort; }
+    sudo_wrapper() { INSTALLED="${INSTALLED} libfoo libbar systemd"; }
+    save_installed_packages() { echo "SAVED $*"; }
+    log_message() { :; }
+    install_packages psychopy_deps libfoo libbar
+    echo "MANIFEST ${PACKAGES_INSTALLED_BY_SCRIPT[*]}"
+' _ "${INSTALLER}")
+assert_contains "requested packages are recorded" "${output}" "SAVED libbar libfoo"
+assert_false "a dependency pulled in along the way is not recorded" -- grep -q "systemd" <<<"${output}"
+
 print_header "write_pip_constraints"
 
 constraints_case() {

@@ -1199,7 +1199,7 @@ install_packages() {
 
     log_message "INFO: Installing '${to_install[*]}'"
     package_command cmd install
-    # The package manager's lock keeps anything else from installing meanwhile, so the difference is exactly what this added, dependencies included.
+    # The package manager's lock keeps anything else from installing meanwhile, so the difference is exactly what this added.
     installed_before=$(list_installed_packages)
     if ! sudo_wrapper "${cmd[@]}" "${to_install[@]}"; then
         log_message "WARNING: ${PKG_MANAGER} batch installation failed. Falling back to per-package installation. This might take some time ..."
@@ -1210,7 +1210,8 @@ install_packages() {
 
     mapfile -t newly_installed < <(comm -13 <(echo "${installed_before}") <(list_installed_packages))
     for package in "${newly_installed[@]}"; do
-        [ -z "${package}" ] && continue
+        # Only packages asked for by name are recorded for removal: dependencies can be core packages such as systemd or PAM, whose removal breaks sudo.
+        [[ " ${to_install[*]} " == *" ${package} "* ]] || continue
         # With --cleanup, what was only needed to build from source goes again at the end of the run.
         if [ "${CLEANUP}" = true ] && [[ "${dep_type}" == "build_deps" || "${dep_type}" == "wxpython_deps" ]]; then
             CLEANUP_PACKAGES+=("${package}")
