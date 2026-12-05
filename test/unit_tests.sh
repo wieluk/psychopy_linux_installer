@@ -36,8 +36,7 @@ assert_eq() {
     fi
 }
 
-# assert_true DESCRIPTION -- COMMAND...
-# assert_false DESCRIPTION -- COMMAND...
+# assert_true|assert_false DESCRIPTION -- COMMAND...
 assert_true() {
     local description="$1"
     shift 2 # drop the literal '--'
@@ -143,8 +142,7 @@ OS_VERSION_FULL="unknown"
 suggest_wxpython_wheel_index
 assert_contains "empty ID_LIKE falls back to the generic browse-manually message" "${captured_message}" "extras.wxpython.org"
 
-# Ubuntu derivatives report their base release in UBUNTU_CODENAME; the suggestion must follow it,
-# because an ubuntu-24.04 wheel links against libtiff.so.6 and cannot load on a 22.04-based system.
+# Ubuntu derivatives must get their base's index (UBUNTU_CODENAME): an ubuntu-24.04 wheel needs libtiff.so.6, which 22.04 lacks.
 # shellcheck disable=SC2034  # read by suggest_wxpython_wheel_index, sourced from the installer
 OS_ID_LIKE="ubuntu debian"
 # shellcheck disable=SC2034
@@ -509,8 +507,7 @@ PSYCHOPY_GIT_TAG=false
 # ===============================================================================
 print_header "check_pypi_python_compatibility"
 
-# Drive requires_python directly instead of hitting PyPI, so the bound parsing is what's under test.
-# Run in a subshell: the global log_message stub exits on ERROR, which would kill the whole suite.
+# Feeds requires_python directly to test the bound parsing, in a subshell because the ERROR stub exits.
 compat_ok() {
     local spec="$1" pyver="$2"
     (
@@ -616,8 +613,11 @@ run_wheel_cache() {
         export TMPDIR="${wheel_cache_tmp}"
         # shellcheck disable=SC2034  # read by functions sourced from the installer
         WXPYTHON_WHEEL_CACHE_DIR="${wheel_cache_tmp}/wxpython-wheels" UV_INSTALL_DIR="/uv" PSYCHOPY_DIR="/venv" \
-            OS_VERSION="${2}" PYTHON_VERSION="${3}" WXPYTHON_VERSION="4.3.1" BUILD_WXPYTHON=false NON_INTERACTIVE=true
+            OS_VERSION="${2}" PYTHON_VERSION="${3}" WXPYTHON_VERSION="4.3.1" BUILD_WXPYTHON=false NON_INTERACTIVE=true \
+            WORK_DIR="${wheel_cache_tmp}/work"
         set_shared_permissions() { :; }
+        # There is no real venv to import wx from.
+        wxpython_loads() { :; }
         curl() {
             if [[ "$*" == *"pypi.org/pypi/wxpython/"* ]]; then
                 echo '{"urls":[{"packagetype":"sdist","url":"https://files.example/wxpython-4.3.1.tar.gz"}]}'
@@ -1121,6 +1121,51 @@ output=$(
     echo "rc=$?"
 )
 assert_contains "a uv archive that doesn't match its checksum is refused" "${output}" "Checksum mismatch"
+
+print_header "shared helpers"
+
+assert_eq "python_abi of a minor version" "cp310" "$(python_abi 3.10)"
+assert_eq "python_abi of a patch version" "cp39" "$(python_abi 3.9.13)"
+assert_eq "Python 3.9 defaults to the legacy wxPython" "${WXPYTHON_LEGACY_VERSION}" "$(default_wxpython_version 3.9.13)"
+assert_eq "Python 3.10 defaults to the current wxPython" "${DEFAULT_OPTS[WXPYTHON_VERSION]}" "$(default_wxpython_version 3.10)"
+assert_false "Python 3.10 is not legacy (3.1 prefix must not match)" -- is_legacy_python 3.10
+assert_eq "option_flag turns an option name into its flag" "--remove-psychopy-settings" "$(option_flag REMOVE_PSYCHOPY_SETTINGS)"
+assert_eq "release wheels are named the way the release workflow uploads them" "wxPython-4.2.1-cp39-cp39-linux_x86_64-arch.whl" \
+    "$(PYTHON_VERSION=3.9 WXPYTHON_VERSION=4.2.1 PROCESSOR_STRUCTURE=linux_x86_64; release_wheel_name arch)"
+assert_eq "package_command builds the apt-get install command" "apt-get install -y -qq --no-remove --no-install-recommends" \
+    "$(PKG_MANAGER=apt-get; package_command cmd install; echo "${cmd[*]}")"
+assert_false "package_command refuses an unknown package manager" -- bash -c "source '${INSTALLER}'; PKG_MANAGER=none; package_command cmd remove"
+
+print_header "install_wxpython wheel sources"
+
+# Records which source install_wxpython tries, in order; FIRST_WORKING names the first one that succeeds.
+wx_order_case() {
+    (
+        tried=()
+        UV_INSTALL_DIR="$(mktemp -d)"
+        printf '#!/bin/sh\nexit 0\n' >"${UV_INSTALL_DIR}/uv" && chmod +x "${UV_INSTALL_DIR}/uv"
+        # shellcheck disable=SC2034  # read by the sourced install_wxpython
+        WXPYTHON_VERSION=4.3.2 BUILD_WXPYTHON="${FORCE_BUILD:-false}" WXPYTHON_WHEEL_INDEX="${WHEEL_INDEX:-}" NON_INTERACTIVE=true OS_VERSION_LINK=ubuntu-24.04
+        try() { tried+=("$1"); [ "$1" = "${FIRST_WORKING}" ]; }
+        resolve_pypi_version() { :; }
+        check_pypi_python_compatibility() { :; }
+        wxpython_loads() { :; }
+        check_wxpython_webview() { :; }
+        suggest_wxpython_wheel_index() { :; }
+        install_wxpython_from_index() { try index; }
+        install_wxpython_from_local_cache() { try cache; }
+        install_wxpython_wheel() { if [ "$1" = PyPI ]; then try pypi; else try extras; fi; }
+        install_wxpython_from_github() { try github; }
+        build_wxpython() { try build; }
+        install_wxpython
+        echo "${tried[*]}"
+        rm -rf "${UV_INSTALL_DIR}"
+    )
+}
+assert_eq "no wheel anywhere: every source in order, then a source build" "cache pypi extras github build" "$(FIRST_WORKING=none wx_order_case)"
+assert_eq "a given wheel index is tried first" "index cache pypi extras github build" "$(WHEEL_INDEX=https://x/ FIRST_WORKING=none wx_order_case)"
+assert_eq "the first source that works ends the search" "cache pypi extras" "$(FIRST_WORKING=extras wx_order_case)"
+assert_eq "--build-wxpython skips the wheels" "build" "$(FORCE_BUILD=true FIRST_WORKING=none wx_order_case)"
 
 # ===============================================================================
 # Summary

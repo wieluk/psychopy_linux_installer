@@ -5,7 +5,7 @@
 #                 Python, wxPython, and optional packages.
 #  Author:        Lukas Wiertz
 #  Date:          2024-10-06
-#  Last Updated:  2026-10-02
+#  Last Updated:  2026-12-05
 #  License:       GNU General Public License v3.0
 # ===============================================================================
 
@@ -15,9 +15,7 @@ SCRIPT_VERSION="3.1.0"
 CURRENT_USER="$(id -un)"
 # Under 'sudo ./psychopy_linux_installer' the person installing is SUDO_USER, not root, whose desktop and group membership nobody uses.
 DEFAULT_TARGET_USER="${CURRENT_USER}"
-if [ "${EUID}" -eq 0 ] && [ -n "${SUDO_USER}" ] && [ "${SUDO_USER}" != "root" ] && getent passwd "${SUDO_USER}" >/dev/null 2>&1; then
-    DEFAULT_TARGET_USER="${SUDO_USER}"
-fi
+[ "${EUID}" -eq 0 ] && [ -n "${SUDO_USER}" ] && [ "${SUDO_USER}" != "root" ] && getent passwd "${SUDO_USER}" >/dev/null 2>&1 && DEFAULT_TARGET_USER="${SUDO_USER}"
 declare -A DEFAULT_OPTS=(
     [PSYCHOPY_VERSION]="latest"
     [PSYCHOPY_APP_VERSION]="latest"
@@ -70,49 +68,30 @@ CURL_DOWNLOAD_OPTS=(--retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30
 # CORE UTILITY FUNCTIONS - Basic utilities used throughout the script
 # ===============================================================================
 
-# cleanup infrastructure
-declare -a TEMP_PATHS=()
-register_cleanup() { TEMP_PATHS+=("$@"); }
+# Names this machine the way release wheels are tagged, e.g. linux_x86_64.
+PROCESSOR_STRUCTURE="$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)"
+
+# Removes the run's private work directory and, with --cleanup, what was only needed to build from source.
 cleanup() {
-    if [ ${#TEMP_PATHS[@]} -gt 0 ]; then
+    local path
+    if [ -n "${WORK_DIR}" ] && [ -e "${WORK_DIR}" ]; then
         log_message "INFO: Cleaning up temporary paths..."
-        for p in "${TEMP_PATHS[@]}"; do
-            if [[ -e ${p} ]]; then
-                sudo_wrapper rm -rf "${p}"
-            fi
-        done
+        sudo_wrapper rm -rf "${WORK_DIR}"
     fi
 
     if [ "${CLEANUP}" = true ]; then
-        if [ ${#BUILD_DEPS_INSTALLED[@]} -gt 0 ]; then
-            log_message "INFO: Removing build dependencies..."
-            remove_system_packages "${BUILD_DEPS_INSTALLED[@]}"
+        if [ ${#CLEANUP_PACKAGES[@]} -gt 0 ]; then
+            log_message "INFO: Removing the packages installed only to build from source ..."
+            remove_system_packages "${CLEANUP_PACKAGES[@]}"
         fi
 
-        if [ ${#WXPYTHON_DEPS_INSTALLED[@]} -gt 0 ]; then
-            log_message "INFO: Removing wxPython dependencies..."
-            remove_system_packages "${WXPYTHON_DEPS_INSTALLED[@]}"
-        fi
-
-        if [ -n "${UV_CACHE_DIR}" ]; then
-            log_message "INFO: Removing uv cache at ${UV_CACHE_DIR}"
-            sudo_wrapper rm -rf "${UV_CACHE_DIR}"
-        fi
-
-        if [ -n "${WXPYTHON_WHEEL_CACHE_DIR}" ] && [ -d "${WXPYTHON_WHEEL_CACHE_DIR}" ]; then
-            log_message "INFO: Removing locally built wxPython wheels at ${WXPYTHON_WHEEL_CACHE_DIR}"
-            sudo_wrapper rm -rf "${WXPYTHON_WHEEL_CACHE_DIR}"
-        fi
-
-        if [ -n "${UV_PYTHON_CACHE_DIR}" ]; then
-            log_message "INFO: Removing Python installation cache at ${UV_PYTHON_CACHE_DIR}"
-            sudo_wrapper rm -rf "${UV_PYTHON_CACHE_DIR}"
-        fi
-
-        if [ -n "${UV_TOOL_DIR}" ]; then
-            log_message "INFO: Removing uv tools directory at ${UV_TOOL_DIR}"
-            sudo_wrapper rm -rf "${UV_TOOL_DIR}"
-        fi
+        # uv's download cache, locally built wxPython wheels, Python's download cache and uv's tools.
+        for path in "${UV_CACHE_DIR}" "${WXPYTHON_WHEEL_CACHE_DIR}" "${UV_PYTHON_CACHE_DIR}" "${UV_TOOL_DIR}"; do
+            if [ -n "${path}" ] && [ -e "${path}" ]; then
+                log_message "INFO: Removing '${path}'"
+                sudo_wrapper rm -rf "${path}"
+            fi
+        done
 
         if [ -f "${PSYCHOPY_DIR}/.venv/bin/python" ]; then
             log_message "INFO: Clearing pip cache in virtual environment"
@@ -121,74 +100,33 @@ cleanup() {
     fi
 
     remove_legacy_sudo_timeout
-    if [ -n "${SUDO_KEEPALIVE_PID}" ]; then
-        kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null
-    fi
+    [ -n "${SUDO_KEEPALIVE_PID}" ] && kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null
 }
 trap cleanup EXIT
 
-# Log message function that writes colored output to terminal and plain text to the log file. It also handles exits on errors.
-# Log levels (ascending): debug < info < warning < error
+# Writes a message to the log file and, colored and filtered by --log-level (debug < info < warning < error), to the terminal; ERROR exits.
 log_message() {
-    local reset="\033[0m" green="\033[32m" yellow="\033[33m" red="\033[31m" cyan="\033[36m"
-    local timestamp formatted_message plain_message
-    local nolog_option="${2}"
+    local message="${1}" nolog_option="${2}" timestamp level="" color="" reset="\033[0m"
+    local -A level_num=([debug]=0 [info]=1 [warning]=2 [error]=3)
     timestamp=$(date '+%Y-%m-%d %H:%M:%S')
 
+    case "${message}" in
+    INFO:*) level=info color="\033[32m" ;;
+    NOTE:*) level=info color="\033[36m" ;;
+    WARNING:*) level=warning color="\033[33m" ;;
+    ERROR:*) level=error color="\033[31m" ;;
+    esac
     # Disable colors if output is not a terminal.
-    if [[ ! -t 1 ]]; then
-        reset="" green="" yellow="" red="" cyan=""
-    fi
+    [[ -t 1 ]] || color="" reset=""
 
-    # Map level names to numeric values for comparison
-    local -A _level_num=([debug]=0 [info]=1 [warning]=2 [error]=3)
-    local _current_num="${_level_num[${LOG_LEVEL:-info}]}"
-    local _msg_level _msg_num _has_prefix=false
+    [[ "${FUNCNAME[1]}" != "log" ]] && echo "${timestamp} - ${message}" >>"${LOG_FILE}"
 
-    case "${1}" in
-    INFO:*)    _msg_level="info"    ; _has_prefix=true ;;
-    WARNING:*) _msg_level="warning" ; _has_prefix=true ;;
-    ERROR:*)   _msg_level="error"   ; _has_prefix=true ;;
-    NOTE:*)    _msg_level="info"    ; _has_prefix=true ;;
-    *)         _msg_level="info"    ;;
-    esac
-    _msg_num="${_level_num[${_msg_level}]}"
+    # Plain messages (no prefix) always display; the others only from the current log level up.
+    [ -z "${level}" ] || ((level_num[${level}] >= level_num[${LOG_LEVEL:-info}])) && printf "%s - %b%s%b\n" "${timestamp}" "${color}" "${message}" "${reset}"
 
-    plain_message="${timestamp} - ${1}"
-
-    if [[ "${FUNCNAME[1]}" != "log" ]]; then
-        echo "${plain_message}" >>"${LOG_FILE}"
-    fi
-
-    # Skip terminal output if message level is below current log level.
-    # Plain messages (no prefix) always display regardless of log level.
-    ${_has_prefix} && (( _msg_num < _current_num )) && return
-
-    case "${1}" in
-    INFO:*)
-        formatted_message=$(printf "%s - %b%s%b" "${timestamp}" "${green}" "${1}" "${reset}")
-        ;;
-    WARNING:*)
-        formatted_message=$(printf "%s - %b%s%b" "${timestamp}" "${yellow}" "${1}" "${reset}")
-        ;;
-    ERROR:*)
-        formatted_message=$(printf "%s - %b%s%b" "${timestamp}" "${red}" "${1}" "${reset}")
-        ;;
-    NOTE:*)
-        formatted_message=$(printf "%s - %b%s%b" "${timestamp}" "${cyan}" "${1}" "${reset}")
-        ;;
-    *)
-        formatted_message=$(printf "%s - %s" "${timestamp}" "${1}")
-        ;;
-    esac
-
-    printf "%s\n" "${formatted_message}"
-
-    if [[ "${1}" == ERROR:* ]]; then
-        if [[ "${nolog_option}" != "nolog" ]]; then
-            printf "%bPlease check the log file at %s for more details.%b\n" "${red}" "${LOG_FILE}" "${reset}"
-        fi
-        printf "%bExiting.%b\n" "${red}" "${reset}"
+    if [ "${level}" = error ]; then
+        [[ "${nolog_option}" != "nolog" ]] && printf "%bPlease check the log file at %s for more details.%b\n" "${color}" "${LOG_FILE}" "${reset}"
+        printf "%bExiting.%b\n" "${color}" "${reset}"
         exit 1
     fi
 }
@@ -247,6 +185,56 @@ is_version_greater() {
         [ "$(printf '%s\n' "${@}" | sort -V | head -n 1)" != "${1}" ]
     else
         return 1
+    fi
+}
+
+# The command-line flag of an option, e.g. PYTHON_VERSION -> --python-version.
+option_flag() {
+    local flag="${1,,}"
+    printf -- '--%s' "${flag//_/-}"
+}
+
+# True when an option was given: its value is neither empty nor false.
+option_given() {
+    [[ -n "${!1}" && "${!1}" != false ]]
+}
+
+# Prints the installer's own file; fails when it runs from a pipe or process substitution and has none.
+installer_file() {
+    local path
+    path=$(readlink -f "${0}")
+    [[ "${path}" != /dev/fd/* && "${path}" != /proc/*/fd/* && "${path}" != *pipe:* ]] && printf '%s' "${path}"
+}
+
+# Python 3.8 and 3.9 need the original attrdict and get WXPYTHON_LEGACY_VERSION, the newest wxPython with prebuilt wheels for them.
+is_legacy_python() {
+    [[ "${1}" =~ ^3\.(8|9)(\.|$) ]]
+}
+
+# The wxPython version installed for a Python version when none is chosen.
+default_wxpython_version() {
+    if is_legacy_python "${1}"; then
+        echo "${WXPYTHON_LEGACY_VERSION}"
+    else
+        echo "${DEFAULT_OPTS[WXPYTHON_VERSION]}"
+    fi
+}
+
+# The CPython wheel tag of a Python version, e.g. 3.10.4 -> cp310.
+python_abi() {
+    local major minor
+    IFS=. read -r major minor _ <<<"${1}"
+    echo "cp${major}${minor}"
+}
+
+# Runs a command as another user, or directly for the user running the installer; its output goes to the log.
+run_as_user() {
+    local user="${1}"
+    shift
+    if [ "${user}" = "${CURRENT_USER}" ]; then
+        log "${@}"
+    else
+        sudo_wrapper runuser -u "${user}" -- "${@}"
     fi
 }
 
@@ -334,11 +322,8 @@ run_as_root() {
     sudo_prime
     # sudoers that allow only specific commands refuse to keep any environment; plain sudo still works there.
     if [ -z "${SUDO_CAN_PRESERVE_ENV}" ]; then
-        if sudo -n --preserve-env="${SUDO_PRESERVED_ENV}" true 2>/dev/null; then
-            SUDO_CAN_PRESERVE_ENV=true
-        else
-            SUDO_CAN_PRESERVE_ENV=false
-        fi
+        SUDO_CAN_PRESERVE_ENV=false
+        sudo -n --preserve-env="${SUDO_PRESERVED_ENV}" true 2>/dev/null && SUDO_CAN_PRESERVE_ENV=true
     fi
     if [ "${SUDO_CAN_PRESERVE_ENV}" = true ]; then
         log sudo --preserve-env="${SUDO_PRESERVED_ENV}" "${@}"
@@ -349,73 +334,46 @@ run_as_root() {
 
 # Reacts to a command that needs sudo, according to the current --sudo-mode. The first argument says why.
 handle_sudo_request() {
-    local response retry_text
-    local reason="${1}"
+    local reason="${1}" response retry_text="Use sudo"
     shift
-    local command=("${@}")
 
-    case "${SUDO_MODE}" in
-    ask)
-        if ${is_pkg_manager_command}; then
-            retry_text="Use sudo (this and future '${PKG_MANAGER}' commands)"
-        else
-            retry_text="Use sudo"
-        fi
-
-        response=$(prompt_user "Command '${command[*]}' ${reason}\n\nHow would you like to proceed?" \
+    if [ "${SUDO_MODE}" = "ask" ]; then
+        ${is_pkg_manager_command} && retry_text="Use sudo (this and future '${PKG_MANAGER}' commands)"
+        response=$(prompt_user "Command '${*}' ${reason}\n\nHow would you like to proceed?" \
             "${retry_text}" \
             "Automatically use sudo" \
             "Continue without sudo" \
             "Quit")
-
         case "${response}" in
-        "${retry_text}")
-            if ${is_pkg_manager_command}; then
-                PKG_MANAGER_PERMISSION=true
-            fi
-            log log_message "INFO: Running '${command[*]}' with sudo ..."
-            run_as_root "${command[@]}"
-            ;;
-        "Continue without sudo")
-            return 1
-            ;;
-        "Automatically use sudo")
-            SUDO_MODE=auto
-            sudo_prime
-            log log_message "INFO: Running '${command[*]}' with sudo (sudo-mode set to auto) ..."
-            run_as_root "${command[@]}"
-            ;;
+        "${retry_text}") ${is_pkg_manager_command} && PKG_MANAGER_PERMISSION=true ;;
+        "Automatically use sudo") SUDO_MODE=auto ;;
+        "Continue without sudo") return 1 ;;
         *)
             log_message "INFO: Exiting."
             exit 0
             ;;
         esac
-        ;;
-    auto)
-        sudo_prime
-        if ${is_pkg_manager_command}; then
-            PKG_MANAGER_PERMISSION=true
-        fi
-        log log_message "INFO: Command '${command[*]}' ${reason} Using sudo ..."
-        run_as_root "${command[@]}"
-        ;;
+    fi
+
+    case "${SUDO_MODE}" in
     continue)
-        log log_message "WARNING: Command '${command[*]}' ${reason} Continuing without sudo ..."
+        log log_message "WARNING: Command '${*}' ${reason} Continuing without sudo ..."
         return 1
         ;;
     error)
-        log_message "WARNING: Command '${command[*]}' ${reason} Sudo is required, but mode is set to 'error'."
+        log_message "WARNING: Command '${*}' ${reason} Sudo is required, but mode is set to 'error'."
         exit 1
         ;;
+    auto) ${is_pkg_manager_command} && PKG_MANAGER_PERMISSION=true ;;
     esac
+    log log_message "INFO: Command '${*}' ${reason} Using sudo ..."
+    run_as_root "${@}"
 }
 
 # Runs a command, using sudo according to --sudo-mode when it needs root.
 sudo_wrapper() {
-    local error_output exit_code
-    local command=("${@}")
-    local is_pkg_manager_command=false
-    local log_size_before=0
+    local error_output exit_code is_pkg_manager_command=false log_size_before=0
+    local -a command=("${@}")
 
     [ "${1}" == "${PKG_MANAGER}" ] && is_pkg_manager_command=true
 
@@ -518,147 +476,74 @@ show_help() {
 
 # Parses the command-line arguments and sets appropriate variables.
 process_arguments() {
-    local sudo_mode_set
-    sudo_mode_set=false
+    local sudo_mode_set=false arg key
 
     for arg in "${@}"; do
-        case ${arg} in
-        --psychopy-version=*)
-            PSYCHOPY_VERSION="${arg#*=}"
-            ;;
-        --psychopy-app-version=*)
-            PSYCHOPY_APP_VERSION="${arg#*=}"
-            ;;
-        --python-version=*)
-            PYTHON_VERSION="${arg#*=}"
-            if [[ "${PYTHON_VERSION}" =~ ^3\.([0-9]+)(\.[0-9]+)?$ ]]; then
-                minor="${BASH_REMATCH[1]}"
-                if ((minor < 8)); then
-                    log_message "ERROR: Unsupported Python version '${PYTHON_VERSION}'. Please use Python >= 3.8" nolog
-                elif ((minor > PYTHON_MAX_TESTED_MINOR)); then
-                    log_message "WARNING: Python version '${PYTHON_VERSION}' is untested. Tested versions: 3.8 to 3.${PYTHON_MAX_TESTED_MINOR}." nolog
-                fi
-            else
+        [ "${arg}" = "--gui" ] && continue
+        [ "${arg}" = "-f" ] && arg="--force-overwrite"
+        # Every option sets the variable of its name: --python-version=3.10 sets PYTHON_VERSION, --no-fonts sets NO_FONTS=true.
+        key="${arg#--}"
+        key="${key%%=*}"
+        key="${key^^}"
+        key="${key//-/_}"
+        if [[ "${arg}" == --?*=* ]] && { [ "${key}" = REQUIREMENTS_FILE ] || [[ -n "${DEFAULT_OPTS[${key}]+x}" && "${DEFAULT_OPTS[${key}]}" != false ]]; }; then
+            printf -v "${key}" '%s' "${arg#*=}"
+        elif [[ "${arg}" == --?* && "${arg}" != *=* && "${DEFAULT_OPTS[${key}]}" == false ]]; then
+            printf -v "${key}" '%s' true
+        else
+            show_help
+            log_message "ERROR: Unknown option: '${arg}'." nolog
+        fi
+
+        case "${key}" in
+        PYTHON_VERSION)
+            if [[ ! "${PYTHON_VERSION}" =~ ^3\.([0-9]+)(\.[0-9]+)?$ ]]; then
                 log_message "ERROR: Python version '${PYTHON_VERSION}' is not in the expected format (3.x or 3.x.x)." nolog
+            elif ((BASH_REMATCH[1] < 8)); then
+                log_message "ERROR: Unsupported Python version '${PYTHON_VERSION}'. Please use Python >= 3.8" nolog
+            elif ((BASH_REMATCH[1] > PYTHON_MAX_TESTED_MINOR)); then
+                log_message "WARNING: Python version '${PYTHON_VERSION}' is untested. Tested versions: 3.8 to 3.${PYTHON_MAX_TESTED_MINOR}." nolog
             fi
             ;;
-        --wxpython-version=*)
-            WXPYTHON_VERSION="${arg#*=}"
-            ;;
-        --build-wxpython)
-            BUILD_WXPYTHON=true
-            ;;
-        --wxpython-wheel-index=*)
-            WXPYTHON_WHEEL_INDEX="${arg#*=}"
-            ;;
-        --install-dir=*)
-            INSTALL_DIR="${arg#*=}"
-            ;;
-        --target-users=*)
-            TARGET_USERS="${arg#*=}"
+        TARGET_USERS)
             if [[ "${TARGET_USERS}" == "*" ]]; then
                 mapfile -t TARGET_USERS < <(get_real_users)
                 log_message "INFO: Installing for following users: ${TARGET_USERS[*]}"
             else
-                IFS=',' read -r -a TARGET_USERS <<< "${TARGET_USERS[*]}"
+                IFS=, read -r -a TARGET_USERS <<<"${TARGET_USERS[0]}"
             fi
-            if ! validate_user_list "${TARGET_USERS[@]}"; then
-                log_message "ERROR: One or more specified users in --target-users are not valid users." nolog
-            fi
+            validate_user_list "${TARGET_USERS[@]}" || log_message "ERROR: One or more specified users in --target-users are not valid users." nolog
             ;;
-        --venv-name=*)
-            VENV_NAME="${arg#*=}"
-            ;;
-        --additional-packages=*)
-            ADDITIONAL_PACKAGES="${arg#*=}"
-            ;;
-        --requirements-file=*)
-            REQUIREMENTS_FILE="${arg#*=}"
-            ;;
-        --sudo-mode=*)
-            SUDO_MODE="${arg#*=}"
-            if [[ "${SUDO_MODE}" != "ask" && "${SUDO_MODE}" != "continue" && "${SUDO_MODE}" != "auto" && "${SUDO_MODE}" != "error" && "${SUDO_MODE}" != "force" ]]; then
-                log_message "ERROR: Invalid value for --sudo-mode. Valid options are 'ask', 'continue', 'auto', 'error' or 'force'." nolog
-            fi
+        SUDO_MODE)
+            [[ " ask auto error continue force " == *" ${SUDO_MODE} "* ]] || log_message "ERROR: Invalid value for --sudo-mode. Valid options are 'ask', 'continue', 'auto', 'error' or 'force'." nolog
             sudo_mode_set=true
             ;;
-        --non-interactive)
-            NON_INTERACTIVE=true
-            if [ "${sudo_mode_set}" = false ]; then
-                SUDO_MODE=auto
-            fi
+        NON_INTERACTIVE)
+            [ "${sudo_mode_set}" = false ] && SUDO_MODE=auto
             ;;
-        --desktop-shortcuts=*)
-            DESKTOP_SHORTCUTS="${arg#*=}"
-            ;;
-        --disable-path)
-            DISABLE_PATH=true
-            ;;
-        --remove-psychopy-settings)
-            REMOVE_PSYCHOPY_SETTINGS=true
-            ;;
-        --no-fonts)
-            NO_FONTS=true
-            ;;
-        --cleanup)
-            CLEANUP=true
-            ;;
-        --studio)
-            STUDIO=true
-            ;;
-        --studio-version=*)
-            STUDIO_VERSION="${arg#*=}"
-            ;;
-        --remove-studio-settings)
-            REMOVE_STUDIO_SETTINGS=true
-            ;;
-        --gui) ;;
-        -f | --force-overwrite)
-            FORCE_OVERWRITE=true
-            ;;
-        --log-level=*)
-            LOG_LEVEL="${arg#*=}"
-            if [[ "${LOG_LEVEL}" != "debug" && "${LOG_LEVEL}" != "info" && "${LOG_LEVEL}" != "warning" && "${LOG_LEVEL}" != "error" ]]; then
-                log_message "ERROR: Invalid value for --log-level. Valid options are 'debug', 'info', 'warning', or 'error'." nolog
-            fi
-            ;;
-        *)
-            show_help
-            log_message "ERROR: Unknown option: '${arg}'." nolog
+        LOG_LEVEL)
+            [[ " debug info warning error " == *" ${LOG_LEVEL} "* ]] || log_message "ERROR: Invalid value for --log-level. Valid options are 'debug', 'info', 'warning', or 'error'." nolog
             ;;
         esac
     done
 
-    if [ -n "${WXPYTHON_WHEEL_INDEX}" ] && [ "${BUILD_WXPYTHON}" = true ]; then
-        log_message "ERROR: --wxpython-wheel-index cannot be used together with --build-wxpython." nolog
-    fi
+    [ -n "${WXPYTHON_WHEEL_INDEX}" ] && [ "${BUILD_WXPYTHON}" = true ] && log_message "ERROR: --wxpython-wheel-index cannot be used together with --build-wxpython." nolog
 
     # PSYCHOPY_VERSION is left out because the Studio offer pins the matching Studio version.
     CLASSIC_ONLY_ARGS=()
-    [ -n "${PSYCHOPY_APP_VERSION}" ] && CLASSIC_ONLY_ARGS+=(--psychopy-app-version)
-    [ -n "${PYTHON_VERSION}" ] && CLASSIC_ONLY_ARGS+=(--python-version)
-    [ -n "${WXPYTHON_VERSION}" ] && CLASSIC_ONLY_ARGS+=(--wxpython-version)
-    [ "${BUILD_WXPYTHON}" = true ] && CLASSIC_ONLY_ARGS+=(--build-wxpython)
-    [ -n "${WXPYTHON_WHEEL_INDEX}" ] && CLASSIC_ONLY_ARGS+=(--wxpython-wheel-index)
-    [ -n "${ADDITIONAL_PACKAGES}" ] && CLASSIC_ONLY_ARGS+=(--additional-packages)
-    [ -n "${REQUIREMENTS_FILE}" ] && CLASSIC_ONLY_ARGS+=(--requirements-file)
-    [ "${NO_FONTS}" = true ] && CLASSIC_ONLY_ARGS+=(--no-fonts)
-    [ "${REMOVE_PSYCHOPY_SETTINGS}" = true ] && CLASSIC_ONLY_ARGS+=(--remove-psychopy-settings)
+    for key in "${CLASSIC_ONLY_OPTS[@]}" REQUIREMENTS_FILE; do
+        [ "${key}" != PSYCHOPY_VERSION ] && option_given "${key}" && CLASSIC_ONLY_ARGS+=("$(option_flag "${key}")")
+    done
 
     if [ "${STUDIO}" = true ]; then
-        [ -n "${PSYCHOPY_VERSION}" ] && log_message "ERROR: --psychopy-version cannot be used with --studio. Use --studio-version instead." nolog
-        [ -n "${PSYCHOPY_APP_VERSION}" ] && log_message "ERROR: --psychopy-app-version cannot be used with --studio." nolog
-        [ -n "${PYTHON_VERSION}" ] && log_message "ERROR: --python-version cannot be used with --studio (PsychoPy Studio manages its own Python)." nolog
-        [ -n "${WXPYTHON_VERSION}" ] && log_message "ERROR: --wxpython-version cannot be used with --studio." nolog
-        [ "${BUILD_WXPYTHON}" = true ] && log_message "ERROR: --build-wxpython cannot be used with --studio." nolog
-        [ -n "${WXPYTHON_WHEEL_INDEX}" ] && log_message "ERROR: --wxpython-wheel-index cannot be used with --studio." nolog
-        [ -n "${ADDITIONAL_PACKAGES}" ] && log_message "ERROR: --additional-packages cannot be used with --studio." nolog
-        [ -n "${REQUIREMENTS_FILE}" ] && log_message "ERROR: --requirements-file cannot be used with --studio." nolog
-        [ "${NO_FONTS}" = true ] && log_message "ERROR: --no-fonts cannot be used with --studio." nolog
-        [ "${REMOVE_PSYCHOPY_SETTINGS}" = true ] && log_message "ERROR: --remove-psychopy-settings cannot be used with --studio (PsychoPy Studio has no ~/.psychopy3 settings)." nolog
+        option_given PSYCHOPY_VERSION && log_message "ERROR: --psychopy-version cannot be used with --studio. Use --studio-version instead." nolog
+        if [ ${#CLASSIC_ONLY_ARGS[@]} -gt 0 ]; then
+            log_message "ERROR: ${CLASSIC_ONLY_ARGS[*]} cannot be used with --studio: PsychoPy Studio manages its own Python, packages and settings." nolog
+        fi
     else
-        [ -n "${STUDIO_VERSION}" ] && log_message "ERROR: --studio-version cannot be used without --studio." nolog
-        [ "${REMOVE_STUDIO_SETTINGS}" = true ] && log_message "ERROR: --remove-studio-settings cannot be used without --studio." nolog
+        for key in "${STUDIO_ONLY_OPTS[@]}"; do
+            option_given "${key}" && log_message "ERROR: $(option_flag "${key}") cannot be used without --studio." nolog
+        done
     fi
 
     # Explicit return so the exit status isn't whatever the last "[ ... ]" check above returned.
@@ -673,14 +558,11 @@ get_real_users() {
 # Checks if all users in an array are valid
 validate_user_list() {
     for username in "$@"; do
-        if ! getent passwd "${username}" >/dev/null; then
-            return 1
-        fi
+        ! getent passwd "${username}" >/dev/null && return 1
     done
     return 0
 }
 
-# Prompts the user to select an option from a list of wxPython wheel folders.
 # Maps an Ubuntu codename to its release number; derivatives report their base in UBUNTU_CODENAME.
 ubuntu_release_from_codename() {
     case "${1}" in
@@ -699,106 +581,73 @@ ubuntu_release_from_codename() {
 suggested_wxpython_wheel_url() {
     local release wx_url="https://extras.wxpython.org/wxPython4/extras/linux/gtk3"
     release=$(ubuntu_release_from_codename "${OS_CODENAME}")
-    if is_version_greater "${release}" "24.04" && ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${wx_url}/ubuntu-${release}/" >/dev/null 2>&1; then
-        release="24.04"
-    fi
+    is_version_greater "${release}" "24.04" && ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${wx_url}/ubuntu-${release}/" >/dev/null 2>&1 && release="24.04"
     echo "${wx_url}/ubuntu-${release:-24.04}/"
 }
 
+# Lets the user pick a wxPython wheel folder on extras.wxpython.org or enter another index; prints its URL, or nothing on 'Cancel'.
 select_wxpython_wheel_index() {
-    if ! command -v curl >/dev/null 2>&1; then
-        return 1
-    fi
-
     local wx_url="https://extras.wxpython.org/wxPython4/extras/linux/gtk3"
-    local folders selected_folder python_abi wheel_exists whl_python_version whl_wxpython_version
+    local custom="Other_(enter_custom_URL)" selected response wx_version abi python_version
+    local -a folders=()
+    command -v curl >/dev/null 2>&1 || return 1
 
-    folders=$(curl -s "${CURL_RETRY_OPTS[@]}" "${wx_url}/" | grep -oP '(?<=href=")[^/]+(?=/")' | grep -vE 'Parent|^$' | sort)
-    if [ -z "${folders}" ]; then
+    mapfile -t folders < <(curl -s "${CURL_RETRY_OPTS[@]}" "${wx_url}/" | grep -oP '(?<=href=")[^/]+(?=/")' | grep -vE 'Parent|^$' | sort)
+    if [ ${#folders[@]} -eq 0 ]; then
         log_message "WARNING: Could not fetch folder list from ${wx_url}." nolog
         return 1
     fi
-
-    folders="${folders}"$'\n'"Other_(enter_custom_URL)"
-    IFS=$'\n' read -rd '' -a folder_array <<<"${folders}"
+    folders+=("${custom}")
+    python_version="${PYTHON_VERSION:-${DEFAULT_OPTS[PYTHON_VERSION]}}"
+    wx_version="${WXPYTHON_VERSION:-$(default_wxpython_version "${python_version}")}"
+    abi=$(python_abi "${python_version}")
 
     while true; do
-        selected_folder=$(
-            prompt_user \
-                "Select the folder matching your Linux distribution/version, or choose 'Other' to enter a custom URL.\nThis option might be useful if you are using a derivative of an available distro.\n\nWARNING: Selecting an incompatible wheel may cause the installation to fail, or PsychoPy may install but not work correctly." \
-                "${folder_array[@]}"
-        )
+        selected=$(prompt_user "Select the folder matching your Linux distribution/version, or choose 'Other' to enter a custom URL.\nThis option might be useful if you are using a derivative of an available distro.\n\nWARNING: Selecting an incompatible wheel may cause the installation to fail, or PsychoPy may install but not work correctly." "${folders[@]}")
+        [ -z "${selected}" ] && return 1
 
-        if [ -z "${selected_folder}" ]; then
-            return 1
-        fi
-
-        if [[ "${selected_folder}" == "Other_(enter_custom_URL)" ]]; then
-            custom_url=$(prompt_text_input \
-                "Enter the URL for a custom wxPython wheel index. You can find pre-built wheels for many Linux distributions here:\n https://extras.wxpython.org/wxPython4/extras/linux/gtk3/" \
-                "$(suggested_wxpython_wheel_url)")
-            [ -z "${custom_url}" ] && return 1
-            echo "${custom_url}"
-            return 0
-        fi
-
-        whl_python_version="${PYTHON_VERSION:-${DEFAULT_OPTS[PYTHON_VERSION]}}"
-        whl_wxpython_version="${WXPYTHON_VERSION:-${DEFAULT_OPTS[WXPYTHON_VERSION]}}"
-        python_abi=cp$(echo "${whl_python_version}" | awk -F. '{printf "%s%s", $1, $2}')
-        wheel_exists=$(curl -s "${CURL_RETRY_OPTS[@]}" "${wx_url}/${selected_folder}/" | grep -oi "wx[pP]ython-${whl_wxpython_version}-.*${python_abi}.*\.whl" | head -n1)
-
-        if [ -n "${wheel_exists}" ]; then
-            echo "${wx_url}/${selected_folder}/"
-            return 0
-        else
-            response=$(prompt_user \
-                "No matching wxPython wheel was found in '${wx_url}/${selected_folder}/' for wxPython version '${whl_wxpython_version}' and Python ${PYTHON_VERSION}.\nWould you like to try another folder or enter a custom URL?" \
+        if [ "${selected}" != "${custom}" ]; then
+            if curl -s "${CURL_RETRY_OPTS[@]}" "${wx_url}/${selected}/" | grep -qi "wx[pP]ython-${wx_version}-.*${abi}.*\.whl"; then
+                echo "${wx_url}/${selected}/"
+                return 0
+            fi
+            response=$(prompt_user "No matching wxPython wheel was found in '${wx_url}/${selected}/' for wxPython version '${wx_version}' and Python ${python_version}.\nWould you like to try another folder or enter a custom URL?" \
                 "Try another folder" \
                 "Enter custom URL" \
                 "Cancel")
-            if [[ "${response}" == "Enter custom URL" ]]; then
-                custom_url=$(prompt_text_input \
-                    "Enter the URL for a custom wxPython wheel index. [default: $(suggested_wxpython_wheel_url)]" \
-                    "$(suggested_wxpython_wheel_url)")
-                [ -z "${custom_url}" ] && return 1
-                echo "${custom_url}"
-                return 0
-            elif [[ "${response}" == "Cancel" ]]; then
-                return 0
-            fi
+            [ "${response}" = "Cancel" ] && return 0
+            [ "${response}" = "Try another folder" ] && continue
         fi
+
+        selected=$(prompt_text_input "Enter the URL for a custom wxPython wheel index. You can find pre-built wheels for many Linux distributions here:\n ${wx_url}/" "$(suggested_wxpython_wheel_url)")
+        [ -z "${selected}" ] && return 1
+        echo "${selected}"
+        return 0
     done
 }
 
 # Suggests a wxPython wheel index to try, based on OS_ID_LIKE, once all automatic tiers fail.
 suggest_wxpython_wheel_index() {
-    local suggested_url=""
+    local detected="detected: ${OS_VERSION_FULL}${OS_ID_LIKE:+, ID_LIKE: ${OS_ID_LIKE}}" advice
     # Match ID too, not just ID_LIKE: plain Debian and Arch set no ID_LIKE but are the distros this fallback targets.
     case " ${OS_ID_LIKE} ${OS_ID} " in
     *" ubuntu "* | *" debian "* | *" arch "*)
         # Arch/Manjaro have no dedicated wxpython.org folder; Ubuntu wheels work as a fallback.
-        suggested_url=$(suggested_wxpython_wheel_url)
+        advice="A wheel for a closely related distribution may still work; try re-running with: --wxpython-wheel-index=$(suggested_wxpython_wheel_url). If that also fails"
+        ;;
+    *)
+        advice="Browse available wheels at https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ and retry with --wxpython-wheel-index=<matching folder URL>. If no compatible wheel is found"
         ;;
     esac
-
-    local detected_desc="detected: ${OS_VERSION_FULL}"
-    [ -n "${OS_ID_LIKE}" ] && detected_desc="${detected_desc}, ID_LIKE: ${OS_ID_LIKE}"
-
-    if [ -n "${suggested_url}" ]; then
-        log_message "NOTE: No wxPython wheel matches this system exactly (${detected_desc}). A wheel for a closely related distribution may still work; try re-running with: --wxpython-wheel-index=${suggested_url}. If that also fails, building from source is the guaranteed-to-work fallback (may take several minutes)."
-    else
-        log_message "NOTE: No wxPython wheel matches this system exactly (${detected_desc}). Browse available wheels at https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ and retry with --wxpython-wheel-index=<matching folder URL>. If no compatible wheel is found, building from source is the guaranteed-to-work fallback (may take several minutes)."
-    fi
+    log_message "NOTE: No wxPython wheel matches this system exactly (${detected}). ${advice}, building from source is the guaranteed-to-work fallback (may take several minutes)."
 }
 
 # Offers classic vs. Studio for PsychoPy >= 2026.1.0; safe to call twice, no-op once decided.
 maybe_offer_studio() {
-    [ "${STUDIO}" = true ] && return 0
-    [ "${STUDIO_OFFER_DECIDED}" = true ] && return 0
+    local response split_note=""
+    [ "${STUDIO}" = true ] || [ "${STUDIO_OFFER_DECIDED}" = true ] && return 0
     is_version_greater "${PSYCHOPY_VERSION}" "2026.0.99" || return 0
     STUDIO_OFFER_DECIDED=true
-
-    local split_note=""
     is_version_greater "${PSYCHOPY_VERSION}" "2026.1.99" && split_note=" Note: from 2026.2.0 onward the classic app also moves into its own 'psychopy_app' package."
 
     if [ "${NON_INTERACTIVE}" = true ]; then
@@ -809,6 +658,7 @@ maybe_offer_studio() {
             "Install PsychoPy Studio instead" \
             "Cancel installation")
         case "${response}" in
+        "Install classic PsychoPy App") ;;
         "Install PsychoPy Studio instead")
             STUDIO=true
             # The offer named this version, so newest would surprise the user.
@@ -818,347 +668,184 @@ maybe_offer_studio() {
                 log_message "NOTE: No PsychoPy Studio release found for ${PSYCHOPY_VERSION}; installing the latest PsychoPy Studio instead."
                 STUDIO_VERSION="latest"
             fi
-            if [ "${#CLASSIC_ONLY_ARGS[@]}" -gt 0 ]; then
-                log_message "WARNING: Ignoring options that only apply to the classic app: ${CLASSIC_ONLY_ARGS[*]}."
-            fi
+            [ "${#CLASSIC_ONLY_ARGS[@]}" -gt 0 ] && log_message "WARNING: Ignoring options that only apply to the classic app: ${CLASSIC_ONLY_ARGS[*]}."
             ;;
-        "Install classic PsychoPy App")
-            ;;
-        *)
-            log_message "ERROR: Installation cancelled by user." nolog
-            ;;
+        *) log_message "ERROR: Installation cancelled by user." nolog ;;
         esac
     fi
 }
 
-# Launches a Zenity-based GUI to collect user input interactively.
+# Shows a zenity dialog and prints the answer without surrounding blanks; fails when it is closed or cancelled.
+gui_dialog() {
+    local answer
+    answer=$(zenity --width=800 --height=500 "${@}") || return 1
+    answer="${answer#"${answer%%[![:space:]]*}"}"
+    printf '%s' "${answer%"${answer##*[![:space:]]}"}"
+}
+
+# Shows a radio list of values with the first one selected, and prints the one picked.
+gui_choose() {
+    local title="${1}" text="${2}" value selected=TRUE
+    local -a rows=()
+    shift 2
+    for value in "${@}"; do
+        rows+=("${selected}" "${value}")
+        selected=FALSE
+    done
+    gui_dialog --list --radiolist --title="${title}" --text="${text}" --column="Select" --column="Value" "${rows[@]}"
+}
+
+# Collects the options interactively with zenity dialogs; closing any dialog ends the installer.
 show_gui() {
-    local wxpython_versions psychopy_versions options checklist_result wx_url folders selected_folder checklist_items all_users selected_users
+    local chosen options value wx_default
+    local -a rows=() versions=()
 
-    # Checkbox page
-    if checklist_result=$(
-        zenity --list --checklist --title="Customize Installation" --width=800 --height=500 \
-            --text="Select which options you want to customize. Unchecked options will use defaults." \
-            --column="Select" --column="Option" --column="Default" \
-            FALSE "Install directory" "${DEFAULT_OPTS[INSTALL_DIR]}" \
-            FALSE "Virtual environment name" "PsychoPy-{PSYCHOPY_VERSION}-Python{PYTHON_VERSION}" \
-            FALSE "PsychoPy version" "${DEFAULT_OPTS[PSYCHOPY_VERSION]}" \
-            FALSE "Python version" "${DEFAULT_OPTS[PYTHON_VERSION]}" \
-            FALSE "wxpython version" "${DEFAULT_OPTS[WXPYTHON_VERSION]}" \
-            FALSE "Custom wxPython wheel index" "None" \
-            FALSE "Additional pip packages" "None" \
-            FALSE "Use requirements.txt" "False" \
-            FALSE "Users to install for" "${DEFAULT_OPTS[TARGET_USERS]}" \
-            FALSE "Desktop shortcuts" "${DEFAULT_OPTS[DESKTOP_SHORTCUTS]}" \
-            FALSE "Log level" "${DEFAULT_OPTS[LOG_LEVEL]}"
-    ); then
-        :
-    else
-        exit 0
+    chosen=$(gui_dialog --list --checklist --title="Customize Installation" \
+        --text="Select which options you want to customize. Unchecked options will use defaults." \
+        --column="Select" --column="Option" --column="Default" \
+        FALSE "Install directory" "${DEFAULT_OPTS[INSTALL_DIR]}" \
+        FALSE "Virtual environment name" "PsychoPy-{PSYCHOPY_VERSION}-Python{PYTHON_VERSION}" \
+        FALSE "PsychoPy version" "${DEFAULT_OPTS[PSYCHOPY_VERSION]}" \
+        FALSE "Python version" "${DEFAULT_OPTS[PYTHON_VERSION]}" \
+        FALSE "wxpython version" "${DEFAULT_OPTS[WXPYTHON_VERSION]}" \
+        FALSE "Custom wxPython wheel index" "None" \
+        FALSE "Additional pip packages" "None" \
+        FALSE "Use requirements.txt" "False" \
+        FALSE "Users to install for" "${DEFAULT_OPTS[TARGET_USERS]}" \
+        FALSE "Desktop shortcuts" "${DEFAULT_OPTS[DESKTOP_SHORTCUTS]}" \
+        FALSE "Log level" "${DEFAULT_OPTS[LOG_LEVEL]}") || exit 0
+
+    if [[ "${chosen}" == *"Install directory"* ]]; then
+        INSTALL_DIR=$(gui_dialog --file-selection --directory --title="Select Installation Directory" --filename="${DEFAULT_OPTS[INSTALL_DIR]}/") || exit 0
     fi
-
-    # Install dir
-    if [[ "${checklist_result}" == *"Install directory"* ]]; then
-        if INSTALL_DIR=$(zenity --file-selection --directory --title="Select Installation Directory" --filename="${DEFAULT_OPTS[INSTALL_DIR]}/") && [ -n "${INSTALL_DIR}" ]; then
-            INSTALL_DIR=$(echo "${INSTALL_DIR}" | xargs)
-        else
-            exit 0
-        fi
+    if [[ "${chosen}" == *"Virtual environment name"* ]]; then
+        VENV_NAME=$(gui_dialog --entry --title="Virtual Environment Name" --entry-text="psychopy" \
+            --text="Enter a name for the virtual environment folder.\n\n\nNotes:\nSpaces in the name will be replaced with underscores.\nThe name cannot be 'python' or any existing system command, as it will be used in your PATH.\n\n") || exit 0
+        VENV_NAME=${VENV_NAME//[[:space:]]/_}
     fi
-
-    # Venv name
-    if [[ "${checklist_result}" == *"Virtual environment name"* ]]; then
-        if VENV_NAME=$(zenity --entry --title="Virtual Environment Name" --width=800 --height=500 \
-            --text="Enter a name for the virtual environment folder.\n\n\nNotes:\nSpaces in the name will be replaced with underscores.\nThe name cannot be 'python' or any existing system command, as it will be used in your PATH.\n\n" \
-            --entry-text="psychopy"); then
-            VENV_NAME=$(echo "${VENV_NAME}" | xargs)
-            VENV_NAME=${VENV_NAME//[[:space:]]/_}
-        else
-            exit 0
-        fi
-    fi
-
-    # PsychoPy version
-    if [[ "${checklist_result}" == *"PsychoPy version"* ]]; then
-        psychopy_versions="$(fetch_versions_from_pypi psychopy) + git"
-        IFS=' ' read -r -a psychopy_false_opts <<<"$(echo "${psychopy_versions}" | xargs -I{} printf "FALSE %s " {})"
-        if PSYCHOPY_VERSION=$(zenity --list --title="PsychoPy Version" --width=800 --height=500 \
-            --text="Select the PsychoPy version:" \
-            --radiolist --column="Select" --column="Version" \
-            TRUE "${DEFAULT_OPTS[PSYCHOPY_VERSION]}" "${psychopy_false_opts[@]}" | tr -d '"') && [ -n "${PSYCHOPY_VERSION}" ]; then
-            PSYCHOPY_VERSION=$(echo "${PSYCHOPY_VERSION}" | xargs)
-        else
-            exit 0
-        fi
+    if [[ "${chosen}" == *"PsychoPy version"* ]]; then
+        mapfile -t versions < <(fetch_versions_from_pypi psychopy)
+        PSYCHOPY_VERSION=$(gui_choose "PsychoPy Version" "Select the PsychoPy version:" "${DEFAULT_OPTS[PSYCHOPY_VERSION]}" "${versions[@]}" git) || exit 0
     fi
 
     # Resolve "latest" now so we know whether Studio applies before asking irrelevant questions.
-    if [ -z "${PSYCHOPY_VERSION}" ] || [ "${PSYCHOPY_VERSION}" == "latest" ]; then
-        get_latest_pypi_version "psychopy" PSYCHOPY_VERSION
-    fi
+    [ "${PSYCHOPY_VERSION:-latest}" = "latest" ] && get_latest_pypi_version "psychopy" PSYCHOPY_VERSION
     maybe_offer_studio
 
-    # Select Python version
-    if [ "${STUDIO}" = false ] && [[ "${checklist_result}" == *"Python version"* ]]; then
-        patch_versions=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://www.python.org/ftp/python/" |
-            grep -oP '(?<=href=")[^/]+(?=/")' |
-            grep -E '^(3\.(8|9|10|11)\.)' | sort -Vr)
-
-        python_versions=(TRUE "3.10" FALSE "3.11" FALSE "3.9" FALSE "3.8")
-        if [ -n "${patch_versions}" ]; then
-            for ver in ${patch_versions}; do
-                python_versions+=(FALSE "${ver}")
-            done
-        fi
-
-        PYTHON_VERSION=$(zenity --list --title="Select Python Version" --width=800 --height=500 \
-            --text="Choose the Python version for this installation." \
-            --radiolist --column="Select" --column="Version" "${python_versions[@]}")
-
-        [ -z "${PYTHON_VERSION}" ] && exit 0
-        PYTHON_VERSION=$(echo "${PYTHON_VERSION}" | xargs)
-    fi
-
-    # wxPython version
-    if [ "${STUDIO}" = false ] && [[ "${checklist_result}" == *"wxpython version"* ]]; then
-        wxpython_versions=$(fetch_versions_from_pypi wxPython)
-        if [[ "${PYTHON_VERSION}" =~ ^3\.(8|9)(\.[0-9]+)?$ ]]; then
-            log_message "INFO: Python ${PYTHON_VERSION} selected. Only wxPython versions up to ${WXPYTHON_LEGACY_VERSION} are compatible (4.2.5+ requires Python >=3.10)."
-            wxpython_versions=$(echo "${wxpython_versions}" | awk -v max="${WXPYTHON_LEGACY_VERSION}" '$1 <= max')
-            wxpython_default="${WXPYTHON_LEGACY_VERSION}"
-        else
-            wxpython_default="${DEFAULT_OPTS[WXPYTHON_VERSION]}"
-        fi
-        IFS=' ' read -r -a wxpython_false_opts <<<"$(echo "${wxpython_versions}" | grep -v "${wxpython_default}" | xargs -I{} printf "FALSE %s " {})"
-        if WXPYTHON_VERSION=$(zenity --list --title="Select wxPython Version" --width=800 --height=500 \
-            --text="Choose the wxPython version for this installation." \
-            --radiolist --column="Select" --column="Version" \
-            TRUE "${wxpython_default}" "${wxpython_false_opts[@]}" | tr -d '"') && [ -n "${WXPYTHON_VERSION}" ]; then
-            WXPYTHON_VERSION=$(echo "${WXPYTHON_VERSION}" | xargs)
-        else
-            exit 0
-        fi
-    fi
-
-    # Custom wxPython wheel index
-    if [ "${STUDIO}" = false ] && [[ "${checklist_result}" == *"Custom wxPython wheel index"* ]]; then
-        WXPYTHON_WHEEL_INDEX=$(select_wxpython_wheel_index) || exit 0
-    fi
-
-    # Additional pip packages
-    if [ "${STUDIO}" = false ] && [[ "${checklist_result}" == *"Additional pip packages"* ]]; then
-        if ADDITIONAL_PACKAGES=$(zenity --entry --title="Additional Packages" --width=800 --height=500 \
-            --text="Specify additional pip packages to install (comma-separated).\n\nExample:\npsychopy-bids,another-package==1.2.3,package3\n\n" \
-            --entry-text=""); then
-            ADDITIONAL_PACKAGES=$(echo "${ADDITIONAL_PACKAGES}" | xargs)
-        else
-            exit 0
-        fi
-    fi
-
-    # requirements.txt
-    if [ "${STUDIO}" = false ] && [[ "${checklist_result}" == *"Use requirements.txt"* ]]; then
-        if REQUIREMENTS_FILE=$(zenity --file-selection --title="Select requirements.txt" --file-filter="requirements.txt | *.txt") && [ -n "${REQUIREMENTS_FILE}" ]; then
-            :
-        else
-            exit 0
-        fi
-    fi
-
-    # Prompt for which users to install PsychoPy
-    if [[ "${checklist_result}" == *"Users to install for"* ]]; then
-        mapfile -t all_users < <(get_real_users)
-        checklist_items=()
-        for username in "${all_users[@]}"; do
-            if [[ "${username}" == "${DEFAULT_OPTS[TARGET_USERS]}" ]]; then
-                checklist_items+=(TRUE  "${username}")
-            else
-                checklist_items+=(FALSE "${username}")
-            fi
-        done
-
-        selected_users=$(zenity --list --checklist \
-            --title="Select Users for Installation" \
-            --width=800 --height=500 \
-            --text="Select one or more users to install PsychoPy for:" \
-            --column="Select" --column="User" \
-            "${checklist_items[@]}")
-
-        if [[ -n "${selected_users}" ]]; then
-            IFS='|' read -ra TARGET_USERS <<< "${selected_users}"
-        else
-            exit 0
-        fi
-    fi
-
-    # Shortcuts to create
-    if [[ "${checklist_result}" == *"Desktop shortcuts"* ]]; then
-        if selected_shortcuts=$(zenity --list --checklist \
-            --title="Select Desktop Shortcuts to Create" \
-            --width=800 --height=400 \
-            --text="Select which PsychoPy shortcuts to create:" \
-            --column="Select" --column="Shortcut" \
-            TRUE  "psychopy" \
-            FALSE "builder" \
-            FALSE "coder"); then
-            if [[ -z "${selected_shortcuts}" ]]; then
-                DESKTOP_SHORTCUTS="none"
-            else
-                DESKTOP_SHORTCUTS="${selected_shortcuts//|/,}"
-            fi
-        else
-            exit 0
-        fi
-    fi
-
-    # Additional options
-    options_array=(
-        TRUE "Add PsychoPy to system PATH"
-        FALSE "Run in non-interactive mode"
-        FALSE "Force overwrite of existing directory"
-    )
     if [ "${STUDIO}" = false ]; then
-        options_array+=(
-            FALSE "Remove PsychoPy user settings (${HOME}/.psychopy3)"
-            TRUE "Install font packages"
-            FALSE "Remove build packages and uv cache after installation"
-        )
-        if [[ -z "${WXPYTHON_WHEEL_INDEX+x}" || -z "${WXPYTHON_WHEEL_INDEX}" ]]; then
-            options_array+=(FALSE "Build wxPython from source")
+        if [[ "${chosen}" == *"Python version"* ]]; then
+            mapfile -t versions < <(curl -s "${CURL_RETRY_OPTS[@]}" "https://www.python.org/ftp/python/" |
+                grep -oP '(?<=href=")[^/]+(?=/")' | grep -E '^(3\.(8|9|10|11)\.)' | sort -Vr)
+            PYTHON_VERSION=$(gui_choose "Select Python Version" "Choose the Python version for this installation." 3.10 3.11 3.9 3.8 "${versions[@]}") || exit 0
+        fi
+        if [[ "${chosen}" == *"wxpython version"* ]]; then
+            wx_default=$(default_wxpython_version "${PYTHON_VERSION}")
+            mapfile -t versions < <(fetch_versions_from_pypi wxPython | grep -vxF "${wx_default}")
+            if is_legacy_python "${PYTHON_VERSION}"; then
+                log_message "INFO: Python ${PYTHON_VERSION} selected. Only wxPython versions up to ${WXPYTHON_LEGACY_VERSION} are compatible (4.2.5+ requires Python >=3.10)."
+                mapfile -t versions < <(printf '%s\n' "${versions[@]}" | awk -v max="${WXPYTHON_LEGACY_VERSION}" '$1 <= max')
+            fi
+            WXPYTHON_VERSION=$(gui_choose "Select wxPython Version" "Choose the wxPython version for this installation." "${wx_default}" "${versions[@]}") || exit 0
+        fi
+        if [[ "${chosen}" == *"Custom wxPython wheel index"* ]]; then
+            WXPYTHON_WHEEL_INDEX=$(select_wxpython_wheel_index) || exit 0
+        fi
+        if [[ "${chosen}" == *"Additional pip packages"* ]]; then
+            ADDITIONAL_PACKAGES=$(gui_dialog --entry --title="Additional Packages" --entry-text="" \
+                --text="Specify additional pip packages to install (comma-separated).\n\nExample:\npsychopy-bids,another-package==1.2.3,package3\n\n") || exit 0
+        fi
+        if [[ "${chosen}" == *"Use requirements.txt"* ]]; then
+            REQUIREMENTS_FILE=$(gui_dialog --file-selection --title="Select requirements.txt" --file-filter="requirements.txt | *.txt") || exit 0
         fi
     fi
 
-    if options=$(zenity --list --checklist --title="Additional Options" --width=800 --height=500 \
-        --text="Select additional options:" \
-        --column="Select" --column="Option" \
-        "${options_array[@]}"); then
-        :
-    else
-        exit 0
+    if [[ "${chosen}" == *"Users to install for"* ]]; then
+        rows=()
+        while read -r value; do
+            rows+=("$([ "${value}" = "${DEFAULT_OPTS[TARGET_USERS]}" ] && echo TRUE || echo FALSE)" "${value}")
+        done < <(get_real_users)
+        value=$(gui_dialog --list --checklist --title="Select Users for Installation" --text="Select one or more users to install PsychoPy for:" \
+            --column="Select" --column="User" "${rows[@]}") && [ -n "${value}" ] || exit 0
+        IFS='|' read -ra TARGET_USERS <<<"${value}"
+    fi
+    if [[ "${chosen}" == *"Desktop shortcuts"* ]]; then
+        value=$(gui_dialog --list --checklist --title="Select Desktop Shortcuts to Create" --text="Select which PsychoPy shortcuts to create:" \
+            --column="Select" --column="Shortcut" TRUE psychopy FALSE builder FALSE coder) || exit 0
+        value="${value:-none}"
+        DESKTOP_SHORTCUTS="${value//|/,}"
     fi
 
-    if [[ ${options} != *"Add PsychoPy to system PATH"* ]]; then
-        DISABLE_PATH=true
+    rows=(TRUE "Add PsychoPy to system PATH" FALSE "Run in non-interactive mode" FALSE "Force overwrite of existing directory")
+    if [ "${STUDIO}" = false ]; then
+        rows+=(FALSE "Remove PsychoPy user settings (${HOME}/.psychopy3)" TRUE "Install font packages" FALSE "Remove build packages and uv cache after installation")
+        [ -z "${WXPYTHON_WHEEL_INDEX}" ] && rows+=(FALSE "Build wxPython from source")
     fi
-
-    if [[ ${options} == *"Run in non-interactive mode"* ]]; then
-        NON_INTERACTIVE=true
-        SUDO_MODE=auto
-    else
-        NON_INTERACTIVE=false
-    fi
-
-    if [[ ${options} == *"Force overwrite of existing directory"* ]]; then
-        FORCE_OVERWRITE=true
-    fi
-
-    if [[ ${options} == *"Remove PsychoPy user settings (${HOME}/.psychopy3)"* ]]; then
-        REMOVE_PSYCHOPY_SETTINGS=true
-    fi
-
+    options=$(gui_dialog --list --checklist --title="Additional Options" --text="Select additional options:" \
+        --column="Select" --column="Option" "${rows[@]}") || exit 0
+    [[ ${options} != *"Add PsychoPy to system PATH"* ]] && DISABLE_PATH=true
+    NON_INTERACTIVE=false
+    [[ ${options} == *"Run in non-interactive mode"* ]] && NON_INTERACTIVE=true SUDO_MODE=auto
+    [[ ${options} == *"Force overwrite of existing directory"* ]] && FORCE_OVERWRITE=true
+    [[ ${options} == *"Remove PsychoPy user settings"* ]] && REMOVE_PSYCHOPY_SETTINGS=true
     # Fonts checkbox is only offered for classic installs; skip reading it for Studio to avoid putting --no-fonts in the rerun command.
-    if [ "${STUDIO}" = false ] && [[ ${options} != *"Install font packages"* ]]; then
-        NO_FONTS=true
-    fi
+    [ "${STUDIO}" = false ] && [[ ${options} != *"Install font packages"* ]] && NO_FONTS=true
+    [[ ${options} == *"Remove build packages and uv cache after installation"* ]] && CLEANUP=true
+    [[ ${options} == *"Build wxPython from source"* ]] && BUILD_WXPYTHON=true
 
-    if [[ ${options} == *"Remove build packages and uv cache after installation"* ]]; then
-        CLEANUP=true
+    if [[ "${chosen}" == *"Log level"* ]]; then
+        LOG_LEVEL=$(gui_choose "Log Level" "Select the desired log level:" info debug warning error) || exit 0
     fi
-
-    if [[ ${options} == *"Build wxPython from source"* ]]; then
-        BUILD_WXPYTHON=true
-    fi
-
-    # Log level selection
-    if [[ "${checklist_result}" == *"Log level"* ]]; then
-        if LOG_LEVEL=$(zenity --list --title="Log Level" --width=800 --height=400 \
-            --text="Select the desired log level:" \
-            --radiolist --column="Select" --column="Level" \
-            TRUE "info" FALSE "debug" FALSE "warning" FALSE "error") && [ -n "${LOG_LEVEL}" ]; then
-            :
-        else
-            exit 0
-        fi
-    fi
-
-    # Sudo mode selection
-    if [[ ${NON_INTERACTIVE} == false ]]; then
-        if SUDO_MODE=$(zenity --list --title="Sudo Mode" --width=800 --height=500 \
-            --text="Select the desired sudo mode:\n\n \
+    if [ "${NON_INTERACTIVE}" = false ]; then
+        SUDO_MODE=$(gui_choose "Sudo Mode" "Select the desired sudo mode:\n\n \
                     ask: Prompt each time sudo is needed.\n \
                     auto: Automatically use sudo when required.\n \
                     error: Exit immediately if a command requires sudo.\n \
                     continue: Attempt to run commands without sudo. If they fail due to missing permissions, proceed without stopping.\n \
                     force: Always use sudo for commands that typically require it, without checking necessity.\n\n" \
-            --radiolist --column="Select" --column="Mode" \
-            TRUE "ask" FALSE "auto" FALSE "error" FALSE "continue" FALSE "force") && [ -n "${SUDO_MODE}" ]; then
-            :
-        else
-            exit 0
-        fi
+            ask auto error continue force) || exit 0
     fi
 }
 
 # Reconstructs a command string to re-run the installer with the current settings.
 create_rerun_command() {
-    local cmd lowercase_key curr def args
+    local key curr def args=""
     for key in "${!DEFAULT_OPTS[@]}"; do
-        lowercase_key=$(echo "${key}" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
-        if [[ "$(declare -p "${key}" 2>/dev/null)" =~ "declare -a" ]]; then
-            local -n arr_ref="${key}"
-            if (( ${#arr_ref[@]} > 1 )); then
-                curr=$(IFS=','; echo "${arr_ref[*]}")
-            else
-                curr="${arr_ref[0]}"
-            fi
-        else
-            curr="${!key}"
-        fi
-        def="${DEFAULT_OPTS[${key}]}"
         # The rerun would fail on options the chosen app rejects.
         if [ "${STUDIO}" = true ] && [[ " ${CLASSIC_ONLY_OPTS[*]} " == *" ${key} "* ]]; then
             continue
         elif [ "${STUDIO}" != true ] && [[ " ${STUDIO_ONLY_OPTS[*]} " == *" ${key} "* ]]; then
             continue
         fi
-        if [[ "${curr}" != "${def}" ]]; then
-            if [[ "${curr}" == "true" && "${def}" == "false" ]]; then
-                args+=" --${lowercase_key}"
-            elif [[ -n "${curr}" ]]; then
-                args+=" --${lowercase_key}=${curr}"
-            fi
+        # Arrays such as TARGET_USERS are given comma-separated.
+        if [[ "$(declare -p "${key}" 2>/dev/null)" == "declare -a"* ]]; then
+            local -n arr_ref="${key}"
+            curr=$(IFS=','; echo "${arr_ref[*]}")
+            unset -n arr_ref
+        else
+            curr="${!key}"
+        fi
+        def="${DEFAULT_OPTS[${key}]}"
+        if [[ "${curr}" == "true" && "${def}" == "false" ]]; then
+            args+=" $(option_flag "${key}")"
+        elif [[ -n "${curr}" && "${curr}" != "${def}" ]]; then
+            args+=" $(option_flag "${key}")=${curr}"
         fi
     done
     [ "${STUDIO}" != true ] && [ -n "${REQUIREMENTS_FILE}" ] && args+=" --requirements-file=${REQUIREMENTS_FILE}"
 
-    cmd=$(readlink -f "${0}")
-    if [[ "${cmd}" == /dev/fd/* ]] || \
-       [[ "${cmd}" == /proc/self/fd/* ]] || \
-       [[ "${cmd}" == /proc/*/fd/* ]] || \
-       [[ "${cmd}" == *pipe:* ]]; then
-        echo "${args}"
-    else
-        echo "${cmd}${args}"
-    fi
+    # Run from a pipe there is no file to name, so only the options are printed.
+    echo "$(installer_file)${args}"
 }
 
+# Asks the user to pick one of the options, with zenity in GUI mode, and prints the one picked.
 prompt_user() {
-    local message="$1"
+    local message="$1" choice input i
     shift
-    local opts=("$@")
+    local -a opts=("$@")
     local count=${#opts[@]}
-    local choice input
 
     if [[ "${USE_GUI}" == true ]] && command -v zenity &>/dev/null; then
-        local zargs=(--list --radiolist --width=800 --height=500
-            --text="${message}" --column "" --column "Option")
-        for i in "${!opts[@]}"; do
-            zargs+=("$([ "${i}" -eq 0 ] && echo TRUE || echo FALSE)" "${opts[i]}")
-        done
-        choice=$(zenity "${zargs[@]}")
-        if [[ $? -ne 0 || -z "${choice}" ]]; then
-            exit 0
-        fi
+        choice=$(gui_choose "" "${message}" "${opts[@]}") && [ -n "${choice}" ] || exit 0
     else
         while true; do
             echo -e "\n${message}" >&2
@@ -1182,16 +869,11 @@ prompt_user() {
     return 0
 }
 
+# Asks for a wheel index URL, offering a default, and prints the answer.
 prompt_text_input() {
-    local prompt="$1"
-    local default="$2"
-    local input
+    local prompt="$1" default="$2" input
     if [[ "${USE_GUI}" == true ]] && command -v zenity &>/dev/null; then
-        input=$(zenity --entry --title="Custom wxPython Wheel Index" --width=800 --height=500 \
-            --text="${prompt}" --entry-text="${default}")
-        if [[ $? -ne 0 || -z "${input}" ]]; then
-            exit 0
-        fi
+        input=$(gui_dialog --entry --title="Custom wxPython Wheel Index" --text="${prompt}" --entry-text="${default}") && [ -n "${input}" ] || exit 0
     else
         echo -e "\n${prompt}"
         read -r -p "Custom URL [default: ${default}]: " input
@@ -1222,150 +904,85 @@ check_connection() {
     log_message "ERROR: No internet connection. This script requires internet access to download packages. Behind a proxy, set 'https_proxy' (and install curl)." nolog
 }
 
-# Downloads the latest installer to a file and checks it against its published checksum, keeping the current script's permissions.
-download_verified_update() {
-    local file="${1}" latest_url="${2}" version="${3}" script_path
-    script_path=$(readlink -f "${0}")
-    curl -sL "${CURL_DOWNLOAD_OPTS[@]}" -o "${file}" "${latest_url}/download/psychopy_linux_installer" &&
-        verify_github_asset "${file}" wieluk/psychopy_linux_installer "v${version}" psychopy_linux_installer &&
-        chmod --reference="${script_path}" "${file}"
-}
-
-# Checks for a new version of the installer script and prompts the user to update.
+# Checks for a new version of the installer script and offers to update to it.
 check_script_update() {
-    local latest_version rerun_cmd script_path response release_notes indented_notes fetched_notes update_file
-    script_path=$(readlink -f "${0}")
+    local latest_version script_path notes="" update_file
     local latest_url="https://github.com/wieluk/psychopy_linux_installer/releases/latest"
-    local api_url="https://api.github.com/repos/wieluk/psychopy_linux_installer/releases/latest"
 
-    # Exclude process substitution and pipe paths
-    if [[ "${script_path}" == /dev/fd/* ]] || \
-       [[ "${script_path}" == /proc/self/fd/* ]] || \
-       [[ "${script_path}" == /proc/*/fd/* ]] || \
-       [[ "${script_path}" == *pipe:* ]]; then
-        return
-    fi
-
-    if [ "${SCRIPT_UPDATED}" = "true" ]; then
-        return
-    fi
-
+    # Run from a pipe or process substitution, there is no file to update.
+    script_path=$(installer_file) || return
+    [ "${SCRIPT_UPDATED}" = "true" ] && return
     if ! command -v curl >/dev/null 2>&1; then
-        SCRIPT_UPDATED="false"
         log log_message "WARNING: 'curl' command not found. Unable to check for script updates."
         return
     fi
+    SCRIPT_UPDATED="true"
 
     latest_version=$(curl -Ls "${CURL_RETRY_OPTS[@]}" -o /dev/null -w '%{url_effective}' "${latest_url}" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$')
+    is_version_greater "${latest_version}" "${SCRIPT_VERSION}" || return 0
 
-    if is_version_greater "${latest_version}" "${SCRIPT_VERSION}"; then
-        # Fetch release notes dynamically from GitHub API
-        release_notes=""
-        if command -v jq >/dev/null 2>&1; then
-            fetched_notes=$(curl -s "${CURL_RETRY_OPTS[@]}" "${api_url}" | jq -r '.body')
-            if [ -n "${fetched_notes}" ] && [ "${fetched_notes}" != "null" ]; then
-                indented_notes=$(printf "%s\n" "${fetched_notes}" | sed 's/^/    /')
-                release_notes="\nRelease notes:\n${indented_notes}\n\n\n"
-            fi
-        fi
-
-        response=$(prompt_user "A new version (${latest_version}) of the installer script is available.\n\n🔹 Repository: https://github.com/wieluk/psychopy_linux_installer\n🔹 Releases:   https://github.com/wieluk/psychopy_linux_installer/releases\n🔹 Issues:     https://github.com/wieluk/psychopy_linux_installer/issues\n\n${release_notes}Would you like to update?" "Update now" "Skip update")
-
-        if [[ "${response}" == "Update now" ]]; then
-            log_message "INFO: Updating to version '${latest_version}' ..."
-
-            # Download next to the script and rename over it, so a failed or tampered download never replaces the working installer.
-            update_file=$(mktemp "$(dirname "${script_path}")/.psychopy_linux_installer.XXXXXX" 2>/dev/null) || update_file=""
-            if [ -n "${update_file}" ] && download_verified_update "${update_file}" "${latest_url}" "${latest_version}" && mv -f "${update_file}" "${script_path}"; then
-                log_message "INFO: Update completed successfully."
-                rerun_cmd=$(create_rerun_command)
-                log_message "NOTE: To re-run the installer with the current settings, use: '${rerun_cmd}'"
-                SCRIPT_UPDATED="true"
-                exit 0
-            else
-                [ -n "${update_file}" ] && rm -f "${update_file}"
-                log_message "WARNING: Failed to download the update. Continuing with the current version."
-            fi
-        fi
+    if command -v jq >/dev/null 2>&1; then
+        notes=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://api.github.com/repos/wieluk/psychopy_linux_installer/releases/latest" | jq -r '.body // empty')
+        [ -n "${notes}" ] && notes="\nRelease notes:\n    ${notes//$'\n'/$'\n'    }\n\n\n"
     fi
-    SCRIPT_UPDATED="true"
+    [ "$(prompt_user "A new version (${latest_version}) of the installer script is available.\n\n🔹 Repository: https://github.com/wieluk/psychopy_linux_installer\n🔹 Releases:   https://github.com/wieluk/psychopy_linux_installer/releases\n🔹 Issues:     https://github.com/wieluk/psychopy_linux_installer/issues\n\n${notes}Would you like to update?" "Update now" "Skip update")" = "Update now" ] || return 0
+
+    log_message "INFO: Updating to version '${latest_version}' ..."
+    # Downloaded next to the script, checked against its published checksum and then renamed over it, so a failed or tampered download never replaces the working installer.
+    if update_file=$(mktemp "$(dirname "${script_path}")/.psychopy_linux_installer.XXXXXX" 2>/dev/null) &&
+        curl -sL "${CURL_DOWNLOAD_OPTS[@]}" -o "${update_file}" "${latest_url}/download/psychopy_linux_installer" &&
+        verify_github_asset "${update_file}" wieluk/psychopy_linux_installer "v${latest_version}" psychopy_linux_installer &&
+        chmod --reference="${script_path}" "${update_file}" && mv -f "${update_file}" "${script_path}"; then
+        log_message "INFO: Update completed successfully."
+        log_message "NOTE: To re-run the installer with the current settings, use: '$(create_rerun_command)'"
+        exit 0
+    fi
+    rm -f "${update_file}"
+    log_message "WARNING: Failed to download the update. Continuing with the current version."
 }
 
 # Determines the operating system and its version.
 detect_os_version() {
-    OS_VERSION=""
-    OS_VERSION_LINK=""
-    OS_VERSION_FULL=""
-    OS_ID_LIKE=""
-    OS_ID=""
-    OS_CODENAME=""
-    OS_UBUNTU_BASE=""
+    local ID="" VERSION_ID="" ID_LIKE="" UBUNTU_CODENAME="" VERSION_CODENAME=""
+    OS_VERSION="unknown" OS_VERSION_LINK="unknown" OS_VERSION_FULL="unknown"
+    OS_ID="" OS_ID_LIKE="" OS_CODENAME="" OS_UBUNTU_BASE=""
 
-    local major_version version ID VERSION_ID ID_LIKE UBUNTU_CODENAME VERSION_CODENAME ubuntu_base
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        # Set even without VERSION_ID rolling distros
-        OS_ID_LIKE=$(echo "${ID_LIKE:-}" | tr '[:upper:]' '[:lower:]')
-        OS_ID=$(echo "${ID:-}" | tr '[:upper:]' '[:lower:]')
-        if [ -n "${ID}" ] && [ -n "${VERSION_ID}" ]; then
-            ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
-            VERSION_ID=$(echo "${VERSION_ID}" | tr '[:upper:]' '[:lower:]')
-            major_version=$(echo "${VERSION_ID}" | cut -d. -f1)
-            OS_CODENAME=$(echo "${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}" | tr '[:upper:]' '[:lower:]')
-            ubuntu_base=$(ubuntu_release_from_codename "${OS_CODENAME}")
-            OS_UBUNTU_BASE="${ubuntu_base}"
-
-            OS_VERSION="${ID}-${major_version}"
-            OS_VERSION_FULL="${ID}-${VERSION_ID}"
-            if [ "${ID}" = "ubuntu" ]; then
-                OS_VERSION_LINK="${ID}-${VERSION_ID}"
-            elif [ -n "${ubuntu_base}" ]; then
-                # Ubuntu derivatives (Zorin, Mint, Pop!_OS) share their base's library ABI.
-                OS_VERSION_LINK="ubuntu-${ubuntu_base}"
-            else
-                OS_VERSION_LINK="${OS_VERSION}"
-            fi
-            return
-        fi
-    fi
-
-    if command -v lsb_release >/dev/null 2>&1; then
-        ID=$(lsb_release -si | tr '[:upper:]' '[:lower:]')
-        version=$(lsb_release -sr | tr '[:upper:]' '[:lower:]')
-        major_version=$(echo "${version}" | cut -d. -f1)
-
-        OS_VERSION="${ID}-${major_version}"
-        OS_VERSION_FULL="${ID}-${major_version}"
-        if [ "${ID}" = "ubuntu" ]; then
-            OS_VERSION_LINK="${ID}-${version}"
-        else
-            OS_VERSION_LINK="${OS_VERSION}"
-        fi
+    # shellcheck disable=SC1091
+    [ -f /etc/os-release ] && . /etc/os-release
+    # Set even for rolling distros, which have no VERSION_ID.
+    OS_ID="${ID,,}" OS_ID_LIKE="${ID_LIKE,,}"
+    [ -z "${VERSION_ID}" ] && command -v lsb_release >/dev/null 2>&1 && ID=$(lsb_release -si) VERSION_ID=$(lsb_release -sr)
+    if [ -z "${ID}" ] || [ -z "${VERSION_ID}" ]; then
+        log_message "WARNING: Unable to detect OS version."
         return
     fi
 
-    log_message "WARNING: Unable to detect OS version."
-    OS_VERSION="unknown"
-    OS_VERSION_LINK="unknown"
-    OS_VERSION_FULL="unknown"
-    return
+    ID="${ID,,}" VERSION_ID="${VERSION_ID,,}"
+    OS_CODENAME="${UBUNTU_CODENAME:-${VERSION_CODENAME}}"
+    OS_CODENAME="${OS_CODENAME,,}"
+    OS_UBUNTU_BASE=$(ubuntu_release_from_codename "${OS_CODENAME}")
+    OS_VERSION="${ID}-${VERSION_ID%%.*}"
+    OS_VERSION_FULL="${ID}-${VERSION_ID}"
+    if [ "${ID}" = "ubuntu" ]; then
+        OS_VERSION_LINK="${OS_VERSION_FULL}"
+    elif [ -n "${OS_UBUNTU_BASE}" ]; then
+        # Ubuntu derivatives (Zorin, Mint, Pop!_OS) share their base's library ABI.
+        OS_VERSION_LINK="ubuntu-${OS_UBUNTU_BASE}"
+    else
+        OS_VERSION_LINK="${OS_VERSION}"
+    fi
 }
 
 detect_package_manager() {
-    if command -v apt-get >/dev/null 2>&1; then
-        PKG_MANAGER="apt-get"
-        export DEBIAN_FRONTEND=noninteractive
-    elif command -v dnf >/dev/null 2>&1; then
-        PKG_MANAGER="dnf"
-    elif command -v yum >/dev/null 2>&1; then
-        PKG_MANAGER="yum"
-    elif command -v pacman >/dev/null 2>&1; then
-        PKG_MANAGER="pacman"
-    elif command -v zypper >/dev/null 2>&1; then
-        PKG_MANAGER="zypper"
-    else
-        log_message "ERROR: No compatible package manager found."
-    fi
+    local candidate
+    for candidate in apt-get dnf yum pacman zypper; do
+        if command -v "${candidate}" >/dev/null 2>&1; then
+            PKG_MANAGER="${candidate}"
+            [ "${candidate}" = apt-get ] && export DEBIAN_FRONTEND=noninteractive
+            return 0
+        fi
+    done
+    log_message "ERROR: No compatible package manager found."
 }
 
 # ===============================================================================
@@ -1374,23 +991,14 @@ detect_package_manager() {
 
 # Updates the package manager's database.
 update_package_manager() {
-    local response
-
     log_message "INFO: Updating '${PKG_MANAGER}' package manager."
     case ${PKG_MANAGER} in
     apt-get) sudo_wrapper apt-get update -qq ;;
     yum  |dnf) sudo_wrapper "${PKG_MANAGER}" makecache -q ;;
     pacman)
-        if [[ "${NON_INTERACTIVE}" == true ]]; then
+        if [[ "${NON_INTERACTIVE}" == true ]] || [ "$(prompt_user "Do you want to fully upgrade all packages using pacman before continuing? \nThis is recommended because pacman does not support partial upgrades, and installing new packages without upgrading can result in broken dependencies or system instability." "Upgrade all packages" "Skip upgrade")" = "Upgrade all packages" ]; then
+            log_message "INFO: Upgrading all packages with pacman."
             sudo_wrapper pacman -Syu --noconfirm
-        else
-            echo
-            response=$(prompt_user "Do you want to fully upgrade all packages using pacman before continuing? \nThis is recommended because pacman does not support partial upgrades, and installing new packages without upgrading can result in broken dependencies or system instability." "Upgrade all packages" "Skip upgrade")
-            echo
-            if [[ "${response}" == "Upgrade all packages" ]]; then
-                log_message "INFO: Upgrading all packages with pacman."
-                sudo_wrapper pacman -Syu --noconfirm
-            fi
         fi
         ;;
     zypper) sudo_wrapper zypper -n refresh ;;
@@ -1402,15 +1010,31 @@ update_package_manager() {
 is_package_installed() {
     case "${PKG_MANAGER}" in
     apt-get) dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null | grep -q '^ii' ;;
-    yum | dnf) rpm -q "$1" &>/dev/null ;;
+    yum | dnf | zypper) rpm -q "$1" &>/dev/null ;;
     pacman) pacman -Q "$1" &>/dev/null ;;
-    zypper) rpm -q "$1" &>/dev/null ;;
     *) return 1 ;;
     esac
 }
 
-# Resolves dependency entries to package names to install. An entry 'a/b' takes the first alternative already installed, else the first the repositories offer.
-# Library names change between releases, so an entry no repository offers is expected and only logged.
+# Fills the named array with the 'install' or 'remove' command; installs skip recommended packages, removals leave dependencies alone.
+# shellcheck disable=SC2034  # command_ref is the caller's array
+package_command() {
+    local -n command_ref="${1}"
+    case "${PKG_MANAGER}:${2}" in
+    apt-get:install) command_ref=(apt-get install -y -qq --no-remove --no-install-recommends) ;;
+    yum:install) command_ref=(yum install -y -q) ;;
+    dnf:install) command_ref=(dnf install -y -q --setopt=install_weak_deps=False) ;;
+    pacman:install) command_ref=(pacman -S --needed --noconfirm) ;;
+    zypper:install) command_ref=(zypper -n install --no-recommends) ;;
+    apt-get:remove) command_ref=(apt-get remove -y) ;;
+    yum:remove) command_ref=(yum remove -y) ;;
+    dnf:remove) command_ref=(dnf remove -y --setopt=clean_requirements_on_remove=False) ;;
+    pacman:remove) command_ref=(pacman -R --noconfirm) ;;
+    zypper:remove) command_ref=(zypper -n remove) ;;
+    *) return 1 ;;
+    esac
+}
+
 filter_installable_packages() {
     local -n result_array=$1
     shift
@@ -1452,19 +1076,11 @@ filter_installable_packages() {
         IFS='/' read -r -a alts <<<"${entry}"
         chosen=""
         for alt in "${alts[@]}"; do
-            if is_package_installed "${alt}"; then
-                chosen="${alt}"
-                break
-            fi
+            is_package_installed "${alt}" && chosen="${alt}" && break
         done
-        if [ -z "${chosen}" ]; then
-            for alt in "${alts[@]}"; do
-                if [ -n "${available[${alt}]}" ]; then
-                    chosen="${alt}"
-                    break
-                fi
-            done
-        fi
+        for alt in "${alts[@]}"; do
+            [ -z "${chosen}" ] && [ -n "${available[${alt}]}" ] && chosen="${alt}"
+        done
         if [ -n "${chosen}" ]; then
             result_array+=("${chosen}")
         else
@@ -1472,9 +1088,8 @@ filter_installable_packages() {
         fi
     done
 
-    if [ ${#unavailable[@]} -gt 0 ]; then
-        log log_message "INFO: Not offered by the ${PKG_MANAGER} repositories of this release, skipped: '${unavailable[*]}'"
-    fi
+    [ ${#unavailable[@]} -gt 0 ] && log log_message "INFO: Not offered by the ${PKG_MANAGER} repositories of this release, skipped: '${unavailable[*]}'"
+    return 0
 }
 
 # Lists the names of all installed packages, to tell exactly what an install command added.
@@ -1527,38 +1142,43 @@ removable_packages() {
     return 0
 }
 
+# Sorts the given packages that are installed into REMOVABLE, which can go without taking anything else along, and KEPT, which other software has come to depend on.
+sort_out_removable() {
+    local pkg
+    local -a installed=()
+    REMOVABLE=() KEPT=()
+    for pkg in "${@}"; do
+        is_package_installed "${pkg}" && installed+=("${pkg}")
+    done
+    [ ${#installed[@]} -eq 0 ] && return 0
+    mapfile -t REMOVABLE < <(removable_packages "${installed[@]}")
+    for pkg in "${installed[@]}"; do
+        [[ " ${REMOVABLE[*]} " == *" ${pkg} "* ]] || KEPT+=("${pkg}")
+    done
+}
+
 # Saves installed packages to a file and updates the file with new packages.
 save_installed_packages() {
-    local packages=("${@}")
-    local packages_string="${packages[*]}"
-    if [ -n "${packages_string}" ]; then
-        local tmpfile
-        tmpfile=$(mktemp)
-        {
-            [ -f "${UNIVERSAL_PKG_FILE}" ] && cat "${UNIVERSAL_PKG_FILE}"
-            for pkg in ${packages_string}; do
-                echo "${pkg}"
-            done
-        } | awk NF | sort -u >"${tmpfile}"
-        sudo_wrapper mkdir -p "$(dirname "${UNIVERSAL_PKG_FILE}")"
-        sudo_wrapper mv "${tmpfile}" "${UNIVERSAL_PKG_FILE}"
-        set_shared_permissions "${UNIVERSAL_PKG_FILE}"
-    fi
+    local tmpfile
+    [ ${#} -eq 0 ] && return 0
+    tmpfile=$(mktemp)
+    {
+        [ -f "${UNIVERSAL_PKG_FILE}" ] && cat "${UNIVERSAL_PKG_FILE}"
+        printf '%s\n' "${@}"
+    } | awk NF | sort -u >"${tmpfile}"
+    sudo_wrapper mkdir -p "$(dirname "${UNIVERSAL_PKG_FILE}")"
+    sudo_wrapper mv "${tmpfile}" "${UNIVERSAL_PKG_FILE}"
+    set_shared_permissions "${UNIVERSAL_PKG_FILE}"
 }
 
 # Installs the provided packages via the identified package manager.
 install_packages() {
     local dep_type=$1
     shift
-    local packages=("$@")
-    local to_install=()
-    local already_installed=()
-    local packages_installed_by_function=()
-    local newly_installed=()
-    local available_packages package installed_before
+    local -a available_packages=() to_install=() already_installed=() newly_installed=() recorded=() cmd=()
+    local package installed_before
 
-    filter_installable_packages available_packages "${packages[@]}"
-
+    filter_installable_packages available_packages "${@}"
     for package in "${available_packages[@]}"; do
         if is_package_installed "${package}"; then
             already_installed+=("${package}")
@@ -1567,70 +1187,49 @@ install_packages() {
         fi
     done
 
-    if [ ${#already_installed[@]} -gt 0 ]; then
-        log log_message "INFO: The following ${PKG_MANAGER} packages are already installed: '${already_installed[*]}'"
-    fi
-
+    [ ${#already_installed[@]} -gt 0 ] && log log_message "INFO: The following ${PKG_MANAGER} packages are already installed: '${already_installed[*]}'"
     if [ ${#to_install[@]} -eq 0 ]; then
         if [ ${#already_installed[@]} -gt 0 ]; then
             log log_message "INFO: Nothing to install - the required ${PKG_MANAGER} packages are already installed."
         else
             log_message "WARNING: None of the requested ${PKG_MANAGER} packages are offered by the configured repositories."
         fi
-    else
-        log_message "INFO: Installing '${to_install[*]}'"
-        # Recommended/weak dependencies are left out: PsychoPy runs the same without them, and on lean systems they add hundreds of packages.
-        # The package manager's lock keeps anything else from installing meanwhile, so the difference is exactly what this added, dependencies included.
-        installed_before=$(list_installed_packages)
-        if {
-            case "${PKG_MANAGER}" in
-            apt-get) sudo_wrapper apt-get install -y -qq --no-remove --no-install-recommends "${to_install[@]}" ;;
-            yum) sudo_wrapper yum install -y -q "${to_install[@]}" ;;
-            dnf) sudo_wrapper dnf install -y -q --setopt=install_weak_deps=False "${to_install[@]}" ;;
-            pacman) sudo_wrapper pacman -S --needed --noconfirm "${to_install[@]}" ;;
-            zypper) sudo_wrapper zypper -n install --no-recommends "${to_install[@]}" ;;
-            esac
-        }; then
-            :
-        else
-            log_message "WARNING: ${PKG_MANAGER} batch installation failed. Falling back to per-package installation. This might take sometime ..."
-            for package in "${to_install[@]}"; do
-                case ${PKG_MANAGER} in
-                apt-get) sudo_wrapper apt-get install -y -qq --no-remove --no-install-recommends "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
-                yum) sudo_wrapper yum install -y -q "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
-                dnf) sudo_wrapper dnf install -y -q --setopt=install_weak_deps=False "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
-                pacman) sudo_wrapper pacman -S --needed --noconfirm "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
-                zypper) sudo_wrapper zypper -n install --no-recommends "${package}" || log log_message "WARNING: Package '${package}' not found, skipping." ;;
-                esac
-            done
-        fi
+        return 0
+    fi
 
-        mapfile -t newly_installed < <(comm -13 <(echo "${installed_before}") <(list_installed_packages))
-        for package in "${newly_installed[@]}"; do
-            [ -z "${package}" ] && continue
-            if [[ "${dep_type}" == "wxpython_deps" ]] && [ "${CLEANUP}" = true ]; then
-                WXPYTHON_DEPS_INSTALLED+=("${package}")
-            elif [[ "${dep_type}" == "build_deps" ]] && [ "${CLEANUP}" = true ]; then
-                BUILD_DEPS_INSTALLED+=("${package}")
-            else
-                PACKAGES_INSTALLED_BY_SCRIPT+=("${package}")
-                packages_installed_by_function+=("${package}")
-            fi
+    log_message "INFO: Installing '${to_install[*]}'"
+    package_command cmd install
+    # The package manager's lock keeps anything else from installing meanwhile, so the difference is exactly what this added, dependencies included.
+    installed_before=$(list_installed_packages)
+    if ! sudo_wrapper "${cmd[@]}" "${to_install[@]}"; then
+        log_message "WARNING: ${PKG_MANAGER} batch installation failed. Falling back to per-package installation. This might take some time ..."
+        for package in "${to_install[@]}"; do
+            sudo_wrapper "${cmd[@]}" "${package}" || log log_message "WARNING: Package '${package}' not found, skipping."
         done
-        if (( ${#packages_installed_by_function[@]} > 0 )); then
-            save_installed_packages "${packages_installed_by_function[@]}"
-        elif (( ${#newly_installed[@]} == 0 )); then
-            log_message "WARNING: None of the requested packages could be installed."
+    fi
+
+    mapfile -t newly_installed < <(comm -13 <(echo "${installed_before}") <(list_installed_packages))
+    for package in "${newly_installed[@]}"; do
+        [ -z "${package}" ] && continue
+        # With --cleanup, what was only needed to build from source goes again at the end of the run.
+        if [ "${CLEANUP}" = true ] && [[ "${dep_type}" == "build_deps" || "${dep_type}" == "wxpython_deps" ]]; then
+            CLEANUP_PACKAGES+=("${package}")
+        else
+            PACKAGES_INSTALLED_BY_SCRIPT+=("${package}")
+            recorded+=("${package}")
         fi
+    done
+    if [ ${#recorded[@]} -gt 0 ]; then
+        save_installed_packages "${recorded[@]}"
+    elif [ ${#newly_installed[@]} -eq 0 ]; then
+        log_message "WARNING: None of the requested packages could be installed."
     fi
 }
 
 # Installs a dependency group; 'a/b' takes the first alternative installed or offered, and build_deps/wxpython_deps are only needed to compile.
+# shellcheck disable=SC2034  # the lists are read through the 'dependencies' nameref
 install_dependencies() {
-    local dep_type dependencies script_deps psychopy_deps build_deps fonts wxpython_deps studio_deps
-
-    dep_type="${1}"
-    dependencies=()
+    local dep_type="${1}" script_deps psychopy_deps build_deps fonts wxpython_deps studio_deps
 
     if [ "${PKG_MANAGER_UPDATED}" = false ]; then
         update_package_manager
@@ -1673,174 +1272,98 @@ install_dependencies() {
     esac
 
     case ${dep_type} in
-    script_deps) dependencies=("${script_deps[@]}") ;;
-    psychopy_deps) dependencies=("${psychopy_deps[@]}") ;;
-    build_deps) dependencies=("${build_deps[@]}") ;;
-    fonts) dependencies=("${fonts[@]}") ;;
-    wxpython_deps) dependencies=("${wxpython_deps[@]}") ;;
-    studio_deps) dependencies=("${studio_deps[@]}") ;;
-    *)
-        log_message "ERROR: Invalid dependency type specified."
-        ;;
+    script_deps | psychopy_deps | build_deps | fonts | wxpython_deps | studio_deps) ;;
+    *) log_message "ERROR: Invalid dependency type specified." ;;
     esac
-
+    # The group's list above, by its name.
+    local -n dependencies="${dep_type}"
     install_packages "${dep_type}" "${dependencies[@]}"
 }
 
 # Removes system packages this installer added, keeping any that other software has come to depend on.
 remove_system_packages() {
-    local pkg
-    local -a installed=() removable=() kept=()
-    for pkg in "${@}"; do
-        is_package_installed "${pkg}" && installed+=("${pkg}")
-    done
-    if [ ${#installed[@]} -eq 0 ]; then
+    local -a cmd=()
+    sort_out_removable "${@}"
+    [ ${#KEPT[@]} -gt 0 ] && log_message "INFO: Keeping packages that other installed software depends on: '${KEPT[*]}'"
+    if [ ${#REMOVABLE[@]} -eq 0 ]; then
         log log_message "INFO: No packages to remove."
         return 0
     fi
-
-    mapfile -t removable < <(removable_packages "${installed[@]}")
-    for pkg in "${installed[@]}"; do
-        [[ " ${removable[*]} " == *" ${pkg} "* ]] || kept+=("${pkg}")
-    done
-    if [ ${#kept[@]} -gt 0 ]; then
-        log_message "INFO: Keeping packages that other installed software depends on: '${kept[*]}'"
-    fi
-    [ ${#removable[@]} -eq 0 ] && return 0
-
-    case "${PKG_MANAGER}" in
-    apt-get) sudo_wrapper apt-get remove -y -qq "${removable[@]}" ;;
-    yum) sudo_wrapper yum remove -y -q "${removable[@]}" ;;
-    dnf) sudo_wrapper dnf remove -y -q --setopt=clean_requirements_on_remove=False "${removable[@]}" ;;
-    pacman) sudo_wrapper pacman -R --noconfirm "${removable[@]}" ;;
-    zypper) sudo_wrapper zypper -n remove "${removable[@]}" ;;
-    esac
+    package_command cmd remove && sudo_wrapper "${cmd[@]}" "${REMOVABLE[@]}"
 }
 
 # ===============================================================================
 # PYTHON PACKAGE MANAGEMENT - PyPI and pip related functions
 # ===============================================================================
 
-# Reads and parses a requirements file, adjusting dependency versions as needed.
+# Reads a requirements file into REQUIREMENTSFILE_PACKAGES, taking the Python, wxPython and PsychoPy versions from it and adjusting pins for Linux.
 parse_requirements_file() {
-    local file operator package_name package_version pkg_lower version original_spec new_spec req_python_version req_wxpython_version req_psychopy_version skipped_packages adjusted_packages req_packages_list raw_packages_list wheel_specs_list wheel_url wheel_path_raw wheel_path rel_path req_dir
-    local -a req_lines
-    local -A package_versions
-    local -A package_operators
-    file="${1}"
+    local file="${1}" line name spec wheel_path req_dir
+    local -a packages=() wheels=() skipped=() adjusted=()
+    local -A versions=() operators=()
 
-    if [ ! -f "${file}" ] || [ ! -s "${file}" ] || [ ! -r "${file}" ]; then
-        log_message "ERROR: Requirements file '${file}' is missing, empty, or inaccessible." nolog
-    fi
-
+    [ ! -f "${file}" ] || [ ! -s "${file}" ] || [ ! -r "${file}" ] && log_message "ERROR: Requirements file '${file}' is missing, empty, or inaccessible." nolog
     req_dir="$(dirname "$(realpath "${file}")")"
-    mapfile -t req_lines < "${file}"
 
-    for line in "${req_lines[@]}"; do
-        if [[ "${line}" =~ ^# ]] || [[ -z "${line}" ]]; then
-            continue
-        fi
-
+    while IFS= read -r line || [ -n "${line}" ]; do
         if [[ "${line}" =~ ^([A-Za-z0-9._-]+)[[:space:]]*(>=|<=|==|~=|!=|>|<)[[:space:]]*([0-9][A-Za-z0-9._-]*) ]]; then
-            package_name="${BASH_REMATCH[1],,}"
-            operator="${BASH_REMATCH[2]}"
-            package_version="${BASH_REMATCH[3]}"
-            raw_packages_list+=("${package_name}${operator}${package_version}")
-
-            if [[ -n "${package_versions[${package_name}]}" ]]; then
-                if [[ "${operator}" == "==" || "${package_operators[${package_name}]}" != "==" ]]; then
-                    package_versions["${package_name}"]="${package_version}"
-                    package_operators["${package_name}"]="${operator}"
-                fi
-            else
-                package_versions["${package_name}"]="${package_version}"
-                package_operators["${package_name}"]="${operator}"
+            name="${BASH_REMATCH[1],,}"
+            # An exact pin wins over other constraints on the same package.
+            if [[ -z "${versions[${name}]}" || "${BASH_REMATCH[2]}" == "==" || "${operators[${name}]}" != "==" ]]; then
+                versions["${name}"]="${BASH_REMATCH[3]}"
+                operators["${name}"]="${BASH_REMATCH[2]}"
             fi
-        elif [[ "${line}" =~ ^([A-Za-z0-9._-]+)[[:space:]]+@[[:space:]]+(file://.+\.whl) ]]; then
-            package_name="${BASH_REMATCH[1],,}"
-            wheel_url="${BASH_REMATCH[2]}"
-            wheel_path_raw="${wheel_url#file://}"
-            if [[ "${wheel_path_raw}" == /\./* ]]; then
-                # Relative path (file:///./wheels/foo.whl) — resolve against requirements.txt dir
-                rel_path="${wheel_path_raw#/./}"
-                wheel_path="${req_dir}/${rel_path}"
-            else
-                # Absolute path (file:///abs/path/foo.whl)
-                wheel_path="${wheel_path_raw}"
-            fi
+        elif [[ "${line}" =~ ^([A-Za-z0-9._-]+)[[:space:]]+@[[:space:]]+file://(.+\.whl) ]]; then
+            name="${BASH_REMATCH[1],,}"
+            wheel_path="${BASH_REMATCH[2]}"
+            # file:///./wheels/foo.whl is relative to the requirements file; file:///abs/foo.whl is absolute.
+            [[ "${wheel_path}" == /./* ]] && wheel_path="${req_dir}/${wheel_path#/./}"
             if [[ -f "${wheel_path}" ]]; then
-                wheel_specs_list+=("${package_name} @ file://${wheel_path}")
+                wheels+=("${name} @ file://${wheel_path}")
             else
-                log_message "WARNING: Wheel file '${wheel_path}' not found for '${package_name}'. Skipping wheel install — use a name==version fallback line to install from PyPI instead."
+                log_message "WARNING: Wheel file '${wheel_path}' not found for '${name}'. Skipping wheel install — use a name==version fallback line to install from PyPI instead."
             fi
         fi
+    done <"${file}"
+
+    for name in "${!versions[@]}"; do
+        spec="${name}${operators[${name}]}${versions[${name}]}"
+        case "${name}" in
+        # Installed separately, from the versions taken below.
+        wxpython | psychopy) ;;
+        winrt | pywin32 | pypiwin32 | pywinhook) skipped+=("${name}") ;;
+        # Their exact Windows versions often have no Linux build.
+        pyglet | python-vlc)
+            packages+=("${name}>=${versions[${name}]}")
+            [ "${operators[${name}]}" != ">=" ] && adjusted+=(" '${spec}' → '${name}>=${versions[${name}]}' ")
+            ;;
+        *) packages+=("${spec}") ;;
+        esac
     done
+    packages+=("${wheels[@]}")
+    REQUIREMENTSFILE_PACKAGES=$(IFS=','; echo "${packages[*]}")
+    [ ${#skipped[@]} -gt 0 ] && log_message "WARNING: The following pip packages from requirements.txt are not available on Linux and were skipped: ${skipped[*]}"
 
-    for pkg in "${!package_versions[@]}"; do
-        if [[ "${pkg}" != "wxpython" && "${pkg}" != "psychopy" && "${pkg}" != "winrt" && "${pkg}" != "pywin32" && "${pkg}" != "pypiwin32" && "${pkg}" != "pywinhook" ]]; then
-            req_packages_list+=("${pkg}${package_operators[${pkg}]}${package_versions[${pkg}]}")
-        else
-            if [[ "${pkg}" != "wxpython" && "${pkg}" != "psychopy" ]]; then
-                skipped_packages+=("${pkg}")
-            fi
-        fi
-    done
-    req_packages_list+=("${wheel_specs_list[@]}")
-    REQUIREMENTSFILE_PACKAGES=$(
-        IFS=','
-        echo "${req_packages_list[*]}"
-    )
-    if [ ${#skipped_packages[@]} -gt 0 ]; then
-        log_message "WARNING: The following pip packages from requirements.txt are not available on Linux and were skipped: ${skipped_packages[*]}" >&2
+    # Options given on the command line win over the requirements file.
+    adopt_required_version PYTHON_VERSION "Python" "$(grep -iE '^# Python version:' "${file}" | head -n1 | cut -d: -f2 | tr -d '[:space:]')" "${DEFAULT_OPTS[PYTHON_VERSION]}"
+    adopt_required_version WXPYTHON_VERSION "wxPython" "${versions[wxpython]}" "$(default_wxpython_version "${PYTHON_VERSION}")"
+    adopt_required_version PSYCHOPY_VERSION "PsychoPy" "${versions[psychopy]}" "${DEFAULT_OPTS[PSYCHOPY_VERSION]}"
+
+    if [ ${#adjusted[@]} -gt 0 ]; then
+        log_message "WARNING: The following pip requirements were adjusted for Linux compatibility: ${adjusted[*]}. You may try to manually install the exact versions in the PsychoPy venv if needed."
     fi
+}
 
-    # Extract versions from requirements file
-    req_python_version=$(grep -i -E '^# Python version:' "${file}" | cut -d':' -f2 | xargs | tr -d '[:space:]' || true)
-    req_wxpython_version="${package_versions["wxpython"]:-}"
-    req_psychopy_version="${package_versions["psychopy"]:-}"
-
-    # Set or warn for Python version, wxPython version, and PsychoPy version
-    if [ -n "${PYTHON_VERSION}" ] && [ -n "${req_python_version}" ] && [ "${PYTHON_VERSION}" != "${req_python_version}" ]; then
-        log_message "WARNING: Python version already set to '${PYTHON_VERSION}', but requirements file specifies '${req_python_version}'. Using '${PYTHON_VERSION}'."
-    elif [ -z "${PYTHON_VERSION}" ] && [ -n "${req_python_version}" ]; then
-        PYTHON_VERSION="${req_python_version}"
-    fi
-
-    if [ -n "${WXPYTHON_VERSION}" ] && [ -n "${req_wxpython_version}" ] && [ "${WXPYTHON_VERSION}" != "${req_wxpython_version}" ]; then
-        log_message "WARNING: wxPython version already set to '${WXPYTHON_VERSION}', but requirements file specifies '${req_wxpython_version}'. Using '${WXPYTHON_VERSION}'."
-    elif [ -z "${WXPYTHON_VERSION}" ] && [ -n "${req_wxpython_version}" ]; then
-        WXPYTHON_VERSION="${req_wxpython_version}"
-    fi
-
-    if [ -n "${PSYCHOPY_VERSION}" ] && [ -n "${req_psychopy_version}" ] && [ "${PSYCHOPY_VERSION}" != "${req_psychopy_version}" ]; then
-        log_message "WARNING: PsychoPy version already set to '${PSYCHOPY_VERSION}', but requirements file specifies '${req_psychopy_version}'. Using '${PSYCHOPY_VERSION}'."
-    elif [ -z "${PSYCHOPY_VERSION}" ] && [ -n "${req_psychopy_version}" ]; then
-        PSYCHOPY_VERSION="${req_psychopy_version}"
-    fi
-
-    [[ -z "${PYTHON_VERSION}" ]] && log_message "WARNING: Python version not specified in the requirements file; using default: '${DEFAULT_OPTS[PYTHON_VERSION]}'."
-    if [[ -z "${WXPYTHON_VERSION}" ]]; then
-        local wx_default="${DEFAULT_OPTS[WXPYTHON_VERSION]}"
-        [[ "${PYTHON_VERSION}" =~ ^3\.(8|9)(\.[0-9]+)?$ ]] && wx_default="${WXPYTHON_LEGACY_VERSION}"
-        log_message "WARNING: wxPython version not specified in the requirements file; using default: '${wx_default}'."
-    fi
-    [[ -z "${PSYCHOPY_VERSION}" ]] && log_message "WARNING: psychopy version not specified in the requirements file; using default: '${DEFAULT_OPTS[PSYCHOPY_VERSION]}'."
-
-    # Adjust Linux dependencies
-    for pkg in pyglet python-vlc; do
-        pkg_lower="${pkg,,}"
-        if [[ -n "${package_versions[${pkg_lower}]}" ]]; then
-            version="${package_versions[${pkg_lower}]}"
-            original_spec="${pkg_lower}${package_operators[${pkg_lower}]}${version}"
-            new_spec="${pkg_lower}>=${version}"
-            if [[ "${REQUIREMENTSFILE_PACKAGES}" == *"${original_spec}"* ]]; then
-                REQUIREMENTSFILE_PACKAGES=${REQUIREMENTSFILE_PACKAGES//"${original_spec}"/"${new_spec}"}
-                adjusted_packages+=(" '${original_spec}' → '${new_spec}' ")
-            fi
-        fi
-    done
-    if [ ${#adjusted_packages[@]} -gt 0 ]; then
-        log_message "WARNING: The following pip requirements were adjusted for Linux compatibility: ${adjusted_packages[*]}. You may try to manually install the exact versions in the PsychoPy venv if needed."
+# Takes a version from the requirements file unless the option was already set, and says which one is used.
+adopt_required_version() {
+    local -n current="${1}"
+    local name="${2}" required="${3}" default="${4}"
+    if [ -n "${current}" ] && [ -n "${required}" ] && [ "${current}" != "${required}" ]; then
+        log_message "WARNING: ${name} version already set to '${current}', but requirements file specifies '${required}'. Using '${current}'."
+    elif [ -z "${current}" ] && [ -n "${required}" ]; then
+        current="${required}"
+    elif [ -z "${current}" ]; then
+        log_message "WARNING: ${name} version not specified in the requirements file; using default: '${default}'."
     fi
 }
 
@@ -1875,46 +1398,40 @@ fetch_versions_from_pypi() {
 
 # Retrieves the latest version for a package from PyPI.
 get_latest_pypi_version() {
-    local pkg="${1}"
-    local var_name="${2}"
-
     local version
-    version=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://pypi.org/pypi/${pkg}/json" | jq -r '.info.version')
-    if [ -z "${version}" ] || [ "${version}" = "null" ]; then
-        log_message "ERROR: Unable to fetch the latest version for pip package '${pkg}'."
-    fi
-    declare -n result=${var_name}
-    # shellcheck disable=SC2034
-    result="${version}"
+    version=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://pypi.org/pypi/${1}/json" | jq -r '.info.version // empty')
+    [ -n "${version}" ] || log_message "ERROR: Unable to fetch the latest version for pip package '${1}'."
+    printf -v "${2}" '%s' "${version}"
 }
 
 # Verifies that the requested package version exists on PyPI (or Git).
 check_pypi_for_version() {
-    local package="${1}"
-    local version="${2}"
-    local github_api="https://api.github.com/repos/psychopy/psychopy/git/refs/tags"
-    local pypi_api="https://pypi.org/pypi"
-
-    if curl -s "${CURL_RETRY_OPTS[@]}" "${pypi_api}/${package}/${version}/json" | jq -e .info.version >/dev/null; then
+    local package="${1}" version="${2}"
+    curl -s "${CURL_RETRY_OPTS[@]}" "https://pypi.org/pypi/${package}/${version}/json" | jq -e .info.version >/dev/null && return 0
+    # PsychoPy can also be installed from a tag of its GitHub repository.
+    if [ "${package}" = "psychopy" ] && curl -s "${CURL_RETRY_OPTS[@]}" -H "Accept: application/vnd.github.v3+json" \
+        "https://api.github.com/repos/psychopy/psychopy/git/refs/tags/${version}" | jq -e .ref >/dev/null; then
+        log_message "WARNING: '${package}' version '${version}' not found on PyPi but as GitHub tag"
+        PSYCHOPY_GIT_TAG=true
         return 0
     fi
-
-    if [ "${package}" = "psychopy" ]; then
-        if curl -s "${CURL_RETRY_OPTS[@]}" -H "Accept: application/vnd.github.v3+json" \
-            "${github_api}/${version}" | jq -e .ref >/dev/null; then
-            log_message "WARNING: '${package}' version '${version}' not found on PyPi but as GitHub tag"
-            PSYCHOPY_GIT_TAG=true
-            return 0
-        fi
-    fi
-
     log_message "ERROR: '${package}' version '${version}' not found on PyPI." nolog
+}
+
+# Sets a 'latest' version to the newest on PyPI, and otherwise checks that the version exists ('git' needs no check).
+resolve_pypi_version() {
+    local package="${1}" version="${!2}"
+    if [ "${version}" = "latest" ]; then
+        get_latest_pypi_version "${package}" "${2}"
+    elif [ "${version}" != "git" ]; then
+        check_pypi_for_version "${package}" "${version}"
+    fi
 }
 
 # Errors out early when PYTHON_VERSION fails the package's PyPI requires_python check, since uv's resolver gives a worse message later.
 check_pypi_python_compatibility() {
     local package="${1}" version="${2}"
-    local requires_python min_py max_py max_inclusive exceeds_max
+    local requires_python min_py max_py
 
     requires_python=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://pypi.org/pypi/${package}/${version}/json" | jq -r '.info.requires_python // empty')
     [ -z "${requires_python}" ] && return 0
@@ -1922,39 +1439,26 @@ check_pypi_python_compatibility() {
     min_py=$(echo "${requires_python}" | grep -oP '>=\K[0-9]+\.[0-9]+' | head -n1)
     # Capture whether the upper bound is exclusive ("<3.13") or inclusive ("<=3.12").
     max_py=$(echo "${requires_python}" | grep -oP '<=?\K[0-9]+\.[0-9]+' | head -n1)
-    max_inclusive=false
-    [[ "${requires_python}" =~ \<=[[:space:]]*${max_py} ]] && max_inclusive=true
 
     if [ -n "${min_py}" ] && is_version_greater "${min_py}" "${PYTHON_VERSION}"; then
         log_message "ERROR: ${package} ${version} requires Python ${requires_python}; '--python-version=${PYTHON_VERSION}' is too old. Choose a newer --python-version or a different --${package}-version." nolog
-    elif [ -n "${max_py}" ]; then
-        exceeds_max=false
-        if [ "${max_inclusive}" = true ]; then
-            # "<=3.12": only a Python strictly above the bound is out of range.
-            is_version_greater "${PYTHON_VERSION}" "${max_py}" && exceeds_max=true
-        else
-            # "<3.13": the bound itself is already out of range.
-            is_version_greater "${max_py}" "${PYTHON_VERSION}" || exceeds_max=true
-        fi
-        if [ "${exceeds_max}" = true ]; then
-            log_message "ERROR: ${package} ${version} requires Python ${requires_python}; '--python-version=${PYTHON_VERSION}' is too new. Choose an older --python-version or a different --${package}-version." nolog
-        fi
+    fi
+    [ -n "${max_py}" ] || return 0
+    # "<=3.12" only rules out a Python above the bound; "<3.13" rules out the bound itself too.
+    if { [[ "${requires_python}" =~ \<=[[:space:]]*${max_py} ]] && is_version_greater "${PYTHON_VERSION}" "${max_py}"; } ||
+        { [[ ! "${requires_python}" =~ \<=[[:space:]]*${max_py} ]] && ! is_version_greater "${max_py}" "${PYTHON_VERSION}"; }; then
+        log_message "ERROR: ${package} ${version} requires Python ${requires_python}; '--python-version=${PYTHON_VERSION}' is too new. Choose an older --python-version or a different --${package}-version." nolog
     fi
 }
 
 # Retrieves the latest PsychoPy Studio version, from the psychopy/psychopy GitHub releases that carry a Studio AppImage asset.
 get_latest_studio_version() {
-    local var_name="${1}"
     local version
     version=$(curl -s "${CURL_RETRY_OPTS[@]}" -H "Accept: application/vnd.github.v3+json" \
         "https://api.github.com/repos/psychopy/psychopy/releases" |
         jq -r '[.[] | select(.prerelease == false and .draft == false) | select(any(.assets[]; .name | test("^PsychoPy_Studio_.*\\.AppImage$")))][0].tag_name // empty')
-    if [ -z "${version}" ]; then
-        log_message "ERROR: Unable to fetch the latest PsychoPy Studio version."
-    fi
-    declare -n result=${var_name}
-    # shellcheck disable=SC2034
-    result="${version}"
+    [ -n "${version}" ] || log_message "ERROR: Unable to fetch the latest PsychoPy Studio version."
+    printf -v "${1}" '%s' "${version}"
 }
 
 studio_appimage_url() {
@@ -1968,13 +1472,11 @@ studio_release_exists() {
 # Verifies that the requested PsychoPy Studio version exists as a GitHub release asset.
 check_studio_version() {
     local version="${1}"
-    if ! studio_release_exists "${version}"; then
-        log_message "ERROR: PsychoPy Studio version '${version}' not found at '$(studio_appimage_url "${version}")'." nolog
-    fi
+    studio_release_exists "${version}" || log_message "ERROR: PsychoPy Studio version '${version}' not found at '$(studio_appimage_url "${version}")'." nolog
 }
 
 pick_legacy_wxpython_default() {
-    if [ "${STUDIO}" = false ] && [ -z "${WXPYTHON_VERSION}" ] && [[ "${PYTHON_VERSION}" =~ ^3\.(8|9)(\.[0-9]+)?$ ]]; then
+    if [ "${STUDIO}" = false ] && [ -z "${WXPYTHON_VERSION}" ] && is_legacy_python "${PYTHON_VERSION}"; then
         WXPYTHON_VERSION="${WXPYTHON_LEGACY_VERSION}"
         log_message "INFO: Python ${PYTHON_VERSION} selected. Defaulting to wxPython ${WXPYTHON_VERSION}, the newest version with prebuilt wheels for it."
     fi
@@ -1999,14 +1501,10 @@ ensure_build_deps() {
 uv_pip_install() {
     local log_size_before=0 output
     [ -f "${LOG_FILE}" ] && log_size_before=$(wc -c <"${LOG_FILE}")
-    if log "${UV_INSTALL_DIR}/uv" pip install --only-binary "${PREFER_WHEEL_PACKAGES}" "${@}"; then
-        return 0
-    fi
+    log "${UV_INSTALL_DIR}/uv" pip install --only-binary "${PREFER_WHEEL_PACKAGES}" "${@}" && return 0
     output=$(tail -c +"$((log_size_before + 1))" "${LOG_FILE}" 2>/dev/null)
     # Other failures (network, unknown version) would fail the same way again, so only a missing wheel or failed build retries.
-    if ! grep -qiE 'usable wheels|building from source|failed to build' <<<"${output}"; then
-        return 1
-    fi
+    ! grep -qiE 'usable wheels|building from source|failed to build' <<<"${output}" && return 1
     ensure_build_deps
     log "${UV_INSTALL_DIR}/uv" pip install "${@}"
 }
@@ -2017,17 +1515,11 @@ write_pip_constraints() {
     local -a pins=()
     # setuptools 82 dropped pkg_resources, which PsychoPy before 2024.2 and older plugins still import.
     pins+=("setuptools<82")
-    if is_version_greater "2024.2.0" "${PSYCHOPY_VERSION}" || [[ "${PYTHON_VERSION}" =~ ^3\.9(\.|$) ]]; then
-        pins+=("numpy<2")
-    fi
+    is_version_greater "2024.2.0" "${PSYCHOPY_VERSION}" || [[ "${PYTHON_VERSION}" =~ ^3\.9(\.|$) ]] && pins+=("numpy<2")
     # PsychoPy before 2023.1 saves trial data with DataFrame.append, which pandas 2 removed.
-    if is_version_greater "2023.1.0" "${PSYCHOPY_VERSION}"; then
-        pins+=("pandas<2")
-    fi
+    is_version_greater "2023.1.0" "${PSYCHOPY_VERSION}" && pins+=("pandas<2")
     # Newer ffpyplayer has no Python 3.8 wheel and would be built from source.
-    if [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) ]]; then
-        pins+=("ffpyplayer==4.5.2")
-    fi
+    [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) ]] && pins+=("ffpyplayer==4.5.2")
     printf '%s\n' "${pins[@]}" >"${constraints_file}"
     export UV_CONSTRAINT="${constraints_file}"
     log_message "INFO: Pinning for compatibility: ${pins[*]}"
@@ -2065,67 +1557,36 @@ install_pip_packages_with_fallback() {
     fi
 }
 
-# Verifies that the installed uv(pip) package versions match the requirements.
 # Normalizes a pip package name for comparison (lowercase, '-'/'.' collapsed to '_').
 normalize_name() {
     echo "${1,,}" | tr -- '-.' '_'
 }
 
+# Warns about extra packages that were pinned exactly but are installed at another version or not at all.
 verify_installed_pip_versions() {
-    local pip_extra_packages="$1"
-    local mismatches=()
-    local pkg req_version installed_version name version inst req
-    declare -A installed_versions
+    local spec name required installed format="                      %-20s | %-15s | %-15s\n"
+    local -a specs=() rows=()
+    local -A installed_versions=()
 
-    while read -r line; do
-        if [[ "${line}" =~ ^([A-Za-z0-9._-]+)==(.+)$ ]]; then
-            name=$(normalize_name "${BASH_REMATCH[1]}")
-            version="${BASH_REMATCH[2]}"
-            installed_versions["${name}"]="${version}"
-        fi
+    # 'name==version' reads as name, an empty field, and version.
+    while IFS='=' read -r name _ installed; do
+        installed_versions["$(normalize_name "${name}")"]="${installed}"
     done < <("${UV_INSTALL_DIR}/uv" pip list --format=freeze 2>/dev/null)
 
-    IFS=',' read -ra PKG_LIST <<<"${pip_extra_packages}"
-    for pkg_spec in "${PKG_LIST[@]}"; do
-        if [[ "${pkg_spec}" =~ ^([A-Za-z0-9._-]+)==([0-9][A-Za-z0-9._-]*) ]]; then
-            pkg=$(normalize_name "${BASH_REMATCH[1]}")
-            req_version="${BASH_REMATCH[2]}"
-            installed_version="${installed_versions[${pkg}]}"
-            if [ -z "${installed_version}" ]; then
-                mismatches+=("${pkg}|${req_version}|not installed")
-            elif [ "${installed_version}" != "${req_version}" ]; then
-                mismatches+=("${pkg}|${req_version}|${installed_version}")
-            fi
-        fi
+    IFS=',' read -ra specs <<<"${1}"
+    for spec in "${specs[@]}"; do
+        [[ "${spec}" =~ ^([A-Za-z0-9._-]+)==([0-9][A-Za-z0-9._-]*) ]] || continue
+        name=$(normalize_name "${BASH_REMATCH[1]}")
+        required="${BASH_REMATCH[2]}"
+        installed="${installed_versions[${name}]:-not installed}"
+        [ "${installed}" != "${required}" ] && rows+=("${name}" "${required}" "${installed}")
     done
 
-    if [ ${#mismatches[@]} -ne 0 ]; then
-        log_message "WARNING: Some uv(pip) package versions do not match requirements.txt."
-        indent="                      "
-        printf "${indent}%-20s | %-15s | %-15s\n" "Package" "Required" "Installed"
-        printf "${indent}%s\n" "---------------------+-----------------+-----------------"
-        for mismatch in "${mismatches[@]}"; do
-            IFS='|' read -r pkg req inst <<<"${mismatch}"
-            printf "${indent}%-20s | %-15s | %-15s\n" "${pkg}" "${req}" "${inst}"
-        done
-        printf "${indent}%s\n" "---------------------------------------------------------"
-    fi
+    [ ${#rows[@]} -eq 0 ] && return 0
+    log_message "WARNING: Some uv(pip) package versions do not match requirements.txt."
+    # shellcheck disable=SC2059  # one fixed format for every row
+    printf "${format}" "Package" "Required" "Installed" "--------------------" "---------------" "---------------" "${rows[@]}"
 }
-
-check_pypi_search_dependency() {
-    local version="$1"
-
-    if [ "${version}" == "git" ]; then
-        return 1
-    fi
-
-    if is_version_greater "${version}" "2024.2.5"; then
-        return 1
-    fi
-
-    return 0
-}
-
 
 # ===============================================================================
 # INSTALLATION COMPONENTS - Core component installations
@@ -2133,33 +1594,22 @@ check_pypi_search_dependency() {
 
 # Confirms that Python, and venv are available.
 check_python_env() {
-    local python_cmd="${1}"
-    if ! command -v "${python_cmd}" >/dev/null 2>&1; then
-        log_message "ERROR: '${python_cmd}' not found. Something went wrong with uv venv"
-    fi
+    local python_cmd="${1}" py_version venv_home
+    command -v "${python_cmd}" >/dev/null 2>&1 || log_message "ERROR: '${python_cmd}' not found. Something went wrong with uv venv"
 
-    if ! "${python_cmd}" -m venv --help >/dev/null 2>&1; then
-        log_message "ERROR: '${python_cmd}' found, but venv module is not available. Something went wrong with uv venv"
-    fi
-    # Check if Python version matches PYTHON_VERSION
-    local py_version
+    "${python_cmd}" -m venv --help >/dev/null 2>&1 || log_message "ERROR: '${python_cmd}' found, but venv module is not available. Something went wrong with uv venv"
     py_version=$("${python_cmd}" --version 2>&1 | awk '{print $2}')
-    if [[ "${py_version}" != "${PYTHON_VERSION}"* ]]; then
-        log_message "ERROR: '${python_cmd}' version ${py_version} does not match required ${PYTHON_VERSION}."
-    fi
-    # The venv must sit on the Python uv installed in PYTHON_INSTALL_DIR, never on a system interpreter.
-    local venv_home python_dir_real
+    [[ "${py_version}" != "${PYTHON_VERSION}"* ]] && log_message "ERROR: '${python_cmd}' version ${py_version} does not match required ${PYTHON_VERSION}."
+    # The venv must use uv's Python in PYTHON_INSTALL_DIR (compared as resolved paths), never a system interpreter.
     venv_home=$(sed -n 's/^home *= *//p' "$(dirname "$(dirname "${python_cmd}")")/pyvenv.cfg" 2>/dev/null)
-    # Compare resolved paths, since the install directory may be reached through a symlink.
-    python_dir_real=$(readlink -f "${PYTHON_INSTALL_DIR}")
-    if [[ "$(readlink -f "${venv_home}")" != "${python_dir_real}/"* ]]; then
+    if [[ "$(readlink -f "${venv_home}")" != "$(readlink -f "${PYTHON_INSTALL_DIR}")/"* ]]; then
         log_message "ERROR: The virtual environment uses the Python at '${venv_home}' instead of one installed by uv in '${PYTHON_INSTALL_DIR}'."
     fi
 }
 
 # Sets up the uv environment, ensuring it is installed and configured correctly.
 setup_uv() {
-    # Set up uv environment
+    local installed_version
     UV_INSTALL_DIR="${INSTALL_DIR}/.uv"
     PYTHON_INSTALL_DIR="${INSTALL_DIR}/.python"
     export UV_CACHE_DIR="${UV_INSTALL_DIR}/cache"
@@ -2170,12 +1620,10 @@ setup_uv() {
     export UV_TOOL_BIN_DIR="${UV_INSTALL_DIR}/tools/bin"
     WXPYTHON_WHEEL_CACHE_DIR="${UV_INSTALL_DIR}/wxpython-wheels"
 
-    sudo_wrapper mkdir -p "${UV_INSTALL_DIR}"
+    sudo_wrapper mkdir -p "${UV_INSTALL_DIR}" "${PYTHON_INSTALL_DIR}"
     set_shared_permissions "${UV_INSTALL_DIR}" recursive
-    sudo_wrapper mkdir -p "${PYTHON_INSTALL_DIR}"
     set_shared_permissions "${PYTHON_INSTALL_DIR}" recursive
 
-    local installed_version
     installed_version=$("${UV_INSTALL_DIR}/uv" --version 2>/dev/null | awk '{print $2}')
     if [ "${installed_version}" = "${UV_VERSION}" ]; then
         log_message "INFO: 'uv' ${UV_VERSION} is already installed."
@@ -2213,43 +1661,28 @@ install_uv() {
     url="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${asset}"
     archive="${WORK_DIR}/${asset}"
 
-    if ! log curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${archive}" "${url}"; then
-        log_message "ERROR: Failed to download uv from '${url}'."
-    fi
+    log curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${archive}" "${url}" || log_message "ERROR: Failed to download uv from '${url}'."
 
     # The GitHub API is rate limited per IP, which shared lab networks hit; the .sha256 file published next to each archive is the fallback.
     expected=$(github_asset_sha256 astral-sh/uv "${UV_VERSION}" "${asset}")
-    if [ -z "${expected}" ]; then
-        expected=$(curl -LsSf "${CURL_RETRY_OPTS[@]}" "${url}.sha256" 2>/dev/null | awk '{print $1}')
-    fi
-    if ! [[ "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
-        log_message "ERROR: Could not get the published checksum for '${asset}', so uv can't be verified."
-    fi
+    [ -n "${expected}" ] || expected=$(curl -LsSf "${CURL_RETRY_OPTS[@]}" "${url}.sha256" 2>/dev/null | awk '{print $1}')
+    [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] || log_message "ERROR: Could not get the published checksum for '${asset}', so uv can't be verified."
     actual=$(sha256sum "${archive}" | cut -d' ' -f1)
-    if [ "${actual}" != "${expected}" ]; then
-        log_message "ERROR: Checksum mismatch for '${asset}': expected '${expected}', got '${actual}'."
-    fi
+    [ "${actual}" = "${expected}" ] || log_message "ERROR: Checksum mismatch for '${asset}': expected '${expected}', got '${actual}'."
     log log_message "INFO: Verified the sha256 checksum of '${asset}'."
 
     extract_dir="${WORK_DIR}/uv-extract"
     mkdir -p "${extract_dir}"
-    if ! log tar -xzf "${archive}" -C "${extract_dir}"; then
-        log_message "ERROR: Failed to extract '${asset}'."
-    fi
-    if ! sudo_wrapper install -m 755 "${extract_dir}/uv-${target}/uv" "${extract_dir}/uv-${target}/uvx" "${UV_INSTALL_DIR}/"; then
-        log_message "ERROR: Failed to install uv into '${UV_INSTALL_DIR}'."
-    fi
+    log tar -xzf "${archive}" -C "${extract_dir}" || log_message "ERROR: Failed to extract '${asset}'."
+    sudo_wrapper install -m 755 "${extract_dir}/uv-${target}/uv" "${extract_dir}/uv-${target}/uvx" "${UV_INSTALL_DIR}/" || log_message "ERROR: Failed to install uv into '${UV_INSTALL_DIR}'."
     rm -rf "${archive}" "${extract_dir}"
 }
 
-# True when the installed wxPython imports; pip installs a wheel just as happily when its system libraries are missing or incompatible.
-# Imports every extension module, not just wx: html2, media and glcanvas link WebKitGTK, GStreamer and OpenGL that the core doesn't.
+# True when wxPython and every extension module (html2, media, glcanvas) import; pip installs wheels even when their system libraries are missing.
 wxpython_loads() {
     local import_error
     local check='import importlib, importlib.machinery as m, os, wx; [importlib.import_module("wx." + n[: -len(s)]) for n in sorted(os.listdir(os.path.dirname(wx.__file__))) for s in [next((x for x in m.EXTENSION_SUFFIXES if n.endswith(x)), "")] if n.startswith("_") and s]'
-    if import_error=$("${PSYCHOPY_DIR}/.venv/bin/python" -c "${check}" 2>&1); then
-        return 0
-    fi
+    import_error=$("${PSYCHOPY_DIR}/.venv/bin/python" -c "${check}" 2>&1) && return 0
     log_message "WARNING: wxPython '${WXPYTHON_VERSION}' was installed but cannot be imported: $(echo "${import_error}" | tail -n1)"
     log "${UV_INSTALL_DIR}/uv" pip uninstall wxpython
     return 1
@@ -2265,14 +1698,8 @@ check_wxpython_webview() {
 
 # Installs wxPython using the specified method and version.
 install_wxpython() {
+    local index="${WXPYTHON_WHEEL_INDEX}"
     log_message "INFO: Installing wxpython '${WXPYTHON_VERSION}' ..."
-    if [ "${WXPYTHON_VERSION}" = "latest" ]; then
-        get_latest_pypi_version "wxPython" WXPYTHON_VERSION
-    elif [ "${WXPYTHON_VERSION}" != "git" ]; then
-        check_pypi_for_version wxpython "${WXPYTHON_VERSION}"
-    fi
-
-    [ "${WXPYTHON_VERSION}" != "git" ] && check_pypi_python_compatibility "wxpython" "${WXPYTHON_VERSION}"
 
     if [ "${WXPYTHON_VERSION}" = "git" ]; then
         log_message "INFO: Installing wxPython build dependencies. This might take a while ..."
@@ -2280,48 +1707,32 @@ install_wxpython() {
         install_dependencies wxpython_deps
         log_message "INFO: Building wxPython from git. This might take a while ..."
         log "${UV_INSTALL_DIR}/uv" pip install git+https://github.com/wxWidgets/Phoenix
-    elif [ "${BUILD_WXPYTHON}" = true ]; then
-        build_wxpython
     else
-        # Try all automatic wheel sources, logging a warning for each failed tier.
-        if [ -n "${WXPYTHON_WHEEL_INDEX}" ] && { log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: --find-links "${WXPYTHON_WHEEL_INDEX}" "wxpython==${WXPYTHON_VERSION}" || { log_message "WARNING: Installing wxPython '${WXPYTHON_VERSION}' from custom wheel index '${WXPYTHON_WHEEL_INDEX}' failed."; false; }; } && wxpython_loads; then
-            log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from custom wheel index."
-        elif install_wxpython_from_local_cache && wxpython_loads; then
-            log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from the wheel built on an earlier run."
-        elif log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: "wxpython==${WXPYTHON_VERSION}" || { log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel on PyPI for this system."; false; } && wxpython_loads; then
-            log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from PyPI."
-        elif log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: --find-links "https://extras.wxpython.org/wxPython4/extras/linux/gtk3/${OS_VERSION_LINK}/" "wxPython==${WXPYTHON_VERSION}" || { log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel on extras.wxpython.org for '${OS_VERSION_LINK}'."; false; } && wxpython_loads; then
-            log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from extras.wxpython.org."
-        elif install_wxpython_from_github || { log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel in the GitHub release."; false; }; then
-            log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from GitHub release."
-        # Prompt for manual wheel index if all else fails and interactive
-        elif [ "${NON_INTERACTIVE}" = false ]; then
+        resolve_pypi_version wxpython WXPYTHON_VERSION
+        check_pypi_python_compatibility "wxpython" "${WXPYTHON_VERSION}"
+
+        if [ "${BUILD_WXPYTHON}" = true ]; then
+            build_wxpython
+        # Prebuilt wheels first, from the source the user named to the least specific one; each counts only if wxPython then loads.
+        elif { [ -n "${index}" ] && install_wxpython_from_index "${index}"; } ||
+            install_wxpython_from_local_cache ||
+            install_wxpython_wheel "PyPI" ||
+            install_wxpython_wheel "extras.wxpython.org for '${OS_VERSION_LINK}'" --find-links "https://extras.wxpython.org/wxPython4/extras/linux/gtk3/${OS_VERSION_LINK}/" ||
+            install_wxpython_from_github; then
+            :
+        else
             log_message "WARNING: All automatic wxPython wheel installations failed."
             suggest_wxpython_wheel_index
-            response=$(prompt_user "No suitable wxPython wheel was found.\nWould you like to manually select a wheel index before building from source?" \
+            index=""
+            if [ "${NON_INTERACTIVE}" = false ] && [ "$(prompt_user "No suitable wxPython wheel was found.\nWould you like to manually select a wheel index before building from source?" \
                 "Select wheel index" \
-                "Build from source")
-            if [[ "${response}" == "Select wheel index" ]]; then
-                WXPYTHON_WHEEL_INDEX=$(select_wxpython_wheel_index)
-                if [ -n "${WXPYTHON_WHEEL_INDEX}" ]; then
-                    log_message "INFO: Installing wxPython '${WXPYTHON_VERSION}' from user-selected wheel index: '${WXPYTHON_WHEEL_INDEX}'"
-                    if log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: --find-links "${WXPYTHON_WHEEL_INDEX}" "wxpython==${WXPYTHON_VERSION}" && wxpython_loads; then
-                        log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from user-selected wheel index."
-                    else
-                        log_message "WARNING: Installation from selected wheel index failed. Building from source ..."
-                        build_wxpython
-                    fi
-                else
-                    log_message "WARNING: No wheel index selected. Building wxPython from source ..."
-                    build_wxpython
-                fi
-            else
+                "Build from source")" = "Select wheel index" ]; then
+                index=$(select_wxpython_wheel_index)
+            fi
+            if [ -z "${index}" ] || ! install_wxpython_from_index "${index}"; then
+                log_message "INFO: Building wxPython from source ..."
                 build_wxpython
             fi
-        else
-            suggest_wxpython_wheel_index
-            log_message "WARNING: All automatic wxPython wheel installations failed. Building from source ..."
-            build_wxpython
         fi
     fi
 
@@ -2333,6 +1744,25 @@ install_wxpython() {
     check_wxpython_webview
 }
 
+# Installs a prebuilt wxPython wheel with the given uv options, such as '--find-links URL', and keeps it only if it loads.
+install_wxpython_wheel() {
+    local source="${1}"
+    shift
+    if log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: "${@}" "wxpython==${WXPYTHON_VERSION}" && wxpython_loads; then
+        log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from ${source}."
+        return 0
+    fi
+    log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel from ${source}."
+    return 1
+}
+
+# Installs wxPython from a wheel index the user named, warning when that fails.
+install_wxpython_from_index() {
+    install_wxpython_wheel "wheel index '${1}'" --find-links "${1}" && return 0
+    log_message "WARNING: Installing wxPython '${WXPYTHON_VERSION}' from wheel index '${1}' failed."
+    return 1
+}
+
 # Directory for wxPython wheels built from source on this system, keyed by OS so a distro upgrade never reuses an old build.
 wxpython_local_wheel_dir() {
     echo "${WXPYTHON_WHEEL_CACHE_DIR}/${OS_VERSION}"
@@ -2340,43 +1770,40 @@ wxpython_local_wheel_dir() {
 
 # Installs a wxPython wheel that an earlier run built from source, so a reinstall can skip the build.
 install_wxpython_from_local_cache() {
-    local wheel_dir python_abi
-
+    local wheel_dir
     wheel_dir=$(wxpython_local_wheel_dir)
-    python_abi=cp$(echo "${PYTHON_VERSION}" | awk -F. '{printf "%s%s", $1, $2}')
     # No matching wheel is the normal case on systems that never built one, so stay silent.
-    compgen -G "${wheel_dir}/[Ww][Xx][Pp]ython-${WXPYTHON_VERSION}-${python_abi}-*.whl" >/dev/null || return 1
+    compgen -G "${wheel_dir}/[Ww][Xx][Pp]ython-${WXPYTHON_VERSION}-$(python_abi "${PYTHON_VERSION}")-*.whl" >/dev/null || return 1
 
     log_message "INFO: Found wxPython '${WXPYTHON_VERSION}' built on an earlier run in '${wheel_dir}'. Use --build-wxpython to build it again."
-    if log "${UV_INSTALL_DIR}/uv" pip install --only-binary=:all: --find-links "${wheel_dir}" "wxpython==${WXPYTHON_VERSION}"; then
-        return 0
-    fi
+    install_wxpython_wheel "the wheel built on an earlier run" --find-links "${wheel_dir}" && return 0
     log_message "WARNING: Installing wxPython '${WXPYTHON_VERSION}' from '${wheel_dir}' failed."
     return 1
 }
 
 # Ubuntu derivatives get no wheels of their own but share their base's ABI.
 github_wheel_os_tags() {
-    if [[ "${OS_VERSION}" != "unknown" ]]; then
-        echo "${OS_VERSION}"
-    fi
-    if [ "${OS_ID}" != "ubuntu" ] && [ -n "${OS_UBUNTU_BASE}" ]; then
-        echo "ubuntu-${OS_UBUNTU_BASE%%.*}"
-    fi
+    [[ "${OS_VERSION}" != "unknown" ]] && echo "${OS_VERSION}"
+    [ "${OS_ID}" != "ubuntu" ] && [ -n "${OS_UBUNTU_BASE}" ] && echo "ubuntu-${OS_UBUNTU_BASE%%.*}"
     # Arch and its derivatives are rolling, so their release wheel is tagged plainly 'arch'.
     case " ${OS_ID} ${OS_ID_LIKE} " in
     *" arch "*) echo "arch" ;;
     esac
 }
 
+# Name of the wxPython wheel for an OS tag in this installer's GitHub release; the release workflow builds and names them with this function.
+release_wheel_name() {
+    local abi
+    abi=$(python_abi "${PYTHON_VERSION}")
+    echo "wxPython-${WXPYTHON_VERSION}-${abi}-${abi}-${PROCESSOR_STRUCTURE}-${1}.whl"
+}
+
 # Attempts to install wxPython from a GitHub released wheel.
 install_wxpython_from_github() {
-    local wheel_name download_url download_path renamed_wheel python_abi os_tag
-
-    python_abi=cp$(echo "${PYTHON_VERSION}" | awk -F. '{printf "%s%s", $1, $2}')
+    local wheel_name download_url download_path renamed_wheel os_tag
 
     for os_tag in $(github_wheel_os_tags); do
-        wheel_name="wxPython-${WXPYTHON_VERSION}-${python_abi}-${python_abi}-${PROCESSOR_STRUCTURE}-${os_tag}.whl"
+        wheel_name=$(release_wheel_name "${os_tag}")
         download_url="https://github.com/wieluk/psychopy_linux_installer/releases/download/v${SCRIPT_VERSION}/${wheel_name}"
 
         if ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${download_url}" >/dev/null; then
@@ -2401,16 +1828,17 @@ install_wxpython_from_github() {
             continue
         fi
 
-        log_message "INFO: Successfully downloaded wxPython wheel from GitHub release. Installing wxPython from '${wheel_name}' ..."
         # pip needs a valid wheel filename, and the working directory may be read only.
         renamed_wheel="${WORK_DIR}/${wheel_name%-"${os_tag}".whl}.whl"
         mv "${download_path}" "${renamed_wheel}"
         if log "${UV_INSTALL_DIR}/uv" pip install "${renamed_wheel}" && wxpython_loads; then
+            log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from the GitHub release."
             return 0
         fi
         log_message "WARNING: Installing wxPython from '${renamed_wheel}' failed."
         rm -f "${renamed_wheel}"
     done
+    log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel in the GitHub release."
     return 1
 }
 
@@ -2433,15 +1861,9 @@ install_psychopy_studio() {
     STUDIO_APPIMAGE_PATH="${PSYCHOPY_DIR}/${appimage_name}"
 
     log_message "INFO: Downloading PsychoPy Studio ${STUDIO_VERSION} ..."
-    if ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${download_url}" >/dev/null; then
-        log_message "ERROR: No PsychoPy Studio release found at '${download_url}'." nolog
-    fi
-    if ! log curl "${CURL_DOWNLOAD_OPTS[@]}" -L -o "${download_path}" "${download_url}"; then
-        log_message "ERROR: Failed to download PsychoPy Studio from '${download_url}'."
-    fi
-    if ! verify_github_asset "${download_path}" psychopy/psychopy "${STUDIO_VERSION}" "${appimage_name}"; then
-        log_message "ERROR: The downloaded PsychoPy Studio AppImage does not match its published checksum."
-    fi
+    curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${download_url}" >/dev/null || log_message "ERROR: No PsychoPy Studio release found at '${download_url}'." nolog
+    log curl "${CURL_DOWNLOAD_OPTS[@]}" -L -o "${download_path}" "${download_url}" || log_message "ERROR: Failed to download PsychoPy Studio from '${download_url}'."
+    verify_github_asset "${download_path}" psychopy/psychopy "${STUDIO_VERSION}" "${appimage_name}" || log_message "ERROR: The downloaded PsychoPy Studio AppImage does not match its published checksum."
 
     sudo_wrapper mv "${download_path}" "${STUDIO_APPIMAGE_PATH}"
     sudo_wrapper chmod +x "${STUDIO_APPIMAGE_PATH}"
@@ -2451,78 +1873,52 @@ install_psychopy_studio() {
 
 # Builds wxPython from source with the necessary build dependencies.
 build_wxpython() {
-    local tmp_size_gb tmp_size_new install_args typing_extensions_dir
-    local src_dir sdist_url wx_src build_constraints sip_constraint wheel_out built_wheel cache_dir
+    local tmp_size_gb tmp_size_new sdist_url wx_src sip_constraint built_wheel cache_dir
+    local -a install_args=()
+    # Inside the run's private work directory, which is removed at exit.
+    local build_dir="${WORK_DIR}/wxpython-build"
+    local src_dir="${build_dir}/src" wheel_out="${build_dir}/wheel" typing_extensions_dir="${build_dir}/typing_extensions"
+    local build_constraints="${build_dir}/constraints.txt"
 
     log_message "INFO: Installing wxPython build dependencies. This might take a while ..."
     ensure_build_deps
     install_dependencies wxpython_deps
 
-    # Check /tmp free space (not total size) and prompt to increase it if <4GB.
+    # The build needs about 4GB of free (not total) space in /tmp; offer to grow it until the next reboot.
     tmp_size_gb=$(df -B1G --output=avail /tmp 2>/dev/null | tail -n1 | tr -d ' ' || echo 0)
-    if [ "${tmp_size_gb}" -lt 4 ]; then
-        if [ "${NON_INTERACTIVE}" = false ]; then
-            response=$(prompt_user "Your /tmp partition only has ${tmp_size_gb}GB free. wxPython build may fail. Do you want to temporarily increase /tmp size until next reboot?" \
-                "Increase to 4GB" \
-                "Increase to 8GB" \
-                "No, continue")
-            case "${response}" in
-                "Increase to 4GB")
-                    tmp_size_new=4
-                    ;;
-                "Increase to 8GB")
-                    tmp_size_new=8
-                    ;;
-                *)
-                    tmp_size_new=""
-                    ;;
-            esac
-            if [ -n "${tmp_size_new}" ]; then
-                if sudo_wrapper mount -o remount,size="${tmp_size_new}"G /tmp; then
-                    log_message "INFO: /tmp size increased to ${tmp_size_new}GB until next reboot."
-                else
-                    log_message "WARNING: Failed to increase /tmp size. Continuing with current size."
-                fi
-            fi
+    if [ "${tmp_size_gb}" -lt 4 ] && [ "${NON_INTERACTIVE}" = true ]; then
+        log_message "WARNING: '/tmp' only has '${tmp_size_gb}GB' free. wxPython build may fail. Please increase your '/tmp' with 'sudo mount -o remount,size=8G /tmp' if build fails."
+    elif [ "${tmp_size_gb}" -lt 4 ]; then
+        tmp_size_new=$(prompt_user "Your /tmp partition only has ${tmp_size_gb}GB free. wxPython build may fail. Do you want to temporarily increase /tmp size until next reboot?" \
+            "Increase to 4GB" "Increase to 8GB" "No, continue")
+        # The size in the answer, or nothing for 'No, continue'.
+        tmp_size_new="${tmp_size_new//[^48]/}"
+        if [ -z "${tmp_size_new}" ]; then
+            :
+        elif sudo_wrapper mount -o remount,size="${tmp_size_new}"G /tmp; then
+            log_message "INFO: /tmp size increased to ${tmp_size_new}GB until next reboot."
         else
-            log_message "WARNING: '/tmp' only has '${tmp_size_gb}GB' free. wxPython build may fail. Please increase your '/tmp' with 'sudo mount -o remount,size=8G /tmp' if build fails."
+            log_message "WARNING: Failed to increase /tmp size. Continuing with current size."
         fi
     fi
 
     # Building from an extracted sdist below, so --no-binary is implicit; the built wheel is always fresh, so only reinstalling needs forcing.
-    if [ "${BUILD_WXPYTHON}" = true ]; then
-        install_args=(--force-reinstall)
-    else
-        install_args=()
-    fi
+    [ "${BUILD_WXPYTHON}" = true ] && install_args=(--force-reinstall)
+    mkdir -p "${src_dir}" "${wheel_out}"
 
     # wxPython's sdist build needs typing_extensions on Python <3.11 but doesn't declare it; install it separately via PYTHONPATH.
-    typing_extensions_dir=$(mktemp -d)
-    register_cleanup "${typing_extensions_dir}"
     log "${UV_INSTALL_DIR}/uv" pip install --target "${typing_extensions_dir}" typing_extensions
 
-    # Fetch and unpack the sdist ourselves so the same source fixes the release-wheel build applies can run here too.
-    src_dir=$(mktemp -d)
-    register_cleanup "${src_dir}"
+    # Fetch and unpack the sdist ourselves so the source fixes below can be applied before building.
     sdist_url=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://pypi.org/pypi/wxpython/${WXPYTHON_VERSION}/json" |
         jq -r '.urls[] | select(.packagetype=="sdist") | .url' | head -n1)
-    if [ -z "${sdist_url}" ]; then
-        log_message "ERROR: No wxPython ${WXPYTHON_VERSION} source distribution found on PyPI."
-    fi
+    [ -n "${sdist_url}" ] || log_message "ERROR: No wxPython ${WXPYTHON_VERSION} source distribution found on PyPI."
     log_message "INFO: Downloading wxPython ${WXPYTHON_VERSION} source ..."
-    if ! log curl "${CURL_DOWNLOAD_OPTS[@]}" -L -o "${src_dir}/wxpython-sdist.tar.gz" "${sdist_url}"; then
-        log_message "ERROR: Failed to download wxPython source from '${sdist_url}'."
-    fi
-    if ! log tar -xzf "${src_dir}/wxpython-sdist.tar.gz" -C "${src_dir}"; then
-        log_message "ERROR: Failed to extract the wxPython source archive."
-    fi
+    log curl "${CURL_DOWNLOAD_OPTS[@]}" -L -o "${src_dir}/wxpython-sdist.tar.gz" "${sdist_url}" || log_message "ERROR: Failed to download wxPython source from '${sdist_url}'."
+    log tar -xzf "${src_dir}/wxpython-sdist.tar.gz" -C "${src_dir}" || log_message "ERROR: Failed to extract the wxPython source archive."
     wx_src=$(find "${src_dir}" -maxdepth 1 -type d -iname "wxpython-*" | head -n1)
-    if [ -z "${wx_src}" ]; then
-        log_message "ERROR: Could not locate the extracted wxPython source directory."
-    fi
+    [ -n "${wx_src}" ] || log_message "ERROR: Could not locate the extracted wxPython source directory."
 
-    build_constraints=$(mktemp)
-    register_cleanup "${build_constraints}"
     # Cap setuptools<81: it dropped the 'dry_run' param that older wxPython setup.py code needs.
     echo 'setuptools<81' >"${build_constraints}"
 
@@ -2534,27 +1930,17 @@ build_wxpython() {
             echo "sip==${sip_constraint}" >>"${build_constraints}"
         fi
         # GCC >=14 made -Wincompatible-pointer-types a hard error that this release's vendored siplib.c trips; -Wno-error is discarded by wscript, so patch the line itself.
-        if [ -f "${wx_src}/sip/siplib/siplib.c" ]; then
-            sed -i 's/\*selfp = va_arg(va, PyObject \*);/*selfp = (sipSimpleWrapper *)va_arg(va, PyObject *);/' "${wx_src}/sip/siplib/siplib.c"
-        fi
+        [ -f "${wx_src}/sip/siplib/siplib.c" ] && sed -i 's/\*selfp = va_arg(va, PyObject \*);/*selfp = (sipSimpleWrapper *)va_arg(va, PyObject *);/' "${wx_src}/sip/siplib/siplib.c"
         # GCC >=16 emits a wxHtmlHelpController::Display reference into _core, which isn't linked against the html lib, so 'import wx' fails; link it in.
         sed -i "s/args='--cxxflags --libs core,net' + rpath,/args='--cxxflags --libs html,core,net' + rpath,/" "${wx_src}/wscript"
     fi
 
     log_message "INFO: Building wxPython ${WXPYTHON_VERSION} from source. This might take a while ..."
     # Build to a wheel file rather than installing the source directory: uv keys that cache on the random mktemp path, so a reinstall would never hit it.
-    wheel_out=$(mktemp -d)
-    register_cleanup "${wheel_out}"
-    if ! PYTHONPATH="${typing_extensions_dir}${PYTHONPATH:+:${PYTHONPATH}}" log "${UV_INSTALL_DIR}/uv" build "${wx_src}" --wheel -o "${wheel_out}" --python "${PSYCHOPY_DIR}/.venv/bin/python" --build-constraints "${build_constraints}"; then
-        log_message "ERROR: Building wxPython from source failed. This is most commonly caused by insufficient free space on /tmp; check that first."
-    fi
+    PYTHONPATH="${typing_extensions_dir}${PYTHONPATH:+:${PYTHONPATH}}" log "${UV_INSTALL_DIR}/uv" build "${wx_src}" --wheel -o "${wheel_out}" --python "${PSYCHOPY_DIR}/.venv/bin/python" --build-constraints "${build_constraints}" || log_message "ERROR: Building wxPython from source failed. This is most commonly caused by insufficient free space on /tmp; check that first."
     built_wheel=$(find "${wheel_out}" -maxdepth 1 -type f -iname "wxpython-*.whl" | head -n1)
-    if [ -z "${built_wheel}" ]; then
-        log_message "ERROR: The wxPython build finished but produced no wheel in '${wheel_out}'."
-    fi
-    if ! log "${UV_INSTALL_DIR}/uv" pip install "${install_args[@]}" "${built_wheel}"; then
-        log_message "ERROR: Installing the built wxPython wheel '${built_wheel}' failed."
-    fi
+    [ -n "${built_wheel}" ] || log_message "ERROR: The wxPython build finished but produced no wheel in '${wheel_out}'."
+    log "${UV_INSTALL_DIR}/uv" pip install "${install_args[@]}" "${built_wheel}" || log_message "ERROR: Installing the built wxPython wheel '${built_wheel}' failed."
     log_message "INFO: Successfully built wxPython from source."
 
     cache_dir=$(wxpython_local_wheel_dir)
@@ -2573,24 +1959,15 @@ build_wxpython() {
 
 # Asks before an existing installation directory is replaced; exits when it must not be.
 confirm_directory_overwrite() {
-    local response
-    [ -d "${PSYCHOPY_DIR}" ] || return 0
-    if [ "${FORCE_OVERWRITE}" = true ]; then
-        return 0
-    elif [ "${NON_INTERACTIVE}" = "true" ]; then
-        log_message "ERROR: Directory '${PSYCHOPY_DIR}' already exists. Use --force-overwrite to overwrite."
-    else
-        response=$(prompt_user "Directory '${PSYCHOPY_DIR}' already exists.\n\nWhat would you like to do?" "Overwrite directory" "Cancel installation")
-        [ "${response}" != "Overwrite directory" ] && log_message "ERROR: Directory '${PSYCHOPY_DIR}' already exists. Use --force-overwrite to overwrite."
-    fi
-    return 0
+    local response=""
+    [ -d "${PSYCHOPY_DIR}" ] && [ "${FORCE_OVERWRITE}" != true ] || return 0
+    [ "${NON_INTERACTIVE}" = "true" ] || response=$(prompt_user "Directory '${PSYCHOPY_DIR}' already exists.\n\nWhat would you like to do?" "Overwrite directory" "Cancel installation")
+    [ "${response}" = "Overwrite directory" ] || log_message "ERROR: Directory '${PSYCHOPY_DIR}' already exists. Use --force-overwrite to overwrite."
 }
 
 # Replaces an existing installation directory (after confirm_directory_overwrite) and creates it with shared permissions.
 prepare_psychopy_directory() {
-    local uninstaller="${PSYCHOPY_DIR}/start_psychopy"
-    local install_dir_exists=false
-
+    local uninstaller="${PSYCHOPY_DIR}/start_psychopy" install_dir_exists=false
     [ -d "${INSTALL_DIR}" ] && install_dir_exists=true
 
     if [ -d "${PSYCHOPY_DIR}" ]; then
@@ -2607,6 +1984,7 @@ prepare_psychopy_directory() {
     log_message "INFO: Creating PsychoPy directory at '${PSYCHOPY_DIR}' ..."
     sudo_wrapper mkdir -p "${PSYCHOPY_DIR}"
 
+    # A new install directory gets the shared permissions as a whole; an existing one keeps its other contents as they are.
     if [ "${install_dir_exists}" = false ]; then
         set_shared_permissions "${INSTALL_DIR}" recursive
     else
@@ -2619,11 +1997,24 @@ prepare_psychopy_directory() {
     fi
 }
 
+# Removes a settings directory, relative to the home directory, for every target user.
+remove_user_settings() {
+    local settings="${1}" user user_home
+    log_message "INFO: Removing existing '${settings}' directories for target users."
+    for user in "${TARGET_USERS[@]}"; do
+        user_home=$(getent passwd "${user}" | cut -d: -f6)
+        if [ -z "${user_home}" ]; then
+            log_message "WARNING: Could not determine home directory for user: ${user}"
+        elif [ -d "${user_home}/${settings}" ]; then
+            sudo_wrapper rm -rf "${user_home:?}/${settings}"
+            log_message "INFO: Removed ${settings} for user: ${user}"
+        fi
+    done
+}
+
 # Sets up the 'psychopy' group, adds the user, and configures system limits.
 setup_psychopy_group_and_limits() {
-    # Check if limits file exists before writing
-    local limits_file="/etc/security/limits.d/99-psychopylimits.conf"
-    local user
+    local limits_file="/etc/security/limits.d/99-psychopylimits.conf" user
     if [ -f "${limits_file}" ]; then
         log_message "INFO: Limits file '${limits_file}' already exists. Skipping overwrite."
     else
@@ -2636,7 +2027,6 @@ setup_psychopy_group_and_limits() {
         fi
     fi
 
-    # Check if psychopy group exists, create if not
     if getent group psychopy >/dev/null; then
         log_message "INFO: Group 'psychopy' already exists."
     elif sudo_wrapper groupadd --system psychopy; then
@@ -2646,26 +2036,18 @@ setup_psychopy_group_and_limits() {
         return
     fi
 
-
-    if (( ${#TARGET_USERS[@]} == 0 )); then
-        log_message "WARNING: No users specified in TARGET_USERS; nothing to do."
-        return
-    fi
-
+    [ ${#TARGET_USERS[@]} -eq 0 ] && log_message "WARNING: No users specified in TARGET_USERS; nothing to do."
     for user in "${TARGET_USERS[@]}"; do
         if id -nG "${user}" | grep -qw psychopy; then
             log_message "INFO: User '${user}' is already in the 'psychopy' group."
+        elif sudo_wrapper usermod -a -G psychopy "${user}"; then
+            log_message "INFO: User '${user}' added to 'psychopy' group."
         else
-            if sudo_wrapper usermod -a -G psychopy "${user}"; then
-                log_message "INFO: User '${user}' added to 'psychopy' group."
-            else
-                log_message "WARNING: Failed to add user '${user}' to 'psychopy' group. Please add manually."
-            fi
+            log_message "WARNING: Failed to add user '${user}' to 'psychopy' group. Please add manually."
         fi
     done
 }
 
-# Creates desktop shortcuts for PsychoPy applications.
 # Quotes a path for a desktop entry's Exec key: '%' doubles, and in quotes '"', '`', '$' and '\' take a backslash the file format doubles again.
 desktop_exec_arg() {
     local arg="${1//%/%%}"
@@ -2684,28 +2066,22 @@ desktop_string_escape() {
 # Writes a single .desktop launcher file.
 write_desktop() {
     local dest_dir="$1" args="$2" label="$3" icon_file="$4"
-    local desktop_path icon_line desktop_content comment wm_class
+    local desktop_path="${dest_dir}/${label}.desktop" icon_line="" comment wm_class="psychopy"
 
-    wm_class="psychopy"
     [ "${STUDIO}" != true ] && uses_psychopy_app_module && wm_class="psychopyApp.py"
-
-    desktop_path="${dest_dir}/${label}.desktop"
-    icon_line=""
     [[ -f "${resources_dir}/${icon_file}" ]] && icon_line="Icon=$(desktop_string_escape "${resources_dir}/${icon_file}")"
+    comment="Run PsychoPy ${PSYCHOPY_VERSION} on Python${PYTHON_VERSION} with ${args}"
+    [ "${STUDIO}" = true ] && comment="Run PsychoPy Studio ${STUDIO_VERSION}"
 
-    if [ "${STUDIO}" = true ]; then
-        comment="Comment=Run PsychoPy Studio ${STUDIO_VERSION}"
-    else
-        comment="Comment=Run PsychoPy ${PSYCHOPY_VERSION} on Python${PYTHON_VERSION} with ${args}"
-    fi
-
-    desktop_content="$(printf "%s\n" \
+    # The content and path are passed as arguments, never pasted into the script, so quotes or '$' in a path stay literal.
+    # shellcheck disable=SC2016
+    sudo_wrapper sh -c 'printf "%s\n" "$1" > "$2"' _ "$(printf "%s\n" \
         "[Desktop Entry]" \
         "Version=1.0" \
         "Type=Application" \
         "Name=${label}" \
         "GenericName=PsychoPy Experiment Builder" \
-        "${comment}" \
+        "Comment=${comment}" \
         "Exec=$(desktop_exec_arg "${PSYCHOPY_DIR}/start_psychopy")${args:+ ${args}}" \
         "${icon_line}" \
         "Terminal=false" \
@@ -2714,114 +2090,82 @@ write_desktop() {
         "Keywords=psychopy;experiment;builder;psyexp;design;" \
         "TryExec=$(desktop_string_escape "${PSYCHOPY_DIR}/start_psychopy")" \
         "StartupNotify=true" \
-        "StartupWMClass=${wm_class}")"
-
-    # The content and path are passed as arguments, never pasted into the script, so quotes or '$' in a path stay literal.
-    # shellcheck disable=SC2016
-    sudo_wrapper sh -c 'printf "%s\n" "$1" > "$2"' _ "${desktop_content}" "${desktop_path}"
+        "StartupWMClass=${wm_class}")" "${desktop_path}"
     sudo_wrapper chmod +x "${desktop_path}"
 }
 
+# Writes the menu entry of every shortcut into a directory; with an owner, a per-user menu that the user owns.
+write_menu_entries() {
+    local dir="${1}" owner="${2}" spec args label icon
+    if [ -n "${owner}" ]; then
+        sudo_wrapper mkdir -p "${dir}"
+        sudo_wrapper chown "${owner}:${owner}" "${dir}"
+    fi
+    for spec in "${shortcuts[@]}"; do
+        IFS="|" read -r args label icon _ <<<"${spec}"
+        write_desktop "${dir}" "${args}" "${label}" "${icon}"
+        [ -n "${owner}" ] && sudo_wrapper chown "${owner}:${owner}" "${dir}/${label}.desktop"
+        DESKTOP_FILES+=("${dir}/${label}.desktop")
+    done
+}
+
+# Creates the menu entries, and links to them on each target user's Desktop.
 create_desktop_shortcut() {
-    local resources_dir system_app_dir global_app_dir
-    local icon_url spec args label icon
-    local user user_home user_app_dir desktop_dir link_src link_dst
-
-    resources_dir="${PSYCHOPY_DIR}/Resources"
-    sudo_wrapper mkdir -p "${resources_dir}"
-
+    local resources_dir="${PSYCHOPY_DIR}/Resources" app_dir="/usr/share/applications" name spec label icon wanted
+    local user user_home entries_dir desktop_dir
+    # Each shortcut is "arguments|name|icon|id".
     local -a shortcuts=()
+    name=$(basename "${PSYCHOPY_DIR}")
+
     if [ "${STUDIO}" = true ]; then
-        shortcuts=("|$(basename "${PSYCHOPY_DIR}")|psychopy.png|psychopy")
+        shortcuts=("|${name}|psychopy.png|psychopy")
         if [[ "${DESKTOP_SHORTCUTS}" == *"builder"* || "${DESKTOP_SHORTCUTS}" == *"coder"* ]]; then
             log_message "WARNING: --desktop-shortcuts 'builder'/'coder' options don't apply to --studio; creating the single PsychoPy Studio shortcut instead."
         fi
     else
-        shortcuts=(
-            "--no-splash|$(basename "${PSYCHOPY_DIR}")|psychopy.png|psychopy"
-            "--builder --no-splash|Builder $(basename "${PSYCHOPY_DIR}")|builder.png|builder"
-            "--coder --no-splash|Coder $(basename "${PSYCHOPY_DIR}")|coder.png|coder"
-        )
-
-        local -a active_shortcuts=()
-        local _shortcuts_list="${DESKTOP_SHORTCUTS}"
-        [[ "${_shortcuts_list}" == "all" ]] && _shortcuts_list="psychopy,builder,coder"
-        for spec in "${shortcuts[@]}"; do
-            IFS="|" read -r _fargs _flabel _ficon shortcut_id <<< "${spec}"
-            if [[ ",${_shortcuts_list}," == *",${shortcut_id},"* ]]; then
-                active_shortcuts+=("${spec}")
-            fi
+        wanted="${DESKTOP_SHORTCUTS}"
+        [ "${wanted}" = "all" ] && wanted="psychopy,builder,coder"
+        for spec in "--no-splash|${name}|psychopy.png|psychopy" "--builder --no-splash|Builder ${name}|builder.png|builder" "--coder --no-splash|Coder ${name}|coder.png|coder"; do
+            [[ ",${wanted}," == *",${spec##*|},"* ]] && shortcuts+=("${spec}")
         done
-        shortcuts=("${active_shortcuts[@]}")
     fi
-    [[ ${#shortcuts[@]} -eq 0 ]] && return 0
+    [ ${#shortcuts[@]} -eq 0 ] && return 0
 
+    sudo_wrapper mkdir -p "${resources_dir}"
     for spec in "${shortcuts[@]}"; do
-        IFS="|" read -r _ label icon _id <<< "${spec}"
-        icon_url="https://raw.githubusercontent.com/wieluk/psychopy_linux_installer/main/Resources/${icon}"
-        if log curl -sIf "${CURL_RETRY_OPTS[@]}" "${icon_url}"; then
-            sudo_wrapper curl -sf "${CURL_RETRY_OPTS[@]}" -o "${resources_dir}/${icon}" "${icon_url}" \
-                || log_message "WARNING: Failed to download ${icon_url}"
-        else
-            log_message "WARNING: Icon not found at ${icon_url}"
-        fi
+        IFS="|" read -r _ _ icon _ <<<"${spec}"
+        sudo_wrapper curl -sf "${CURL_RETRY_OPTS[@]}" -o "${resources_dir}/${icon}" "https://raw.githubusercontent.com/wieluk/psychopy_linux_installer/main/Resources/${icon}" ||
+            log_message "WARNING: Failed to download the icon '${icon}'."
     done
 
-    system_app_dir="/usr/share/applications"
-    if sudo_wrapper test -w "${system_app_dir}"; then
-        for spec in "${shortcuts[@]}"; do
-            IFS="|" read -r args label icon _id <<< "${spec}"
-            write_desktop "${system_app_dir}" "${args}" "${label}" "${icon}"
-            DESKTOP_FILES+=("${system_app_dir}/${label}.desktop")
-        done
-        global_app_dir="${system_app_dir}"
+    # One menu entry for everyone when the system menu is writable, otherwise one in each user's own menu.
+    if sudo_wrapper test -w "${app_dir}"; then
+        write_menu_entries "${app_dir}"
     else
-        global_app_dir=""
+        app_dir=""
     fi
 
     for user in "${TARGET_USERS[@]}"; do
-        user_home="$(getent passwd "${user}" | cut -d: -f6 || :)"
+        user_home="$(getent passwd "${user}" | cut -d: -f6)"
         if [[ -z "${user_home}" ]]; then
             log_message "WARNING: user '${user}' not found; skipping."
             continue
         fi
+        entries_dir="${app_dir:-${user_home}/.local/share/applications}"
+        [ -z "${app_dir}" ] && write_menu_entries "${entries_dir}" "${user}"
 
-        if [[ -z "${global_app_dir}" ]]; then
-            user_app_dir="${user_home}/.local/share/applications"
-            sudo_wrapper mkdir -p "${user_app_dir}"
-            sudo_wrapper chown "${user}:${user}" "${user_app_dir}"
-            for spec in "${shortcuts[@]}"; do
-                IFS="|" read -r args label icon _id <<< "${spec}"
-                write_desktop "${user_app_dir}" "${args}" "${label}" "${icon}"
-                sudo_wrapper chown "${user}:${user}" "${user_app_dir}/${label}.desktop"
-                DESKTOP_FILES+=("${user_app_dir}/${label}.desktop")
-            done
-        else
-            user_app_dir="${global_app_dir}"
-        fi
-
+        # Another user's Desktop folder can only be looked up with sudo.
         if [[ "${user}" == "${CURRENT_USER}" ]]; then
-            desktop_dir="$(xdg-user-dir DESKTOP 2>/dev/null || :)"
+            desktop_dir="$(xdg-user-dir DESKTOP 2>/dev/null)"
+        elif [ "${SUDO_MODE}" = "continue" ] || { [ "${SUDO_MODE}" = "ask" ] && [ "$(prompt_user "Need sudo to create shortcuts for ${user}. Proceed?" Yes No)" != "Yes" ]; }; then
+            log_message "WARNING: skipping Desktop for shortcut creation for '${user}'."
+            continue
+        elif [ "${SUDO_MODE}" = "error" ]; then
+            log_message "ERROR: Creating the Desktop shortcut for '${user}' needs sudo, but sudo mode is 'error'."
         else
-            case "${SUDO_MODE}" in
-                ask)
-                    if ! prompt_user "Need sudo to create shortcuts for ${user}. Proceed?" Yes No | grep -q Yes; then
-                        log_message "WARNING: skipping Desktop for shortcut creation for '${user}'."
-                        continue
-                    fi
-                    ;;
-                continue)
-                    log_message "WARNING: skipping Desktop for shortcut creation for ${user}. Because sudo mode is '${SUDO_MODE}'."
-                    continue
-                    ;;
-                error)
-                    log_message "ERROR: Creating the Desktop shortcut for '${user}' needs sudo, but sudo mode is 'error'."
-                    ;;
-            esac
             sudo_prime
-            desktop_dir="$(sudo runuser -l "${user}" -c 'xdg-user-dir DESKTOP' 2>/dev/null || :)"
+            desktop_dir="$(sudo runuser -l "${user}" -c 'xdg-user-dir DESKTOP' 2>/dev/null)"
         fi
-
         if [[ -z "${desktop_dir}" ]]; then
             log_message "WARNING: no DESKTOP dir for '${user}'; skipping Desktop shortcut creation."
             continue
@@ -2829,41 +2173,31 @@ create_desktop_shortcut() {
 
         sudo_wrapper mkdir -p "${desktop_dir}"
         sudo_wrapper chown "${user}:${user}" "${desktop_dir}"
-
         for spec in "${shortcuts[@]}"; do
-            IFS="|" read -r _ label _ <<< "${spec}"
-            link_src="${user_app_dir}/${label}.desktop"
-            link_dst="${desktop_dir}/${label}.desktop"
-
-            sudo_wrapper ln -sf "${link_src}" "${link_dst}"
-            if [[ "${user}" == "${CURRENT_USER}" ]]; then
-                command -v gio &>/dev/null && sudo_wrapper gio set "${link_dst}" metadata::trusted true
-            else
-                command -v gio &>/dev/null && sudo_wrapper runuser -u "${user}" -- gio set "${link_dst}" metadata::trusted true
-            fi
-            DESKTOP_FILES+=("${link_dst}")
+            IFS="|" read -r _ label _ <<<"${spec}"
+            # Made as the user, so the link belongs to them like the rest of their Desktop.
+            run_as_user "${user}" ln -sf "${entries_dir}/${label}.desktop" "${desktop_dir}/${label}.desktop"
+            command -v gio &>/dev/null && run_as_user "${user}" gio set "${desktop_dir}/${label}.desktop" metadata::trusted true
+            DESKTOP_FILES+=("${desktop_dir}/${label}.desktop")
         done
     done
 }
 
 # Adds the PsychoPy installation's bin directory to the PATH and records link location.
 add_psychopy_to_path() {
-    local launcher_source="${PSYCHOPY_DIR}/start_psychopy"
-    local global_link="/usr/local/bin/${VENV_NAME}"
-    local user per_bin per_link home_dir
+    local launcher_source="${PSYCHOPY_DIR}/start_psychopy" global_link="/usr/local/bin/${VENV_NAME}" user per_bin per_link home_dir
     PSYCHOPY_LAUNCHER_LINK=()
     log_message "INFO: Adding PsychoPy to PATH for users: ${TARGET_USERS[*]}"
 
-    if [[ ":$PATH:" == *":/usr/local/bin:"* ]]; then
-        if sudo_wrapper ln -sf "${launcher_source}" "${global_link}"; then
-            PSYCHOPY_LAUNCHER_LINK+=("${global_link}")
-            log_message "INFO: PsychoPy added to path globally at ${global_link}."
-            return 0
-        else
-            log_message "WARNING: Global path link failed, falling back to per‐user."
-        fi
-    else
+    # One link for everyone in /usr/local/bin, otherwise one in each user's ~/.local/bin.
+    if [[ ":$PATH:" != *":/usr/local/bin:"* ]]; then
         log_message "WARNING: /usr/local/bin not in PATH, falling back to per‐user symlink."
+    elif sudo_wrapper ln -sf "${launcher_source}" "${global_link}"; then
+        PSYCHOPY_LAUNCHER_LINK+=("${global_link}")
+        log_message "INFO: PsychoPy added to path globally at ${global_link}."
+        return 0
+    else
+        log_message "WARNING: Global path link failed, falling back to per‐user."
     fi
 
     for user in "${TARGET_USERS[@]}"; do
@@ -2871,37 +2205,24 @@ add_psychopy_to_path() {
         per_bin="${home_dir}/.local/bin"
         per_link="${per_bin}/${VENV_NAME}"
 
-        if [[ "${user}" == "${CURRENT_USER}" ]]; then
-            mkdir -p "${per_bin}"
-            if ln -sf "${launcher_source}" "${per_link}"; then
-                PSYCHOPY_LAUNCHER_LINK+=("${per_link}")
-                log_message "INFO: PsychoPy added to path for ${user} at ${per_link}."
-
-                if [[ ":$PATH:" != *":${per_bin}:"* ]]; then
-                    log_message "WARNING: ${per_bin} is not in PATH for ${user}."
-                fi
-            else
-                log_message "WARNING: Failed to link for ${user} at ${per_link}."
-            fi
-        else
-            sudo_wrapper runuser -u "${user}" -- mkdir -p "${per_bin}"
-            if sudo_wrapper runuser -u "${user}" -- ln -sf "${launcher_source}" "${per_link}"; then
-                PSYCHOPY_LAUNCHER_LINK+=("${per_link}")
-                log_message "INFO: PsychoPy added for ${user} at ${per_link}."
-                log_message "NOTE: User ${user} should verify that '${per_bin}' is in their PATH."
-            else
-                log_message "WARNING: Failed to link for ${user} at ${per_link}."
-            fi
+        run_as_user "${user}" mkdir -p "${per_bin}"
+        if ! run_as_user "${user}" ln -sf "${launcher_source}" "${per_link}"; then
+            log_message "WARNING: Failed to link for ${user} at ${per_link}."
+            continue
+        fi
+        PSYCHOPY_LAUNCHER_LINK+=("${per_link}")
+        log_message "INFO: PsychoPy added to path for ${user} at ${per_link}."
+        if [[ "${user}" != "${CURRENT_USER}" ]]; then
+            log_message "NOTE: User ${user} should verify that '${per_bin}' is in their PATH."
+        elif [[ ":$PATH:" != *":${per_bin}:"* ]]; then
+            log_message "WARNING: ${per_bin} is not in PATH for ${user}."
         fi
     done
 
-    if (( ${#PSYCHOPY_LAUNCHER_LINK[@]} == 0 )); then
-        log_message "WARNING: No per‐user links created; PsychoPy not added to PATH."
-        DISABLE_PATH=true
-        return 1
-    fi
-
-    return 0
+    [ ${#PSYCHOPY_LAUNCHER_LINK[@]} -gt 0 ] && return 0
+    log_message "WARNING: No per‐user links created; PsychoPy not added to PATH."
+    DISABLE_PATH=true
+    return 1
 }
 
 # The data file next to start_psychopy that records what this installation added.
@@ -2909,7 +2230,7 @@ INSTALL_MANIFEST_NAME=".install_manifest"
 
 # Writes the manifest start_psychopy reads but never runs: one 'key=value' per line, a repeated key forms a list.
 write_install_manifest() {
-    local manifest="${PSYCHOPY_DIR}/${INSTALL_MANIFEST_NAME}" launcher line value
+    local manifest="${PSYCHOPY_DIR}/${INSTALL_MANIFEST_NAME}" launcher line
     local -a lines=()
 
     if [ "${STUDIO}" = true ]; then
@@ -2922,23 +2243,10 @@ write_install_manifest() {
 
     lines+=("installer_version=${SCRIPT_VERSION}" "launcher=${launcher}" "pkg_manager=${PKG_MANAGER}")
     [ "${STUDIO}" = true ] && lines+=("studio_appimage=$(basename "${STUDIO_APPIMAGE_PATH}")")
-    for value in "${TARGET_USERS[@]}"; do
-        lines+=("target_user=${value}")
-    done
-    for value in "${DESKTOP_FILES[@]}"; do
-        lines+=("desktop_file=${value}")
-    done
-    for value in "${PSYCHOPY_LAUNCHER_LINK[@]}"; do
-        lines+=("path_link=${value}")
-    done
-    for value in "${PACKAGES_INSTALLED_BY_SCRIPT[@]}"; do
-        lines+=("package=${value}")
-    done
+    lines+=("${TARGET_USERS[@]/#/target_user=}" "${DESKTOP_FILES[@]/#/desktop_file=}" "${PSYCHOPY_LAUNCHER_LINK[@]/#/path_link=}" "${PACKAGES_INSTALLED_BY_SCRIPT[@]/#/package=}")
 
     for line in "${lines[@]}"; do
-        if [[ "${line}" == *$'\n'* ]]; then
-            log_message "ERROR: Can't record '${line%%$'\n'*}...' for the uninstaller: names and paths must not contain line breaks."
-        fi
+        [[ "${line}" == *$'\n'* ]] && log_message "ERROR: Can't record '${line%%$'\n'*}...' for the uninstaller: names and paths must not contain line breaks."
     done
 
     {
@@ -2994,7 +2302,10 @@ while IFS='=' read -r key value; do
 done <"${MANIFEST}"
 
 START_PSYCHOPY_HEAD
-    declare -f is_package_installed removal_is_contained removable_packages
+    declare -f is_package_installed
+    # declare -f drops comments, so the directive package_command carries here is written out again.
+    echo "# shellcheck disable=SC2034  # command_ref is the caller's array"
+    declare -f package_command removal_is_contained removable_packages sort_out_removable
     cat <<'START_PSYCHOPY_BODY'
 
 confirm() {
@@ -3037,13 +2348,10 @@ remove_shortcuts_and_links() {
 # Removes what the installations in the install directory share (group, limits file, settings, uv and its Python), only with the last one.
 remove_shared() {
     local mode="$1" user user_home settings_dir dir
-    local -a shared_dirs=()
-    if [ "${LAUNCHER}" = "studio" ]; then
-        settings_dir=".config/psychopy4"
-    else
-        settings_dir=".psychopy3"
-        shared_dirs=("${UV_INSTALL_DIR}" "${PYTHON_INSTALL_DIR}")
-    fi
+    local -a shared_dirs=("${UV_INSTALL_DIR}" "${PYTHON_INSTALL_DIR}")
+    settings_dir=".psychopy3"
+    # Studio brings its own Python, so its installations share no uv.
+    [ "${LAUNCHER}" = "studio" ] && settings_dir=".config/psychopy4" shared_dirs=()
 
     if [ -n "${OTHER_INSTALLS}" ]; then
         echo "Keeping the 'psychopy' group, ${LIMITS_FILE}, user settings (~/${settings_dir}) and the shared files in ${INSTALL_DIR}; other PsychoPy installations there still use them:"
@@ -3051,9 +2359,7 @@ remove_shared() {
         return 0
     fi
 
-    if confirm "${mode}" "Remove ${LIMITS_FILE}?"; then
-        "${SUDO[@]}" rm -f "${LIMITS_FILE}"
-    fi
+    confirm "${mode}" "Remove ${LIMITS_FILE}?" && "${SUDO[@]}" rm -f "${LIMITS_FILE}"
     if confirm "${mode}" "Remove the 'psychopy' group?"; then
         "${SUDO[@]}" groupdel psychopy || echo "Could not remove the 'psychopy' group (it may not exist or you lack permissions)."
     fi
@@ -3069,50 +2375,27 @@ remove_shared() {
         done
     fi
     for dir in "${shared_dirs[@]}"; do
-        if [ -d "${dir}" ] && confirm "${mode}" "Remove ${dir} (uv, its cache and the Python versions it installed)?"; then
-            "${SUDO[@]}" rm -rf "${dir}"
-        fi
+        [ -d "${dir}" ] && confirm "${mode}" "Remove ${dir} (uv, its cache and the Python versions it installed)?" && "${SUDO[@]}" rm -rf "${dir}"
     done
-}
-
-remove_with_package_manager() {
-    case "${PKG_MANAGER}" in
-    apt-get) "${SUDO[@]}" apt-get remove -y "$@" ;;
-    yum) "${SUDO[@]}" yum remove -y "$@" ;;
-    dnf) "${SUDO[@]}" dnf remove -y --setopt=clean_requirements_on_remove=False "$@" ;;
-    pacman) "${SUDO[@]}" pacman -R --noconfirm "$@" ;;
-    zypper) "${SUDO[@]}" zypper -n remove "$@" ;;
-    *)
-        echo "Unknown package manager '${PKG_MANAGER}'. Please remove these packages manually: $*"
-        return 1
-        ;;
-    esac
 }
 
 # Removes exactly the system packages the installer added, keeping any that other software now needs.
 remove_packages() {
-    local mode="$1" pkg resp
-    local -a candidates=() removable=() kept=()
+    local mode="$1" resp
+    local -a recorded=() cmd=()
 
     if [ -n "${OTHER_INSTALLS}" ]; then
         echo "Keeping system packages: other PsychoPy installations in ${INSTALL_DIR} still use them."
         return 0
     fi
 
-    for pkg in $({ printf '%s\n' "${PACKAGES[@]}"; [ -f "${UNIVERSAL_PKG_FILE}" ] && cat "${UNIVERSAL_PKG_FILE}"; } | sort -u); do
-        is_package_installed "${pkg}" && candidates+=("${pkg}")
-    done
-    mapfile -t removable < <(removable_packages "${candidates[@]}")
-    for pkg in "${candidates[@]}"; do
-        [[ " ${removable[*]} " == *" ${pkg} "* ]] || kept+=("${pkg}")
-    done
-    if [ ${#kept[@]} -gt 0 ]; then
-        echo "Keeping packages that other installed software now depends on: ${kept[*]}"
-    fi
+    mapfile -t recorded < <({ printf '%s\n' "${PACKAGES[@]}"; [ -f "${UNIVERSAL_PKG_FILE}" ] && cat "${UNIVERSAL_PKG_FILE}"; } | awk NF | sort -u)
+    sort_out_removable "${recorded[@]}"
+    [ ${#KEPT[@]} -gt 0 ] && echo "Keeping packages that other installed software now depends on: ${KEPT[*]}"
 
-    if [ ${#removable[@]} -gt 0 ]; then
+    if [ ${#REMOVABLE[@]} -gt 0 ]; then
         echo "System packages this installer added that nothing else needs:"
-        echo "${removable[*]}"
+        echo "${REMOVABLE[*]}"
         if [ "${mode}" = "prompt" ]; then
             read -r -p "Remove these packages using ${PKG_MANAGER}? [y/N]: " resp
             if [[ ! "${resp}" =~ ^[Yy]$ ]]; then
@@ -3120,7 +2403,11 @@ remove_packages() {
                 return 0
             fi
         fi
-        if ! remove_with_package_manager "${removable[@]}"; then
+        if ! package_command cmd remove; then
+            echo "Unknown package manager '${PKG_MANAGER}'. Please remove these packages manually: ${REMOVABLE[*]}"
+            return 1
+        fi
+        if ! "${SUDO[@]}" "${cmd[@]}" "${REMOVABLE[@]}"; then
             echo "WARNING: Removing the packages failed; their list stays in ${UNIVERSAL_PKG_FILE}."
             return 1
         fi
@@ -3130,7 +2417,7 @@ remove_packages() {
 }
 
 uninstall() {
-    local mode tmp_dir resp
+    local mode tmp_dir
 
     # The manifest marks a directory as a PsychoPy installation, so nothing else is ever deleted.
     if [ "${PSYCHOPY_DIR}" = "/" ] || [ ! -f "${PSYCHOPY_DIR}/start_psychopy" ] || [ ! -f "${PSYCHOPY_DIR}/.install_manifest" ]; then
@@ -3148,32 +2435,22 @@ uninstall() {
         fi
         _PSYCHOPY_UNINSTALL_DIR="${PSYCHOPY_DIR}" exec bash "${tmp_dir}/start_psychopy" "$@"
     fi
-    if [[ "${SCRIPT_DIR}" == /tmp/psychopy_uninstaller.* ]]; then
-        trap 'rm -rf "${SCRIPT_DIR}"' EXIT
-    fi
+    [[ "${SCRIPT_DIR}" == /tmp/psychopy_uninstaller.* ]] && trap 'rm -rf "${SCRIPT_DIR}"' EXIT
 
-    case "${NON_INTERACTIVE_ARG,,}" in
-    y | n)
-        mode="${NON_INTERACTIVE_ARG,,}"
-        if [ "${EUID}" -ne 0 ] && sudo -n true 2>/dev/null; then SUDO=(sudo); else SUDO=(); fi
-        ;;
-    *)
+    # --non-interactive=y removes everything, =n only this installation; only a prompt may ask for a sudo password.
+    mode="${NON_INTERACTIVE_ARG,,}"
+    SUDO=()
+    if [[ "${mode}" == "y" || "${mode}" == "n" ]]; then
+        [ "${EUID}" -ne 0 ] && sudo -n true 2>/dev/null && SUDO=(sudo)
+    else
         mode="prompt"
-        if [ "${EUID}" -eq 0 ]; then
-            SUDO=()
-        elif sudo true 2>/dev/null; then
+        if [ "${EUID}" -ne 0 ] && sudo true 2>/dev/null; then
             SUDO=(sudo)
-        else
-            SUDO=()
+        elif [ "${EUID}" -ne 0 ]; then
             echo "WARNING: You do not have sudo rights. Uninstalling without sudo may result in a partially uninstalled app."
-            read -r -p "Do you want to continue without sudo? [y/N]: " resp
-            if [[ ! "${resp}" =~ ^[Yy]$ ]]; then
-                echo "Aborting uninstallation."
-                exit 1
-            fi
+            confirm "${mode}" "Do you want to continue without sudo?" || { echo "Aborting uninstallation."; exit 1; }
         fi
-        ;;
-    esac
+    fi
 
     OTHER_INSTALLS=$(find "${INSTALL_DIR}" -mindepth 2 -maxdepth 2 -name start_psychopy ! -path "${PSYCHOPY_DIR}/*" 2>/dev/null)
 
@@ -3237,54 +2514,40 @@ UNINSTALL_ARG=false
 HELP_ARG=false
 NON_INTERACTIVE_ARG=""
 PSYCHOPY_ARGS=()
-
 for arg in "$@"; do
     case "${arg}" in
-    --workspace-dir=*)
-        WORKSPACE_DIR="${arg#*=}"
-        ;;
-    --uninstall)
-        UNINSTALL_ARG=true
-        ;;
-    --non-interactive=*)
-        NON_INTERACTIVE_ARG="${arg#*=}"
-        PSYCHOPY_ARGS+=("${arg}")
-        ;;
-    -h | --help)
-        HELP_ARG=true
-        PSYCHOPY_ARGS+=("${arg}")
-        ;;
+    --workspace-dir=*) WORKSPACE_DIR="${arg#*=}" ;;
+    --uninstall) UNINSTALL_ARG=true ;;
     *)
+        [[ "${arg}" == --non-interactive=* ]] && NON_INTERACTIVE_ARG="${arg#*=}"
+        [[ "${arg}" == "-h" || "${arg}" == "--help" ]] && HELP_ARG=true
         PSYCHOPY_ARGS+=("${arg}")
         ;;
     esac
 done
 
 if ${HELP_ARG}; then
-    echo '================ PsychoPy Start/Uninstall Wrapper ================='
-    echo 'Usage:'
-    echo "  $(basename "$0") --uninstall      # Uninstall PsychoPy and clean up files"
-    echo "  $(basename "$0") --workspace-dir=DIR     # Set working directory for PsychoPy session"
-    echo "  $(basename "$0") [args...]        # Forwards all arguments to PsychoPy"
-    echo
-    echo 'If not called with --uninstall, all arguments are passed directly to PsychoPy.'
-    echo '---------------------------------------------------------------------'
-    echo 'The following help is from PsychoPy itself:'
-    echo '---------------------------------------------------------------------'
+    cat <<HELP
+================ PsychoPy Start/Uninstall Wrapper =================
+Usage:
+  $(basename "$0") --uninstall      # Uninstall PsychoPy and clean up files
+  $(basename "$0") --workspace-dir=DIR     # Set working directory for PsychoPy session
+  $(basename "$0") [args...]        # Forwards all arguments to PsychoPy
+
+If not called with --uninstall, all arguments are passed directly to PsychoPy.
+---------------------------------------------------------------------
+The following help is from PsychoPy itself:
+---------------------------------------------------------------------
+HELP
 fi
 
-if ${UNINSTALL_ARG}; then
-    uninstall "$@"
-fi
+${UNINSTALL_ARG} && uninstall "$@"
 
 echo "[start_psychopy] Working directory: ${WORKSPACE_DIR}"
-if [ ! -d "${WORKSPACE_DIR}" ]; then
-    mkdir -p "${WORKSPACE_DIR}" 2>/dev/null || true
-fi
+mkdir -p "${WORKSPACE_DIR}" 2>/dev/null
 if ! cd "${WORKSPACE_DIR}"; then
     echo "[start_psychopy] WARNING: Could not change to workspace directory."
-    WORKSPACE_DIR=${HOME}
-    cd "${WORKSPACE_DIR}" 2>/dev/null || true
+    cd "${HOME}" 2>/dev/null || true
 fi
 
 launch
@@ -3305,7 +2568,7 @@ create_start_psychopy_wrapper() {
 # SCRIPT ENTRY POINT
 # ===============================================================================
 main() {
-    local tmp_log_file final_log_file rerun_cmd pip_extra_packages limits_file
+    local tmp_log_file python_url pip_extra_packages psychopy_spec installed_psychopy gui_module import_error major_minor available_versions
     # Exported variables, like PYTHON_VERSION in python Docker images, must not count as passed options.
     for key in "${!DEFAULT_OPTS[@]}"; do
         unset "${key}"
@@ -3313,69 +2576,33 @@ main() {
     unset REQUIREMENTS_FILE
     # Files this run creates are executed by other users, so they must not inherit a group-writable umask such as Ubuntu's 002.
     umask 022
-    PKG_MANAGER_PERMISSION=false
-    PSYCHOPY_GIT_TAG=false
-    SUDO_KEEPALIVE_PID=""
-    SUDO_CAN_PRESERVE_ENV=""
-    USE_GUI=false
-    STUDIO=false
-    STUDIO_OFFER_DECIDED=false
-    PKG_MANAGER_UPDATED=false
-    BUILD_DEPS_READY=false
-    SCRIPT_UPDATED=false
+    PKG_MANAGER_PERMISSION=false PSYCHOPY_GIT_TAG=false SUDO_KEEPALIVE_PID="" SUDO_CAN_PRESERVE_ENV="" USE_GUI=false
+    STUDIO=false STUDIO_OFFER_DECIDED=false PKG_MANAGER_UPDATED=false BUILD_DEPS_READY=false SCRIPT_UPDATED=false
 
     # Answered before anything is created or checked, so they work offline and leave nothing behind in /tmp.
     for arg in "${@}"; do
         case "${arg}" in
-        -h | --help)
-            show_help
-            exit 0
-            ;;
-        --version)
-            echo "${SCRIPT_VERSION}"
-            exit 0
-            ;;
+        -h | --help) show_help && exit 0 ;;
+        --version) echo "${SCRIPT_VERSION}" && exit 0 ;;
+        --gui) USE_GUI=true ;;
         esac
     done
 
-    # Ensure /tmp exists and is writable
-    if [ ! -d /tmp ]; then
-        mkdir -p /tmp
-        chmod 1777 /tmp
-    fi
-    if [ ! -w /tmp ]; then
-        echo "ERROR: /tmp directory is not writable or does not exist. Please check your system permissions."
-        exit 1
-    fi
-
+    [ -d /tmp ] || { mkdir -p /tmp && chmod 1777 /tmp; }
     # Unpredictable names, so other local users can't plant files or symlinks where the installer writes and executes.
     if ! tmp_log_file=$(mktemp --suffix=.log "/tmp/psychopy_linux_installer_$(date +%Y%m%d_%H%M%S)_XXXXXX") ||
         ! WORK_DIR=$(mktemp -d /tmp/psychopy_linux_installer.XXXXXX); then
-        echo "ERROR: Could not create temporary files in /tmp."
+        echo "ERROR: Could not create temporary files in /tmp. Please check that it exists and is writable."
         exit 1
     fi
-    register_cleanup "${WORK_DIR}"
     LOG_FILE="${tmp_log_file}"
 
-    for arg in "${@}"; do
-        if [[ "${arg}" == "--gui" ]]; then
-            if [[ "${#}" -eq 1 ]]; then
-                USE_GUI=true
-            else
-                log_message "ERROR: The --gui option must be used alone without any other arguments." nolog
-            fi
-            break
-        fi
-    done
-
     if ${USE_GUI}; then
-        if ! command -v zenity &>/dev/null; then
-            log_message "ERROR: zenity is not installed or not available in PATH. Cannot use GUI mode." nolog
-        else
-            check_connection
-            check_script_update
-            show_gui
-        fi
+        [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog
+        command -v zenity &>/dev/null || log_message "ERROR: zenity is not installed or not available in PATH. Cannot use GUI mode." nolog
+        check_connection
+        check_script_update
+        show_gui
     else
         process_arguments "${@}"
         check_connection
@@ -3395,18 +2622,11 @@ main() {
         log_message "INFO: Parsing requirements file: '${REQUIREMENTS_FILE}' ..."
         parse_requirements_file "${REQUIREMENTS_FILE}"
     fi
-
     # After the requirements file because it can set the Python version.
     pick_legacy_wxpython_default
 
-    # Ensure defaults for unset variables
     for key in "${!DEFAULT_OPTS[@]}"; do
-        if [ -z "${!key+x}" ]; then
-            local -n default_ref="${key}"
-            # shellcheck disable=SC2034
-            default_ref="${DEFAULT_OPTS[${key}]}"
-            unset -n default_ref
-        fi
+        [ -z "${!key+x}" ] && printf -v "${key}" '%s' "${DEFAULT_OPTS[${key}]}"
     done
 
     if [ "${EUID}" -eq 0 ] && [ -n "${SUDO_USER}" ] && [ "${SUDO_USER}" != "root" ]; then
@@ -3415,83 +2635,47 @@ main() {
             log_message "NOTE: Installing for '${SUDO_USER}', who ran sudo, rather than root. Use --target-users to choose other users."
         fi
     fi
-
     if ${USE_GUI}; then
-        rerun_cmd=$(create_rerun_command)
-        log_message "NOTE: To re-run the installer with the current --gui settings, use: '${rerun_cmd}'"
+        log_message "NOTE: To re-run the installer with the current --gui settings, use: '$(create_rerun_command)'"
         echo
     fi
 
     UNIVERSAL_PKG_FILE="${INSTALL_DIR}/.pkgs_installed_psychopy_linux_installer.txt"
-
-    # Detect OS version, architecture and script version
     detect_os_version
-    PROCESSOR_STRUCTURE=$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)
     log_message "Initiating PsychoPy-${PSYCHOPY_VERSION} installation using psychopy_linux_installer(${SCRIPT_VERSION}) on ${OS_VERSION_FULL} (${PROCESSOR_STRUCTURE})."
-
-    # Detect package manager
     detect_package_manager
-
-    # Install basic dependencies
     if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
         log_message "INFO: Installing 'git', 'curl', and 'jq'."
         install_dependencies script_deps
     fi
+    [ "${NON_INTERACTIVE}" = false ] && check_script_update
 
-    # Check for script update
-    if [ "${NON_INTERACTIVE}" = false ]; then
-        check_script_update
+    # A full Python version must exist on python.org; uv picks the newest patch release of a minor version itself.
+    python_url="https://www.python.org/ftp/python/${PYTHON_VERSION}/"
+    if [ "${STUDIO}" = false ] && [[ "${PYTHON_VERSION}" =~ ^3\.[0-9]+\.[0-9]+$ ]] && ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${python_url}" >/dev/null; then
+        log_message "ERROR: Python version ${PYTHON_VERSION} not found at ${python_url}. Please choose a valid version from https://www.python.org/ftp/python." nolog
     fi
 
-    # Check if python version is valid
-    if [ "${STUDIO}" = false ] && [[ "${PYTHON_VERSION}" =~ ^3\.([8-9]|[1-9][0-9]+)\.[0-9]+$ ]]; then
-        python_url="https://www.python.org/ftp/python/${PYTHON_VERSION}/"
-        if ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${python_url}" >/dev/null; then
-            log_message "ERROR: Python version ${PYTHON_VERSION} not found at ${python_url}. Please choose a valid version from https://www.python.org/ftp/python." nolog
-        fi
-    fi
-
-    # Determine PsychoPy version to install
-    if [ "${STUDIO}" = false ]; then
-        if [ "${PSYCHOPY_VERSION}" == "latest" ]; then
-            get_latest_pypi_version "psychopy" PSYCHOPY_VERSION
-        elif [ "${PSYCHOPY_VERSION}" != "git" ]; then
-            check_pypi_for_version psychopy "${PSYCHOPY_VERSION}"
-        fi
-    fi
-
+    [ "${STUDIO}" = false ] && resolve_pypi_version psychopy PSYCHOPY_VERSION
     # No-op here if --gui already decided this above.
     maybe_offer_studio
 
-    # Determine PsychoPy Studio version to install
     if [ "${STUDIO}" = true ]; then
         if [ "${STUDIO_VERSION}" == "latest" ]; then
             get_latest_studio_version STUDIO_VERSION
         else
             check_studio_version "${STUDIO_VERSION}"
         fi
-    fi
-
-    # Resolve psychopy-app (the classic GUI package from 2026.2.0 onward) independently of the core psychopy package, since their releases don't version-track each other on PyPI.
-    if [ "${STUDIO}" = false ] && [ "${PSYCHOPY_VERSION}" != "git" ] && [ "${PSYCHOPY_GIT_TAG}" != "true" ] && uses_psychopy_app_module; then
-        if [ "${PSYCHOPY_APP_VERSION}" == "latest" ]; then
-            get_latest_pypi_version "psychopy-app" PSYCHOPY_APP_VERSION
-        else
-            check_pypi_for_version "psychopy-app" "${PSYCHOPY_APP_VERSION}"
+    else
+        check_psychopy_python_floor
+        [ "${PSYCHOPY_VERSION}" != "git" ] && [ "${PSYCHOPY_GIT_TAG}" != "true" ] && check_pypi_python_compatibility "psychopy" "${PSYCHOPY_VERSION}"
+        # psychopy-app (the classic GUI package from 2026.2.0 onward) is resolved on its own, since its releases don't track psychopy's on PyPI.
+        if uses_psychopy_app_module; then
+            resolve_pypi_version psychopy-app PSYCHOPY_APP_VERSION
+            check_pypi_python_compatibility "psychopy-app" "${PSYCHOPY_APP_VERSION}"
         fi
     fi
 
-    if [ "${STUDIO}" = false ]; then
-        check_psychopy_python_floor
-    fi
-    if [ "${STUDIO}" = false ] && [ "${PSYCHOPY_VERSION}" != "git" ] && [ "${PSYCHOPY_GIT_TAG}" != "true" ]; then
-        check_pypi_python_compatibility "psychopy" "${PSYCHOPY_VERSION}"
-    fi
-    if [ "${STUDIO}" = false ] && [ "${PSYCHOPY_VERSION}" != "git" ] && [ "${PSYCHOPY_GIT_TAG}" != "true" ] && uses_psychopy_app_module; then
-        check_pypi_python_compatibility "psychopy-app" "${PSYCHOPY_APP_VERSION}"
-    fi
-
-    # Set up PsychoPy installation directory
     INSTALL_DIR="${INSTALL_DIR/#\~/${HOME}}"
     INSTALL_DIR="${INSTALL_DIR%/}"
     if [ "${STUDIO}" = true ]; then
@@ -3504,42 +2688,21 @@ main() {
 
     # Only after every check and the overwrite question, so a typo or cancel changes nothing, and before the directory exists, so it gets the group.
     setup_psychopy_group_and_limits
-
     prepare_psychopy_directory
 
-    # Transition logs into psychopy_dir
-    final_log_file="${PSYCHOPY_DIR}/$(basename "${tmp_log_file}")"
-
-    if [ -f "${tmp_log_file}" ]; then
-        if mv "${tmp_log_file}" "${final_log_file}"; then
-            LOG_FILE="${final_log_file}"
-        else
-            log_message "WARNING: Failed to move log file to installation directory. Log will remain at '${tmp_log_file}'."
-        fi
+    if mv "${tmp_log_file}" "${PSYCHOPY_DIR}/$(basename "${tmp_log_file}")"; then
+        LOG_FILE="${PSYCHOPY_DIR}/$(basename "${tmp_log_file}")"
+        log_message "NOTE: Installation directory set. Log file moved to: '${LOG_FILE}'."
+    else
+        log_message "WARNING: Failed to move log file to installation directory. Log will remain at '${tmp_log_file}'."
     fi
-    log_message "NOTE: Installation directory set. Log file moved to: '${LOG_FILE}'."
 
     if [ "${STUDIO}" = true ]; then
         log_message "INFO: Installing PsychoPy Studio dependencies. This might take a while ..."
         install_dependencies studio_deps
         install_psychopy_studio
-
-        # remove .config/psychopy4 if flag set
-        if [ "${REMOVE_STUDIO_SETTINGS}" = true ]; then
-            log_message "INFO: Removing existing '.config/psychopy4' directories for target users."
-            for user in "${TARGET_USERS[@]}"; do
-                user_home=$(getent passwd "${user}" | cut -d: -f6 2>/dev/null || echo "")
-                if [ -z "${user_home}" ]; then
-                    log_message "WARNING: Could not determine home directory for user: ${user}"
-                    continue
-                elif [ -d "${user_home}/.config/psychopy4" ]; then
-                    sudo_wrapper rm -rf "${user_home}/.config/psychopy4"
-                    log_message "INFO: Removed .config/psychopy4 for user: ${user}"
-                fi
-            done
-        fi
+        [ "${REMOVE_STUDIO_SETTINGS}" = true ] && remove_user_settings ".config/psychopy4"
     else
-        # Install PsychoPy dependencies
         log_message "INFO: Installing PsychoPy dependencies. This might take a while ..."
         install_dependencies psychopy_deps
         # RHEL and its rebuilds ship PortAudio (and on EL8 SDL2 and JACK) only in EPEL; psychtoolbox bundles its own PortAudio, so only the sounddevice backend is affected.
@@ -3547,81 +2710,58 @@ main() {
             log_message "NOTE: PortAudio isn't available from the enabled repositories, so PsychoPy's 'sounddevice' audio backend won't work. On RHEL, Rocky or Alma Linux, enable EPEL ('sudo dnf install epel-release') and re-run the installer to add it."
         fi
 
-        # Setup uv create virtual environment
         setup_uv
-
         log_message "INFO: Creating Python environment with uv ..."
-
         # Always uv's own Python: a system interpreter changes with distro updates and lacks parts on some distros (venv, tkinter).
-        if log "${UV_INSTALL_DIR}/uv" venv --managed-python --python "${PYTHON_VERSION}" "${PSYCHOPY_DIR}/.venv"; then
-            log_message "INFO: Successfully created 'Python${PYTHON_VERSION}' .venv in '${PSYCHOPY_DIR}'."
-        else
-            local major_minor available_versions uv_version
-            major_minor=$(echo "${PYTHON_VERSION}" | grep -oE '^[0-9]+\.[0-9]+')
-            available_versions=$("${UV_INSTALL_DIR}/uv" python list 2>/dev/null \
-                | grep -oE "cpython-${major_minor}\.[0-9]+" \
-                | sed 's/cpython-//' | sort -V | uniq | tr '\n' ' ')
-            uv_version=$("${UV_INSTALL_DIR}/uv" --version 2>/dev/null || echo "unknown")
+        if ! log "${UV_INSTALL_DIR}/uv" venv --managed-python --python "${PYTHON_VERSION}" "${PSYCHOPY_DIR}/.venv"; then
+            major_minor=$(grep -oE '^[0-9]+\.[0-9]+' <<<"${PYTHON_VERSION}")
+            available_versions=$("${UV_INSTALL_DIR}/uv" python list 2>/dev/null | grep -oE "cpython-${major_minor}\.[0-9]+" | sed 's/cpython-//' | sort -uV | tr '\n' ' ')
             if [ -n "${available_versions}" ]; then
                 log_message "NOTE: Available Python ${major_minor}.x versions via uv: ${available_versions}"
                 log_message "NOTE: To fix this, change '# Python version: ${PYTHON_VERSION}' in your requirements.txt to one of the versions listed above."
             else
-                log_message "NOTE: uv (${uv_version}) offers no Python ${major_minor}.x build for this system."
+                log_message "NOTE: uv ($("${UV_INSTALL_DIR}/uv" --version 2>/dev/null || echo "unknown")) offers no Python ${major_minor}.x build for this system."
             fi
             log_message "ERROR: Failed to create Python virtual environment in '${PSYCHOPY_DIR}/.venv'."
         fi
+        log_message "INFO: Successfully created 'Python${PYTHON_VERSION}' .venv in '${PSYCHOPY_DIR}'."
         # shellcheck disable=SC1091
-        if ! source "${PSYCHOPY_DIR}/.venv/bin/activate"; then
-            log_message "ERROR: Failed to activate virtual environment."
-        fi
+        source "${PSYCHOPY_DIR}/.venv/bin/activate" || log_message "ERROR: Failed to activate virtual environment."
         check_python_env "${PSYCHOPY_DIR}/.venv/bin/python"
-
         write_pip_constraints
 
-        # Upgrade pip and install required Python packages
         log_message "INFO: Upgrading 'pip' 'distro', 'sip', 'six', 'psychtoolbox', 'attrdict', 'setuptools', 'wheel' ..."
         uv_pip_install -U pip distro sip six psychtoolbox setuptools wheel
-        if [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) || "${PYTHON_VERSION}" =~ ^3\.9(\.|$) ]]; then
+        # attrdict3 replaces attrdict, which stopped working on Python 3.10.
+        if is_legacy_python "${PYTHON_VERSION}"; then
             uv_pip_install -U attrdict
         else
             uv_pip_install -U attrdict3
         fi
         install_wxpython
 
-        # Install additional packages from requirements file and flag
         pip_extra_packages="${ADDITIONAL_PACKAGES}${ADDITIONAL_PACKAGES:+,}${REQUIREMENTSFILE_PACKAGES}"
-
         [ -n "${pip_extra_packages}" ] && install_pip_packages_with_fallback "${pip_extra_packages}"
 
-        # Install patched pypi-search if needed
-        if check_pypi_search_dependency "${PSYCHOPY_VERSION}"; then
+        # PsychoPy up to 2024.2.5 needs a patched pypi-search.
+        if [ "${PSYCHOPY_VERSION}" != "git" ] && ! is_version_greater "${PSYCHOPY_VERSION}" "2024.2.5"; then
             log_message "INFO: Installing patched pypi-search dependency..."
             uv_pip_install "${PYPI_SEARCH_URL}"
         fi
 
-        # Install PsychoPy
         log_message "INFO: Installing PsychoPy ${PSYCHOPY_VERSION} ..."
-        if [ "${PSYCHOPY_VERSION}" == "git" ]; then
-            uv_pip_install "git+https://github.com/psychopy/psychopy.git@dev"
-        elif [ "${PSYCHOPY_GIT_TAG}" = "true" ]; then
-            uv_pip_install "git+https://github.com/psychopy/psychopy.git@${PSYCHOPY_VERSION}"
-        else
-            uv_pip_install psychopy=="${PSYCHOPY_VERSION}"
-        fi
-
-        if ! "${UV_INSTALL_DIR}/uv" pip show psychopy &>/dev/null; then
-            log_message "ERROR: PsychoPy installation failed."
-        fi
+        psychopy_spec="psychopy==${PSYCHOPY_VERSION}"
+        [ "${PSYCHOPY_GIT_TAG}" = "true" ] && psychopy_spec="git+https://github.com/psychopy/psychopy.git@${PSYCHOPY_VERSION}"
+        [ "${PSYCHOPY_VERSION}" = "git" ] && psychopy_spec="git+https://github.com/psychopy/psychopy.git@dev"
+        uv_pip_install "${psychopy_spec}"
+        "${UV_INSTALL_DIR}/uv" pip show psychopy &>/dev/null || log_message "ERROR: PsychoPy installation failed."
 
         # From 2026.2.0 onward the classic GUI lives in a separate 'psychopy_app' package.
         if uses_psychopy_app_module; then
             log_message "INFO: Installing PsychoPy App ${PSYCHOPY_APP_VERSION} ..."
             uv_pip_install "psychopy_app==${PSYCHOPY_APP_VERSION}"
-            if ! "${UV_INSTALL_DIR}/uv" pip show psychopy_app &>/dev/null; then
-                log_message "ERROR: PsychoPy App installation failed."
-            fi
+            "${UV_INSTALL_DIR}/uv" pip show psychopy_app &>/dev/null || log_message "ERROR: PsychoPy App installation failed."
             # psychopy_app depends on psychopy and could move the pinned version.
-            local installed_psychopy
             installed_psychopy=$("${UV_INSTALL_DIR}/uv" pip show psychopy 2>/dev/null | awk '/^Version:/ {print $2}')
             if [ "${installed_psychopy}" != "${PSYCHOPY_VERSION}" ]; then
                 log_message "ERROR: Installing psychopy-app ${PSYCHOPY_APP_VERSION} changed psychopy from ${PSYCHOPY_VERSION} to '${installed_psychopy}'. Pass a matching --psychopy-app-version."
@@ -3629,54 +2769,21 @@ main() {
         fi
 
         install_code_translator
-
-        # Compare installed package versions with requested versions
-        if [ -n "${pip_extra_packages}" ]; then
-            verify_installed_pip_versions "${pip_extra_packages}"
-        fi
-
+        [ -n "${pip_extra_packages}" ] && verify_installed_pip_versions "${pip_extra_packages}"
         deactivate
 
-        # Install some basic fonts for PsychoPy
         if [ "${NO_FONTS}" = false ]; then
             log_message "INFO: Installing basic fonts for PsychoPy."
             install_dependencies fonts
         fi
-
-        # remove .psychopy3 if flag set
-        if [ "${REMOVE_PSYCHOPY_SETTINGS}" = true ]; then
-            log_message "INFO: Removing existing '.psychopy3' directories for target users."
-            for user in "${TARGET_USERS[@]}"; do
-                user_home=$(getent passwd "${user}" | cut -d: -f6 2>/dev/null || echo "")
-                if [ -z "${user_home}" ]; then
-                    log_message "WARNING: Could not determine home directory for user: ${user}"
-                    continue
-                elif [ -d "${user_home}/.psychopy3" ]; then
-                    sudo_wrapper rm -rf "${user_home}/.psychopy3"
-                    log_message "INFO: Removed .psychopy3 for user: ${user}"
-                fi
-            done
-        fi
+        [ "${REMOVE_PSYCHOPY_SETTINGS}" = true ] && remove_user_settings ".psychopy3"
     fi
 
-    # Create desktop shortcut
-    if [[ "${DESKTOP_SHORTCUTS}" != "none" ]]; then
-        create_desktop_shortcut
-    fi
-
-    # Add PsychoPy to PATH
-    if [ "${DISABLE_PATH}" = false ]; then
-        if add_psychopy_to_path; then
-            log_message "NOTE: To start PsychoPy from the system path, use: '${VENV_NAME}'"
-        fi
-    fi
-
-    # Create start wrapper and uninstaller script
+    [[ "${DESKTOP_SHORTCUTS}" != "none" ]] && create_desktop_shortcut
+    [ "${DISABLE_PATH}" = false ] && add_psychopy_to_path && log_message "NOTE: To start PsychoPy from the system path, use: '${VENV_NAME}'"
     create_start_psychopy_wrapper
-
     set_shared_permissions "${PSYCHOPY_DIR}" recursive
     set_shared_workspace_permissions
-
     log_message "NOTE: To start PsychoPy using the absolute path, run: '${PSYCHOPY_DIR}/start_psychopy'"
 
     if [ "${STUDIO}" = true ]; then
@@ -3685,17 +2792,17 @@ main() {
         else
             log_message "ERROR: PsychoPy Studio installation verification failed!"
         fi
+        return
+    fi
+    # Import the module the wrapper launches: '-v' exits before the GUI code loads, so it can't catch a missing dependency. wxPython itself is checked in install_wxpython.
+    gui_module="psychopy.app.psychopyApp"
+    uses_psychopy_app_module && gui_module="psychopy_app.psychopyApp"
+    if ! import_error=$("${PSYCHOPY_DIR}/.venv/bin/python" -c "import ${gui_module}" 2>&1); then
+        log_message "ERROR: PsychoPy is installed but its GUI cannot be loaded: $(echo "${import_error}" | tail -n1)"
+    elif "${PSYCHOPY_DIR}/start_psychopy" -v &>/dev/null; then
+        log_message "PsychoPy installation completed successfully!"
     else
-        # Import the module the wrapper launches (see launch_line): '-v' exits before the GUI code loads, so it can't catch a missing dependency. wxPython itself is checked in install_wxpython.
-        local gui_module="psychopy.app.psychopyApp" import_error
-        uses_psychopy_app_module && gui_module="psychopy_app.psychopyApp"
-        if ! import_error=$("${PSYCHOPY_DIR}/.venv/bin/python" -c "import ${gui_module}" 2>&1); then
-            log_message "ERROR: PsychoPy is installed but its GUI cannot be loaded: $(echo "${import_error}" | tail -n1)"
-        elif "${PSYCHOPY_DIR}/start_psychopy" -v &>/dev/null; then
-            log_message "PsychoPy installation completed successfully!"
-        else
-            log_message "ERROR: PsychoPy wrapper script verification failed!"
-        fi
+        log_message "ERROR: PsychoPy wrapper script verification failed!"
     fi
 }
 
