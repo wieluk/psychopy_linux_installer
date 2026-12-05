@@ -3,20 +3,20 @@
 #
 # Usage: test_matrix.sh MODE
 #   quick    every system once with the newest PsychoPy, plus Studio and the requirements files
-#   build    the same systems with --build-wxpython, before release wheels are built
-#   normal   also older Python and PsychoPy versions, PsychoPy 2026.1/2026.2, Python 3.11 and Linux Mint
+#   build    every system with --build-wxpython, before the release wheels are built
+#   normal   the release wheels on every system with older PsychoPy versions too, plus PsychoPy 2026.1/2026.2,
+#            Python 3.11, the Python 3.8/3.9 legacy wheels and Linux Mint
 set -euo pipefail
 mode="${1:-normal}"
 
+# The systems the release builds wheels for (reusable_build.yaml).
 ubuntu_vms=(ubuntu-26.04 ubuntu-24.04 ubuntu-22.04)
 container_images=(debian:stable fedora:latest archlinux:latest opensuse/leap:latest)
-[ "${mode}" = "quick" ] || container_images+=(debian:oldstable)
+[ "${mode}" = "quick" ] || container_images+=(debian:oldstable fedora:44)
 
-# "Python PsychoPy" pairs; PsychoPy from 2025 on needs Python 3.10 or newer.
-versions=("3.10 latest")
-if [ "${mode}" = "normal" ]; then
-    versions+=("3.10 2024.1.4" "3.10 2023.2.3" "3.9 2024.1.4" "3.9 2023.2.3" "3.8 2024.1.4" "3.8 2023.2.3")
-fi
+# Python 3.10 is the installer's default, so it is what the release wheels are built for.
+psychopy_versions=(latest)
+[ "${mode}" = "normal" ] && psychopy_versions+=(2024.1.4 2023.2.3)
 
 # entry NAME RUNS_ON IMAGE KIND VERSION ARGS [REQ_FILE] [PRETEND]
 entry() {
@@ -35,26 +35,28 @@ classic() {
 ubuntu=()
 containers=()
 for vm in "${ubuntu_vms[@]}"; do
-    for pair in "${versions[@]}"; do
-        read -r python psychopy <<<"${pair}"
-        ubuntu+=("$(classic "${vm}" "${vm}" "" "${python}" "${psychopy}")")
+    for psychopy in "${psychopy_versions[@]}"; do
+        ubuntu+=("$(classic "${vm}" "${vm}" "" 3.10 "${psychopy}")")
     done
 done
 for image in "${container_images[@]}"; do
-    for pair in "${versions[@]}"; do
-        read -r python psychopy <<<"${pair}"
-        containers+=("$(classic "${image}" ubuntu-latest "${image}" "${python}" "${psychopy}")")
+    for psychopy in "${psychopy_versions[@]}"; do
+        containers+=("$(classic "${image}" ubuntu-latest "${image}" 3.10 "${psychopy}")")
     done
 done
 
 if [ "${mode}" = "normal" ]; then
-    # 2026.1 offers Studio, 2026.2 splits the GUI into psychopy_app, and Python 3.11 needs PsychoPy 2025.2 or newer.
+    # 2026.1 offers Studio, 2026.2 splits the GUI into psychopy_app.
     ubuntu+=("$(classic ubuntu-24.04 ubuntu-24.04 "" 3.10 2026.1.3)")
     ubuntu+=("$(classic ubuntu-24.04 ubuntu-24.04 "" 3.10 2026.2.0 --psychopy-app-version=2026.2.0)")
+    # Other Python versions have no release wheels and build wxPython from source, so each is tested once.
     ubuntu+=("$(classic ubuntu-24.04 ubuntu-24.04 "" 3.11 latest)")
+    # Python 3.8/3.9 (PsychoPy up to 2024) get wxPython 4.2.1 wheels from extras.wxpython.org on Ubuntu 22.04, and build it elsewhere.
+    ubuntu+=("$(classic ubuntu-22.04 ubuntu-22.04 "" 3.8 2023.2.3)")
+    ubuntu+=("$(classic ubuntu-22.04 ubuntu-22.04 "" 3.9 2024.1.4)")
+    containers+=("$(classic debian:stable ubuntu-latest debian:stable 3.9 2024.1.4)")
     # Linux Mint gets no wheels of its own and must find its Ubuntu base's.
     containers+=("$(classic linuxmint-22 ubuntu-latest ubuntu:24.04 3.10 latest "" linuxmint-22)")
-    containers+=("$(classic linuxmint-22 ubuntu-latest ubuntu:24.04 3.9 2024.1.4 "" linuxmint-22)")
 fi
 
 if [ "${mode}" != "build" ]; then

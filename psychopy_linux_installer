@@ -1824,10 +1824,6 @@ install_wxpython_from_github() {
 
         log_message "INFO: Downloading '${wheel_name}' from GitHub releases ..."
         [ "${os_tag}" != "${OS_VERSION}" ] && log_message "NOTE: Using the wheel built for '${os_tag}', the distribution this system is based on."
-        # Only the Ubuntu wheels are built on real VMs.
-        if [[ "${os_tag}" != "ubuntu-22" && "${os_tag}" != "ubuntu-24" && "${os_tag}" != "ubuntu-26" ]]; then
-            log_message "NOTE: '${wheel_name}' was built in a container, not on a real installation of this distro; if you run into problems with wxPython/PsychoPy, retry with --build-wxpython."
-        fi
 
         download_path="${WORK_DIR}/${wheel_name}"
         if ! log curl "${CURL_DOWNLOAD_OPTS[@]}" -L -o "${download_path}" "${download_url}"; then

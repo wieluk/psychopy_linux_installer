@@ -1,6 +1,6 @@
 name: reusable release manager
 
-# check-release: compares the installer's version with the newest release and outputs no-release, patch-release or release.
+# check-release: outputs release when the installer's version is newer than every release, otherwise no-release.
 # create-pre-release: creates the version's release as a pre-release if it doesn't exist yet and uploads the installer and README.
 # create-release: turns the pre-release into the latest full release.
 
@@ -39,11 +39,9 @@ jobs:
         if: inputs.release-method == 'check-release'
         run: |
           latest=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | sed 's/^v//' | sort -V | tail -n1)
-          # A new major or minor version (or the first release) is a full release with new wheels; a new patch version reuses the wheels.
-          if [ -z "${latest}" ] || [ "${VERSION%.*}" != "${latest%.*}" ]; then
+          # Every new version is a full release with freshly built wheels.
+          if [ "${VERSION}" != "${latest}" ] && [ "$(printf '%s\n' "${latest}" "${VERSION}" | sort -V | tail -n1)" = "${VERSION}" ]; then
             result=release
-          elif [ "${VERSION}" != "${latest}" ]; then
-            result=patch-release
           else
             result=no-release
           fi

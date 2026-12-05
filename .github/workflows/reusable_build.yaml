@@ -1,33 +1,15 @@
 name: reusable build workflow
 
-# Puts a wxPython wheel for every supported distribution and Python version into the installer's release.
-# .github/scripts/build_release_wheel.sh carries each over from the latest release, or has the installer build it with --build-wxpython.
-# The wxPython version is the installer's default for that Python version, so the wheels follow its defaults on their own.
+# Builds one wxPython wheel per system for the installer's default Python version and attaches it to the release.
+# Every release builds all of them fresh in clean Docker images; the release tests then install them on GitHub's full Ubuntu VMs.
+# Other Python versions and systems not listed here build wxPython from source during the install (see "Prebuilt wheels" in the README).
 
 on:
   workflow_call:
 
 jobs:
-  # Ubuntu LTS releases get real hosted VMs; the installer looks their wheels up as ubuntu-<major>.
-  build-ubuntu:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-26.04, ubuntu-24.04, ubuntu-22.04]
-        python_version: ["3.8", "3.9", "3.10", "3.11"]
-      fail-fast: false
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Build wxPython wheel or carry it over
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash .github/scripts/build_release_wheel.sh "${{ matrix.python_version }}"
-
-  # Distros without a native GitHub-hosted VM image build inside an official Docker base image instead.
-  build-container:
+  build:
+    name: ${{ matrix.image }}
     runs-on: ubuntu-latest
     container:
       image: ${{ matrix.image }}
@@ -36,10 +18,17 @@ jobs:
         shell: bash
     strategy:
       matrix:
-        # Rolling/major tags keep this list current on their own; the wheel's OS tag is read from the image at build time.
-        # Fedora has no rolling "previous" tag; once a release drops off "latest", only patch releases (reusable_copy_release_assets) keep its wheels.
-        image: ["debian:stable", "debian:oldstable", "fedora:latest", "archlinux:latest", "opensuse/leap:latest"]
-        python_version: ["3.8", "3.9", "3.10", "3.11"]
+        image:
+          - ubuntu:26.04
+          - ubuntu:24.04
+          - ubuntu:22.04
+          - debian:stable
+          - debian:oldstable
+          - fedora:latest
+          # Fedora releases overlap for about six months and have no "previous" tag: bump this when Fedora 46 is out.
+          - fedora:44
+          - opensuse/leap:latest
+          - archlinux:latest
         include:
           # Arch is rolling, so its wheel gets one fixed tag; the installer tries it on Arch and every Arch-based distro.
           - image: archlinux:latest
@@ -47,6 +36,8 @@ jobs:
       fail-fast: false
     permissions:
       contents: write
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
       # Minimal images lack git and tar, which actions/checkout needs, and curl and jq, which the build script needs.
       - name: Install checkout prerequisites
@@ -67,7 +58,7 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - name: Build wxPython wheel or carry it over
+      - name: Build the wxPython wheel
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash .github/scripts/build_release_wheel.sh "${{ matrix.python_version }}" "${{ matrix.os_tag }}"
+        run: bash .github/scripts/build_release_wheel.sh "${{ matrix.os_tag }}"

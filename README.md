@@ -37,12 +37,28 @@ The installer has been tested and confirmed to work on the following Linux distr
 - **Ubuntu:** 26.04, 24.04, 22.04
 - **Pop!_OS:** 22.04
 - **Debian:** 13, 12
-- **Fedora:** 44
+- **Fedora:** 45, 44
 - **Linux Mint:** 22
 - **openSUSE Leap:** 16
 - **Arch Linux:** rolling (Arch-based distributions such as Manjaro use its wheels)
 
 While these distributions are tested, the script is designed to be compatible with other Linux distributions as well.
+
+### Prebuilt wxPython wheels
+
+Every release includes a prebuilt wxPython wheel for the default Python version (3.10) on each system below, so wxPython installs in seconds. Every other combination builds wxPython from source during the installation, which takes 30 minutes or more and needs about 4 GB free in `/tmp`. A wheel built this way is kept and reused by later installs on the same system.
+
+| System | Python 3.10 (default) | Python 3.11 | Python 3.8 / 3.9 |
+|---|---|---|---|
+| Ubuntu 26.04, 24.04 | prebuilt | built from source | built from source |
+| Ubuntu 22.04 | prebuilt | built from source | prebuilt (extras.wxpython.org) |
+| Debian 13, 12 | prebuilt | built from source | built from source |
+| Fedora 45, 44 | prebuilt | built from source | built from source |
+| openSUSE Leap 16 | prebuilt | built from source | built from source |
+| Arch Linux | prebuilt | built from source | built from source |
+| Ubuntu-based (Linux Mint, Pop!_OS, Zorin) | their Ubuntu base's wheel | built from source | like their Ubuntu base |
+| Arch-based (Manjaro, EndeavourOS, CachyOS) | the Arch wheel | built from source | built from source |
+| Any other distribution | built from source | built from source | built from source |
 
 ## Usage
 
