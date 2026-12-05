@@ -1086,6 +1086,23 @@ assert_contains "an existing installation is not overwritten without --force-ove
 assert_false "declining the overwrite changes nothing on the system" -- grep -q "CHANGED_SYSTEM" <<<"${output}"
 rm -rf "${existing_root}"
 
+# Installing git, curl or jq records them in the install directory, which creates it; it must still count as new.
+# shellcheck disable=SC2016,SC2034  # '~' is meant literally; read by the sourced main
+output=$(
+    check_connection() { :; }
+    detect_os_version() { echo "DIR=${INSTALL_DIR} EXISTED=${INSTALL_DIR_EXISTED}"; exit 0; }
+    main '--install-dir=~/no-such-psychopy-dir/' --non-interactive 2>&1
+)
+assert_contains "the install directory is expanded and checked before anything is installed" "${output}" "DIR=${HOME}/no-such-psychopy-dir EXISTED=false"
+new_dir_root="$(mktemp -d)"
+output=$(
+    INSTALL_DIR="${new_dir_root}" PSYCHOPY_DIR="${new_dir_root}/p" INSTALL_DIR_EXISTED=false
+    set_shared_permissions() { echo "SHARED $1 $2"; }
+    prepare_psychopy_directory
+)
+assert_contains "an install directory created during this run is handed to the user as a whole" "${output}" "SHARED ${new_dir_root} recursive"
+rm -rf "${new_dir_root}"
+
 print_header "write_pip_constraints"
 
 constraints_case() {

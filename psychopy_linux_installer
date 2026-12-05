@@ -1967,8 +1967,7 @@ confirm_directory_overwrite() {
 
 # Replaces an existing installation directory (after confirm_directory_overwrite) and creates it with shared permissions.
 prepare_psychopy_directory() {
-    local uninstaller="${PSYCHOPY_DIR}/start_psychopy" install_dir_exists=false
-    [ -d "${INSTALL_DIR}" ] && install_dir_exists=true
+    local uninstaller="${PSYCHOPY_DIR}/start_psychopy"
 
     if [ -d "${PSYCHOPY_DIR}" ]; then
         if [ -x "${uninstaller}" ] && grep -q -- '--uninstall' "${uninstaller}" && grep -q -- '--non-interactive' "${uninstaller}"; then
@@ -1984,8 +1983,8 @@ prepare_psychopy_directory() {
     log_message "INFO: Creating PsychoPy directory at '${PSYCHOPY_DIR}' ..."
     sudo_wrapper mkdir -p "${PSYCHOPY_DIR}"
 
-    # A new install directory gets the shared permissions as a whole; an existing one keeps its other contents as they are.
-    if [ "${install_dir_exists}" = false ]; then
+    # A directory this run created (even just by recording git, curl or jq in it) becomes the user's as a whole; an existing one keeps its contents.
+    if [ "${INSTALL_DIR_EXISTED}" = false ]; then
         set_shared_permissions "${INSTALL_DIR}" recursive
     else
         set_shared_permissions "${PSYCHOPY_DIR}" recursive
@@ -2640,6 +2639,11 @@ main() {
         echo
     fi
 
+    # Before anything is installed, since the first package installed records itself in the install directory.
+    INSTALL_DIR="${INSTALL_DIR/#\~/${HOME}}"
+    INSTALL_DIR="${INSTALL_DIR%/}"
+    INSTALL_DIR_EXISTED=false
+    [ -d "${INSTALL_DIR}" ] && INSTALL_DIR_EXISTED=true
     UNIVERSAL_PKG_FILE="${INSTALL_DIR}/.pkgs_installed_psychopy_linux_installer.txt"
     detect_os_version
     log_message "Initiating PsychoPy-${PSYCHOPY_VERSION} installation using psychopy_linux_installer(${SCRIPT_VERSION}) on ${OS_VERSION_FULL} (${PROCESSOR_STRUCTURE})."
@@ -2676,8 +2680,6 @@ main() {
         fi
     fi
 
-    INSTALL_DIR="${INSTALL_DIR/#\~/${HOME}}"
-    INSTALL_DIR="${INSTALL_DIR%/}"
     if [ "${STUDIO}" = true ]; then
         VENV_NAME="${VENV_NAME:-PsychoPy-Studio-${STUDIO_VERSION}}"
     else
