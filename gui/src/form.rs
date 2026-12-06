@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread;
 
-use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 use crate::fetch::{self, PypiInfo};
 use crate::location;
 use crate::model::{self, Facts, Form, Level, Note, Prebuilt, Section, WxSource};
 use crate::protocol::{self, Context};
 use crate::versions;
-use crate::{FormWindow, NoteItem, Outcome, UserItem, snapshot};
+use crate::{FormWindow, NoteItem, UserItem};
 
 const OTHER: &str = "Other…";
 const SUDO_MODES: [&str; 5] = ["ask", "auto", "error", "continue", "force"];
@@ -54,7 +54,6 @@ struct State {
     pending: usize,
     problems: Vec<String>,
     last_preview: String,
-    result: Option<Vec<String>>,
 }
 
 thread_local! {
@@ -797,7 +796,6 @@ pub fn build(ctx: Context) -> Result<FormWindow, slint::PlatformError> {
         pending: 0,
         problems: Vec::new(),
         last_preview: String::new(),
-        result: None,
         ctx,
     };
 
@@ -926,56 +924,4 @@ pub fn build(ctx: Context) -> Result<FormWindow, slint::PlatformError> {
         start(&ui, job);
     }
     Ok(ui)
-}
-
-/// The form alone: prints the chosen arguments, for the installer of protocol 1 and for trying the window out.
-pub fn run(
-    ctx: Context,
-    smoke: Option<PathBuf>,
-) -> Result<Outcome<Vec<String>>, slint::PlatformError> {
-    let ui = build(ctx)?;
-    {
-        let weak = ui.as_weak();
-        ui.on_install(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            if let Some(args) = chosen_args(&ui) {
-                with_state(|st| st.result = Some(args));
-                let _ = slint::quit_event_loop();
-            }
-        });
-    }
-    ui.on_cancel(|| {
-        let _ = slint::quit_event_loop();
-    });
-    ui.window().on_close_requested(|| {
-        let _ = slint::quit_event_loop();
-        CloseRequestResponse::HideWindow
-    });
-    crate::session::show_preview(&ui);
-
-    let smoked = Rc::new(RefCell::new(false));
-    if let Some(path) = smoke {
-        let smoked = smoked.clone();
-        snapshot::schedule(&ui, path, move || {
-            *smoked.borrow_mut() = true;
-            let _ = slint::quit_event_loop();
-        });
-    }
-
-    set_size(&ui);
-    ui.show()?;
-    slint::run_event_loop_until_quit()?;
-    let _ = ui.hide();
-
-    let result = STATE
-        .with(|cell| cell.borrow_mut().take())
-        .and_then(|st| st.result);
-    Ok(if *smoked.borrow() {
-        Outcome::Smoke
-    } else {
-        match result {
-            Some(args) => Outcome::Answered(args),
-            None => Outcome::Cancelled,
-        }
-    })
 }

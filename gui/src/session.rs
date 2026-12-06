@@ -28,7 +28,7 @@ use slint::{
     Timer, TimerMode, VecModel, Weak,
 };
 
-use crate::{FormWindow, LogLine, Outcome, Session, StepItem, dialog, form, protocol, snapshot};
+use crate::{FormWindow, LogLine, Session, StepItem, dialog, form, protocol, snapshot};
 
 const ANSWERED: u8 = 0;
 const CANCELLED: u8 = 1;
@@ -948,14 +948,15 @@ fn serve(listener: UnixListener, weak: Weak<FormWindow>) {
     });
 }
 
+/// Shows the window until the user closes it; Err when no window can be shown. Without a socket
+/// (only with --smoke-test) nothing can reach it.
 pub fn run(
     ctx: protocol::Context,
-    socket: PathBuf,
+    socket: Option<PathBuf>,
     installer_pid: Option<i32>,
     smoke: Option<PathBuf>,
-) -> Result<Outcome<()>, slint::PlatformError> {
+) -> Result<(), slint::PlatformError> {
     let ui = form::build(ctx)?;
-    ui.set_session(true);
     let messages = Rc::new(VecModel::<LogLine>::default());
     let output = Rc::new(VecModel::<LogLine>::default());
     ui.global::<Session>()
@@ -1006,11 +1007,8 @@ pub fn run(
         });
     }
 
-    let smoked = Rc::new(RefCell::new(false));
     if let Some(path) = smoke {
-        let smoked = smoked.clone();
-        snapshot::schedule(&ui, path, move || {
-            *smoked.borrow_mut() = true;
+        snapshot::schedule(&ui, path, || {
             let _ = slint::quit_event_loop();
         });
     }
@@ -1018,25 +1016,28 @@ pub fn run(
     form::set_size(&ui);
     ui.show()?;
     // Only once the window is up, so a failed start leaves no socket that answers nothing.
-    let listener = UnixListener::bind(&socket).map_err(|e| {
-        slint::PlatformError::Other(format!("cannot listen on '{}': {e}", socket.display()))
-    })?;
-    serve(listener, ui.as_weak());
+    if let Some(socket) = &socket {
+        let listener = UnixListener::bind(socket).map_err(|e| {
+            slint::PlatformError::Other(format!("cannot listen on '{}': {e}", socket.display()))
+        })?;
+        serve(listener, ui.as_weak());
+    }
     slint::run_event_loop_until_quit()?;
     let _ = ui.hide();
-    let _ = std::fs::remove_file(&socket);
-    Ok(if *smoked.borrow() {
-        Outcome::Smoke
-    } else {
-        Outcome::Answered(())
-    })
+    if let Some(socket) = &socket {
+        let _ = std::fs::remove_file(socket);
+    }
+    Ok(())
 }
 
-/// CI screenshot states: 'progress' (installing), 'success' / 'failed' (finished) and 'password' (a question).
-pub fn show_preview(ui: &FormWindow) {
-    let wanted = ["progress", "success", "failed", "password"]
-        .into_iter()
-        .any(form::preview);
+/// CI screenshot states: 'progress' (installing), 'success' / 'failed' (finished), and the questions
+/// 'choose' (buttons), 'list' (a filterable list), 'entry' (a text) and 'password'.
+fn show_preview(ui: &FormWindow) {
+    let wanted = [
+        "progress", "success", "failed", "choose", "list", "entry", "password",
+    ]
+    .into_iter()
+    .any(form::preview);
     if !wanted {
         return;
     }
@@ -1111,6 +1112,54 @@ pub fn show_preview(ui: &FormWindow) {
         session.set_result_title("The installation failed".into());
         session.set_result_text("wxPython is not installed. Something went wrong during the installation. You can try '--build-wxpython'.".into());
         session.set_elapsed("Took 2 min 3 s".into());
+    }
+    if form::preview("choose") {
+        let options = [
+            "Overwrite directory".to_string(),
+            "Cancel installation".to_string(),
+        ];
+        session.set_question(1);
+        session.set_q_heading(
+            "Directory '/opt/psychopy/PsychoPy-2026.2.5-Python3.10' already exists.".into(),
+        );
+        session.set_q_message("What would you like to do?".into());
+        session.set_q_layout(dialog::layout_kind(&options));
+        session.set_q_primary(dialog::primary_index(&options));
+        session.set_q_options(strings(&options));
+    }
+    if form::preview("list") {
+        let all: Vec<String> = [
+            "debian-12",
+            "debian-13",
+            "fedora-41",
+            "fedora-42",
+            "ubuntu-22.04",
+            "ubuntu-24.04",
+            "Build from source",
+            "Cancel installation",
+        ]
+        .map(String::from)
+        .to_vec();
+        let (options, cancel) = dialog::split_cancel(&all);
+        session.set_question(1);
+        session.set_q_heading("Select the folder matching your Linux distribution/version.".into());
+        session.set_q_message(SharedString::new());
+        session.set_q_layout(dialog::layout_kind(&all));
+        session.set_q_cancel_text(cancel.unwrap_or_default().into());
+        session.set_q_filtered(ModelRc::new(VecModel::from(
+            options
+                .iter()
+                .map(|o| StandardListViewItem::from(o.as_str()))
+                .collect::<Vec<_>>(),
+        )));
+    }
+    if form::preview("entry") {
+        session.set_question(2);
+        session.set_q_heading("Custom wxPython Wheel Index".into());
+        session.set_q_message("Enter the URL for a custom wxPython wheel index.".into());
+        session.set_q_value(
+            "https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/".into(),
+        );
     }
     if form::preview("password") {
         session.set_question(3);

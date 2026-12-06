@@ -88,8 +88,6 @@ export component FormWindow inherits Window {
     in property <string> first-error;
     in property <bool> can-install;
     in property <bool> browse-available;
-    // Run by the installer for the whole installation, not only for the form.
-    in property <bool> session;
     // 0 the form, 1 the installation
     in property <int> page;
 
@@ -808,7 +806,7 @@ export component FormWindow inherits Window {
                     HorizontalLayout {
                         spacing: 10px;
                         Text {
-                            text: root.first-error != "" ? root.first-error : root.session ? "Progress, questions and the password prompt then show in this window." : "The installation continues in the terminal, which may ask for your password.";
+                            text: root.first-error != "" ? root.first-error : "Progress, questions and the password prompt then show in this window.";
                             color: root.first-error != "" ? Theme.error : Theme.muted;
                             wrap: word-wrap;
                             vertical-alignment: center;

@@ -26,7 +26,7 @@ chmod 700 "${bin}"
 
 # Without a display the GUI must say so with exit code 2, which the installer reports instead of hanging.
 status=0
-env -u DISPLAY -u WAYLAND_DISPLAY "${bin}" choose --text=x -- a 2>/dev/null || status=$?
+env -u DISPLAY -u WAYLAND_DISPLAY "${bin}" session --smoke-test="${shots}/none.png" </dev/null 2>/dev/null || status=$?
 [ "${status}" -eq 2 ] || { echo "ERROR: without a display the GUI exited with ${status}, not 2." >&2; exit 1; }
 
 Xvfb :99 -screen 0 1280x2000x24 -nolisten tcp >/dev/null 2>&1 &
@@ -39,7 +39,7 @@ for _ in $(seq 1 50); do
     sleep 0.2
 done
 
-# The form gets the installer's real input, so the protocol is tested too.
+# The window gets the installer's real input, so the protocol is tested too; 'preview=' picks what it shows.
 form_input() {
     (
         # The installer isn't written for nounset or errexit.
@@ -51,12 +51,20 @@ form_input() {
     )
 }
 
-form_input | "${bin}" form --smoke-test="${shots}/form.png"
-form_input "preview=advanced,dark,tall" | "${bin}" form --smoke-test="${shots}/form-advanced-dark.png"
-form_input "default.STUDIO=true" | "${bin}" form --smoke-test="${shots}/form-studio.png"
-form_input "preview=progress" | "${bin}" form --smoke-test="${shots}/progress.png"
-form_input "preview=success" | "${bin}" form --smoke-test="${shots}/success.png"
-form_input "preview=progress,password,dark" | "${bin}" form --smoke-test="${shots}/password-dark.png"
+shot() {
+    local name="${1}"
+    shift
+    form_input "$@" | "${bin}" session --smoke-test="${shots}/${name}.png"
+}
+shot form
+shot form-advanced-dark "preview=advanced,dark,tall"
+shot form-studio "default.STUDIO=true"
+shot progress "preview=progress"
+shot success "preview=success"
+shot password-dark "preview=progress,password,dark"
+shot choose "preview=progress,choose"
+shot choose-list "preview=progress,list"
+shot entry "preview=progress,entry"
 
 # The installation window answers the installer over its socket until the screenshot ends it.
 sock_dir="$(mktemp -d)"
@@ -79,13 +87,6 @@ status=0
 send ping 2>/dev/null || status=$?
 [ "${status}" -eq 2 ] || { echo "ERROR: with the window gone, send gave ${status}, not 2." >&2; exit 1; }
 rm -rf "${sock_dir}"
-"${bin}" choose --text='Directory /opt/psychopy/PsychoPy already exists.\n\nWhat would you like to do?' \
-    --smoke-test="${shots}/choose.png" -- "Overwrite directory" "Cancel installation"
-"${bin}" choose --text='Select the folder matching your Linux distribution.' --smoke-test="${shots}/choose-list.png" -- \
-    debian-12 debian-13 fedora-41 fedora-42 ubuntu-22.04 ubuntu-24.04 "Build from source" "Cancel installation"
-"${bin}" entry --title="Custom wxPython Wheel Index" --text='Enter the URL for a custom wxPython wheel index.' \
-    --default="https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/" --smoke-test="${shots}/entry.png"
-
 for shot in form form-advanced-dark form-studio progress success password-dark session choose choose-list entry; do
     [ -s "${shots}/${shot}.png" ] || { echo "ERROR: no screenshot of '${shot}'." >&2; exit 1; }
 done

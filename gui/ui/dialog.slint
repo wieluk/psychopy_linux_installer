@@ -1,5 +1,5 @@
-// The questions the installer asks while it runs: pick one option, or enter a text or a password.
-// The panels are shown in a window of their own, or over the installation window.
+// The questions the installer asks while it runs, shown over the installation window: pick one option,
+// or enter a text or a password.
 
 import { Button, LineEdit, ScrollView, StandardListView } from "std-widgets.slint";
 import { Theme } from "common.slint";
@@ -195,102 +195,6 @@ export component EntryPanel inherits VerticalLayout {
             primary: true;
             clicked => {
                 root.submit(root.value);
-            }
-        }
-    }
-}
-
-export component ChooseWindow inherits Window {
-    title: "PsychoPy Linux Installer";
-    icon: @image-url("images/psychopy.png");
-    default-font-family: "Inter";
-    background: Theme.window;
-    // Wrapped text would otherwise make the window as wide as its longest paragraph.
-    width: 620px;
-
-    in property <string> heading;
-    in property <string> message;
-    in property <[string]> options;
-    in property <int> layout-kind;
-    in property <int> primary-index: 0;
-    in property <string> cancel-text: "Cancel";
-    in property <[StandardListViewItem]> filtered;
-    in-out property <int> list-current: 0;
-    callback chosen(string);
-    callback chosen-filtered(int);
-    callback filter(string);
-    callback cancel();
-
-    FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                root.cancel();
-                return accept;
-            }
-            reject
-        }
-
-        ChoosePanel {
-            heading: root.heading;
-            message: root.message;
-            options: root.options;
-            layout-kind: root.layout-kind;
-            primary-index: root.primary-index;
-            cancel-text: root.cancel-text;
-            filtered: root.filtered;
-            list-current <=> root.list-current;
-            chosen(option) => {
-                root.chosen(option);
-            }
-            chosen-filtered(row) => {
-                root.chosen-filtered(row);
-            }
-            filter(text) => {
-                root.filter(text);
-            }
-            cancel => {
-                root.cancel();
-            }
-        }
-    }
-}
-
-export component EntryWindow inherits Window {
-    title: "PsychoPy Linux Installer";
-    icon: @image-url("images/psychopy.png");
-    default-font-family: "Inter";
-    background: Theme.window;
-    // Wrapped text would otherwise make the window as wide as its longest paragraph.
-    width: 620px;
-
-    in property <string> heading;
-    in property <string> message;
-    in-out property <string> value;
-    callback submit(string);
-    callback cancel();
-
-    init => {
-        panel.focus-input();
-    }
-
-    FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                root.cancel();
-                return accept;
-            }
-            reject
-        }
-
-        panel := EntryPanel {
-            heading: root.heading;
-            message: root.message;
-            value <=> root.value;
-            submit(text) => {
-                root.submit(text);
-            }
-            cancel => {
-                root.cancel();
             }
         }
     }

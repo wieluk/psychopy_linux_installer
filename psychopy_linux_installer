@@ -52,7 +52,7 @@ UV_VERSION="0.13.13"
 # The --gui window: a binary of each release (built from gui/), downloaded per run and deleted afterwards.
 GUI_ASSET="psychopy_linux_installer_gui"
 # Must match PROTOCOL in gui/src/protocol.rs; a binary speaking another one is not used.
-GUI_PROTOCOL=2
+GUI_PROTOCOL=1
 
 CLASSIC_ONLY_OPTS=(PSYCHOPY_VERSION PSYCHOPY_APP_VERSION PYTHON_VERSION WXPYTHON_VERSION WXPYTHON_WHEEL_INDEX BUILD_WXPYTHON ADDITIONAL_PACKAGES NO_FONTS REMOVE_PSYCHOPY_SETTINGS)
 STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
@@ -497,6 +497,7 @@ show_help() {
     help_text=$(
         printf "%s\n" \
             "Usage: ./psychopy_linux_installer [options]" \
+            "Without options the installer opens its window; where none can open, it installs with the defaults below." \
             "Options:" \
             "  --psychopy-version=VERSION                   Set PsychoPy version (default: ${DEFAULT_OPTS[PSYCHOPY_VERSION]})" \
             "  --psychopy-app-version=VERSION               Set PsychoPy App (GUI) version, used from 2026.2.0 onward (default: ${DEFAULT_OPTS[PSYCHOPY_APP_VERSION]})" \
@@ -519,7 +520,7 @@ show_help() {
             "  --studio                                     Install PsychoPy Studio (AppImage) instead of the classic Python app" \
             "  --studio-version=VERSION                     Set PsychoPy Studio version (default: ${DEFAULT_OPTS[STUDIO_VERSION]})" \
             "  --remove-studio-settings                     Remove ${HOME}/.config/psychopy4" \
-            "  --gui                                        Install through a window: options, progress, log and questions (takes no other options)" \
+            "  --gui                                        Require the window (options, progress, log and questions); takes no other options" \
             "  -f, --force-overwrite                        Overwrite install dir" \
             "  --log-level=debug|info|warning|error         Log level (default: ${DEFAULT_OPTS[LOG_LEVEL]})" \
             "  --version                                    Show installer version" \
@@ -947,6 +948,23 @@ gui_finish() {
     fi
     gui_send "done" "${kind}" "${GUI_RESULT_MESSAGE}" "${GUI_START_COMMAND}"
     GUI_SOCKET=""
+}
+
+# Installs through the window: its form gives the options. Without a window, --gui (the argument is true) is an
+# error, while running without options installs with the defaults in the terminal, as before the window existed.
+run_gui() {
+    local required="${1}"
+    setup_gui
+    if [ -n "${GUI_BIN}" ] && start_gui_session; then
+        USE_GUI=true
+        check_script_update
+        show_gui
+        return 0
+    fi
+    [ "${required}" = true ] && log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
+    log_message "NOTE: No installer window (${GUI_PROBLEM}); installing with the default options in the terminal. See --help for the options."
+    USE_GUI=false
+    process_arguments
 }
 
 # Takes the form's answer as command-line options; closing the form ends the installer.
@@ -2919,13 +2937,11 @@ main() {
     LOG_FILE="${tmp_log_file}"
     trap cleanup EXIT
 
-    if ${USE_GUI}; then
-        [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog
+    # No options at all means the window too, where one can open.
+    if ${USE_GUI} || [ "${#}" -eq 0 ]; then
+        ${USE_GUI} && { [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog; }
         check_connection
-        setup_gui
-        { [ -n "${GUI_BIN}" ] && start_gui_session; } || log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
-        check_script_update
-        show_gui
+        run_gui "${USE_GUI}"
     else
         process_arguments "${@}"
         check_connection

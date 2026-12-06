@@ -380,7 +380,7 @@ FAKE_GUI="${GUI_TEST_DIR}/fake_gui"
 cat >"${FAKE_GUI}" <<'FAKE'
 #!/bin/bash
 case "$1" in
---protocol) echo "${FAKE_PROTOCOL:-2}"; exit 0 ;;
+--protocol) echo "${FAKE_PROTOCOL:-1}"; exit 0 ;;
 session)
     # session --socket=PATH --installer-pid=PID: the socket appears once the window is up.
     cat >"${FAKE_INPUT:-/dev/null}"
@@ -460,6 +460,28 @@ assert_contains "the window gets this release's wheel pages" "${gui_input}" "whe
 assert_eq "a window that can't open says so" "failed: the installer window could not be opened (exit code 2)" \
     "$(FAKE_PING=2 FAKE_SESSION_STATUS=2 session_case)"
 
+# run_gui: the window gives the options; without one, --gui stops and no options installs with the defaults.
+run_gui_case() {
+    (
+        LOG_FILE="${GUI_TEST_DIR}/log" USE_GUI=unset
+        setup_gui() { GUI_BIN="${BIN}" GUI_PROBLEM="no graphical display"; }
+        start_gui_session() { [ "${WINDOW}" = yes ]; }
+        check_script_update() { :; }
+        show_gui() { echo "window"; }
+        process_arguments() { echo "terminal with ${#} options"; }
+        log_message() { case "$1" in ERROR:*) echo "${1}"; exit 1 ;; NOTE:*) echo "${1}" ;; esac; }
+        run_gui "${1}"
+        echo "USE_GUI=${USE_GUI}"
+    )
+}
+assert_eq "a window that opens takes the options" $'window\nUSE_GUI=true' "$(BIN=gui WINDOW=yes run_gui_case false)"
+assert_eq "without a window, no options means the defaults in the terminal" \
+    $'NOTE: No installer window (no graphical display); installing with the default options in the terminal. See --help for the options.\nterminal with 0 options\nUSE_GUI=false' \
+    "$(BIN="" run_gui_case false)"
+assert_eq "a window that fails to start falls back too" "USE_GUI=false" "$(BIN=gui WINDOW=no run_gui_case false | tail -n1)"
+assert_eq "--gui without a window is an error" "ERROR: GUI mode is not available: no graphical display. Run the installer without --gui instead (see --help for its options)." \
+    "$(BIN="" run_gui_case true)"
+
 # gui_finish: how the installation ended, as the window hears it.
 finish_case() {
     (
@@ -532,7 +554,7 @@ assert_eq "no display, no GUI" "no graphical display (neither DISPLAY nor WAYLAN
     "$(env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET bash -c "$(declare -f); $(declare -p DEFAULT_OPTS); setup_case")"
 assert_eq "a local binary from PSYCHOPY_INSTALLER_GUI" "fake_gui" "$(DISPLAY=:9 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
 assert_eq "a binary for another protocol is not used" "'${FAKE_GUI}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary for protocol ${GUI_PROTOCOL}" \
-    "$(DISPLAY=:9 FAKE_PROTOCOL=1 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
+    "$(DISPLAY=:9 FAKE_PROTOCOL=2 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
 assert_eq "without the release binary there is no GUI" "offline" "$(DISPLAY=:9 setup_case)"
 
 # prepare_gui_binary with the "download" being a gzip of the fake binary.
