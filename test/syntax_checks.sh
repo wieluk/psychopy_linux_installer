@@ -38,6 +38,17 @@ no_bare_curl() {
         grep -v -e 'command -v curl' -e 'CURL_RETRY_OPTS' -e 'CURL_DOWNLOAD_OPTS' -e 'script_deps=' -e 'log_message'
 }
 
+# The installer ignores a GUI binary that speaks another protocol, so the two constants must change together.
+gui_protocol_matches() {
+    local installer gui
+    installer=$(sed -n 's/^GUI_PROTOCOL=\([0-9]*\)$/\1/p' psychopy_linux_installer)
+    gui=$(sed -n 's/^pub const PROTOCOL: u32 = \([0-9]*\);$/\1/p' gui/src/protocol.rs)
+    if [ -z "${installer}" ] || [ "${installer}" != "${gui}" ]; then
+        echo "GUI_PROTOCOL is '${installer}' in the installer but '${gui}' in gui/src/protocol.rs"
+        return 1
+    fi
+}
+
 check "ShellCheck" shellcheck -x psychopy_linux_installer .github/scripts/*.sh test/*.sh
 check "Bashate" bashate --ignore E006 psychopy_linux_installer .github/scripts/*.sh test/*.sh
 check "Spelling" codespell psychopy_linux_installer README.md .github test
@@ -45,6 +56,7 @@ check "Variables in braces" no_unbraced_variables
 check "No nested functions" no_nested_functions
 check "No eval" no_eval
 check "curl uses the shared retry options" no_bare_curl
+check "GUI protocol matches" gui_protocol_matches
 
 echo -e "\n${BOLD}Summary:${NC}"
 if [ "${ERRORS}" -ne 0 ]; then

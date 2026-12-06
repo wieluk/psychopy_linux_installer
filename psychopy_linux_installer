@@ -9,7 +9,7 @@
 #  License:       GNU General Public License v3.0
 # ===============================================================================
 
-SCRIPT_VERSION="3.4.1"
+SCRIPT_VERSION="3.5.0"
 
 CURRENT_USER="$(id -un)"
 # Under 'sudo ./psychopy_linux_installer' install for the user who ran sudo; nobody uses root's desktop.
@@ -49,6 +49,11 @@ PYTHON_MAX_TESTED_MINOR=11
 # Pinned so every install resolves the same way.
 UV_VERSION="0.13.13"
 
+# The --gui window: a binary of each release (built from gui/), downloaded per run and deleted afterwards.
+GUI_ASSET="psychopy_linux_installer_gui"
+# Must match PROTOCOL in gui/src/protocol.rs; a binary speaking another one is not used.
+GUI_PROTOCOL=1
+
 CLASSIC_ONLY_OPTS=(PSYCHOPY_VERSION PSYCHOPY_APP_VERSION PYTHON_VERSION WXPYTHON_VERSION WXPYTHON_WHEEL_INDEX BUILD_WXPYTHON ADDITIONAL_PACKAGES NO_FONTS REMOVE_PSYCHOPY_SETTINGS)
 STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
 
@@ -80,6 +85,10 @@ PROCESSOR_STRUCTURE="$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)"
 
 cleanup() {
     local path
+    # Copies of the GUI binary made outside WORK_DIR where /tmp is noexec.
+    for path in "${GUI_DIRS[@]}"; do
+        [ -n "${path}" ] && [ -d "${path}" ] && rm -rf "${path}"
+    done
     if [ -n "${WORK_DIR}" ] && [ -e "${WORK_DIR}" ]; then
         log_message "INFO: Cleaning up temporary paths..."
         sudo_wrapper rm -rf "${WORK_DIR}"
@@ -473,7 +482,7 @@ show_help() {
             "  --studio                                     Install PsychoPy Studio (AppImage) instead of the classic Python app" \
             "  --studio-version=VERSION                     Set PsychoPy Studio version (default: ${DEFAULT_OPTS[STUDIO_VERSION]})" \
             "  --remove-studio-settings                     Remove ${HOME}/.config/psychopy4" \
-            "  --gui                                        Launch GUI mode (ignores CLI args)" \
+            "  --gui                                        Choose the options in a window (takes no other options)" \
             "  -f, --force-overwrite                        Overwrite install dir" \
             "  --log-level=debug|info|warning|error         Log level (default: ${DEFAULT_OPTS[LOG_LEVEL]})" \
             "  --version                                    Show installer version" \
@@ -692,6 +701,217 @@ maybe_offer_studio() {
     fi
 }
 
+# Downloads a file with curl, or with wget where curl isn't installed yet (--gui runs before the script's dependencies).
+fetch_file() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${2}" "${1}"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --tries=3 --timeout=30 -O "${2}" "${1}"
+    else
+        return 1
+    fi
+}
+
+# Prints a small text file, such as a .sha256, with curl or wget.
+fetch_text() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -LsSf "${CURL_RETRY_OPTS[@]}" "${1}"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --tries=3 --timeout=30 -O - "${1}"
+    else
+        return 1
+    fi
+}
+
+zenity_available() {
+    command -v zenity >/dev/null 2>&1
+}
+
+# The machine name the GUI binaries are built for; fails where none is.
+gui_arch() {
+    case "$(uname -m)" in
+    x86_64 | amd64) echo "x86_64" ;;
+    aarch64 | arm64) echo "aarch64" ;;
+    *) return 1 ;;
+    esac
+}
+
+# The published sha256 of a GUI asset: GitHub's digest when jq can read it, else the .sha256 file next to the asset.
+gui_asset_sha256() {
+    local asset="${1}" url="${2}" expected=""
+    command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 &&
+        expected=$(github_asset_sha256 wieluk/psychopy_linux_installer "v${SCRIPT_VERSION}" "${asset}")
+    [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] || expected=$(fetch_text "${url}.sha256" 2>/dev/null | awk '{print $1}')
+    [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] && echo "${expected}"
+}
+
+# True when the binary runs here and speaks this installer's protocol; a noexec /tmp fails with 126.
+gui_binary_works() {
+    local answer
+    answer=$("${1}" --protocol 2>/dev/null) || return 1
+    [ "${answer}" = "${GUI_PROTOCOL}" ]
+}
+
+# Downloads this release's GUI binary, checks its sha256 and that it runs; sets GUI_BIN, or GUI_PROBLEM and fails.
+# The binary goes to the installer's temp dir, or where files may be executed when /tmp is mounted noexec.
+prepare_gui_binary() {
+    local arch asset url expected dir candidate download
+    arch=$(gui_arch) || { GUI_PROBLEM="no installer GUI is built for $(uname -m)"; return 1; }
+    # Gzipped, which halves the download; tar needs gzip for uv anyway.
+    asset="${GUI_ASSET}-${arch}.gz"
+    url="https://github.com/wieluk/psychopy_linux_installer/releases/download/v${SCRIPT_VERSION}/${asset}"
+
+    dir=$(mktemp -d "${WORK_DIR}/gui.XXXXXX") || { GUI_PROBLEM="could not create a folder in '${WORK_DIR}'"; return 1; }
+    GUI_DIRS+=("${dir}")
+    download="${dir}/${GUI_ASSET}"
+    if ! fetch_file "${url}" "${download}.gz"; then
+        GUI_PROBLEM="could not download '${url}'"
+        command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || GUI_PROBLEM="neither curl nor wget is installed"
+        return 1
+    fi
+    # A binary without a known checksum never runs.
+    expected=$(gui_asset_sha256 "${asset}" "${url}")
+    if [ -z "${expected}" ]; then
+        GUI_PROBLEM="no published checksum for '${asset}', so it can't be verified"
+        return 1
+    fi
+    sha256_matches "${download}.gz" "${expected}" "${asset}" >/dev/null || { GUI_PROBLEM="checksum mismatch for '${asset}'"; return 1; }
+    gzip -dc "${download}.gz" >"${download}" || { GUI_PROBLEM="could not unpack '${asset}'"; return 1; }
+    rm -f "${download}.gz"
+    chmod 700 "${download}"
+
+    for dir in "" "${XDG_RUNTIME_DIR}" "${HOME}/.cache"; do
+        if [ -z "${dir}" ]; then
+            candidate="${download}"
+        else
+            if [ ! -d "${dir}" ] || [ ! -w "${dir}" ]; then
+                continue
+            fi
+            dir=$(mktemp -d "${dir}/psychopy_linux_installer_gui.XXXXXX") || continue
+            GUI_DIRS+=("${dir}")
+            candidate="${dir}/${GUI_ASSET}"
+            cp "${download}" "${candidate}" || continue
+        fi
+        if gui_binary_works "${candidate}"; then
+            GUI_BIN="${candidate}"
+            return 0
+        fi
+    done
+    GUI_PROBLEM="the downloaded GUI does not run on this system (is /tmp mounted noexec?)"
+    return 1
+}
+
+# Picks what shows --gui: the installer's own GUI, else zenity; sets GUI_BACKEND to rust, zenity or none.
+# PSYCHOPY_INSTALLER_GUI=/path/to/binary uses a local build instead of the release's, =zenity forces zenity.
+setup_gui_backend() {
+    local override="${PSYCHOPY_INSTALLER_GUI:-}"
+    GUI_BACKEND=none GUI_BIN="" GUI_PROBLEM=""
+    if [ -z "${DISPLAY}${WAYLAND_DISPLAY}${WAYLAND_SOCKET}" ]; then
+        GUI_PROBLEM="no graphical display (neither DISPLAY nor WAYLAND_DISPLAY is set)"
+        return 0
+    fi
+
+    if [ "${override}" = zenity ]; then
+        :
+    elif [ -n "${override}" ]; then
+        if [ -x "${override}" ] && gui_binary_works "${override}"; then
+            GUI_BIN="${override}"
+        else
+            GUI_PROBLEM="'${override}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary for protocol ${GUI_PROTOCOL}"
+        fi
+    else
+        log_message "INFO: Downloading the installer GUI ..."
+        prepare_gui_binary
+    fi
+    if [ -n "${GUI_BIN}" ]; then
+        GUI_BACKEND=rust
+        log log_message "INFO: Using the installer GUI '${GUI_BIN}'."
+        return 0
+    fi
+
+    if zenity_available; then
+        [ -n "${GUI_PROBLEM}" ] && log_message "NOTE: Using zenity instead of the installer GUI: ${GUI_PROBLEM}."
+        GUI_BACKEND=zenity
+    fi
+}
+
+# The form's input: NUL-separated KEY=VALUE pairs, read by gui/src/protocol.rs.
+gui_inputs() {
+    local key user
+    printf '%s\0' "version=${SCRIPT_VERSION}" "current_user=${CURRENT_USER}" "home=${HOME}" "installer=$(installer_file)" \
+        "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}" "python_max_tested_minor=${PYTHON_MAX_TESTED_MINOR}" "wx_extras_url=${WX_EXTRAS_URL}"
+    for key in "${!DEFAULT_OPTS[@]}"; do
+        printf 'default.%s=%s\0' "${key}" "${DEFAULT_OPTS[${key}]}"
+    done
+    while read -r user; do
+        printf 'user=%s\0' "${user}"
+    done < <(get_real_users)
+}
+
+# Shows the installer GUI's form and takes its answer as command-line options; fails when the window can't open.
+# The App choice in the form replaces the Studio offer, which therefore counts as decided.
+show_rust_gui() {
+    local answer_file="${GUI_DIRS[0]:-${WORK_DIR}}/form_answer" status
+    local -a chosen_args=()
+    gui_inputs | "${GUI_BIN}" form >"${answer_file}" 2>>"${LOG_FILE}"
+    status="${PIPESTATUS[1]}"
+    case "${status}" in
+    0) ;;
+    1) exit 0 ;;
+    *)
+        log_message "WARNING: The installer GUI could not be shown (exit code ${status}); see '${LOG_FILE}'."
+        return 1
+        ;;
+    esac
+    mapfile -d '' chosen_args <"${answer_file}"
+    rm -f "${answer_file}"
+    log log_message "INFO: Options chosen in the GUI: ${chosen_args[*]:-(defaults)}"
+    process_arguments "${chosen_args[@]}"
+    STUDIO_OFFER_DECIDED=true
+}
+
+# Collects the options with the best GUI available; closing it ends the installer.
+show_gui() {
+    if [ "${GUI_BACKEND}" = rust ]; then
+        show_rust_gui && return 0
+        GUI_BACKEND=none
+        zenity_available && GUI_BACKEND=zenity
+    fi
+    [ "${GUI_BACKEND}" = zenity ] || log_message "ERROR: No graphical interface could be shown. Run the installer without --gui instead; see --help for its options." nolog
+    show_zenity_gui
+}
+
+# Asks a question through the GUI and prints the answer: 'choose MESSAGE OPTION...' or 'entry TITLE MESSAGE DEFAULT'.
+# Closing the window ends the installer; fails when no GUI can ask, so the caller asks in the terminal.
+gui_prompt() {
+    local mode="${1}" answer status
+    shift
+    if [ "${GUI_BACKEND}" = rust ]; then
+        if [ "${mode}" = choose ]; then
+            answer=$("${GUI_BIN}" choose --text="${1}" -- "${@:2}" 2>>"${LOG_FILE}")
+        else
+            answer=$("${GUI_BIN}" entry --title="${1}" --text="${2}" --default="${3}" 2>>"${LOG_FILE}")
+        fi
+        status=$?
+        case "${status}" in
+        0)
+            printf '%s' "${answer}"
+            return 0
+            ;;
+        1) exit 0 ;;
+        esac
+        # To stderr: stdout is the answer. The fallback lasts for this prompt only, as prompts run in subshells.
+        log_message "WARNING: The installer GUI failed (exit code ${status}); asking with zenity or in the terminal instead." >&2
+    fi
+    zenity_available || return 1
+    if [ "${mode}" = choose ]; then
+        answer=$(gui_choose "" "${1}" "${@:2}") && [ -n "${answer}" ] || exit 0
+    else
+        answer=$(gui_dialog --entry --title="${1}" --text="${2}" --entry-text="${3}") && [ -n "${answer}" ] || exit 0
+    fi
+    printf '%s' "${answer}"
+}
+
 # Shows a zenity dialog and prints the answer without surrounding blanks; fails when it is closed or cancelled.
 gui_dialog() {
     local answer
@@ -712,8 +932,8 @@ gui_choose() {
     gui_dialog --list --radiolist --title="${title}" --text="${text}" --column="Select" --column="Value" "${rows[@]}"
 }
 
-# Collects the options interactively with zenity dialogs; closing any dialog ends the installer.
-show_gui() {
+# Collects the options with zenity dialogs, where the installer GUI can't run; closing any dialog ends the installer.
+show_zenity_gui() {
     local chosen options value wx_default
     local -a rows=() versions=()
 
@@ -855,15 +1075,15 @@ create_rerun_command() {
     echo "${file}${args}"
 }
 
-# Prints the option the user picks, with zenity in GUI mode.
+# Prints the option the user picks, in a window in GUI mode; an empty answer means the window was closed.
 prompt_user() {
     local message="$1" choice input i
     shift
     local -a opts=("$@")
     local count=${#opts[@]}
 
-    if [[ "${USE_GUI}" == true ]] && command -v zenity &>/dev/null; then
-        choice=$(gui_choose "" "${message}" "${opts[@]}") && [ -n "${choice}" ] || exit 0
+    if [[ "${USE_GUI}" == true ]] && choice=$(gui_prompt choose "${message}" "${opts[@]}"); then
+        [ -n "${choice}" ] || exit 0
     else
         while true; do
             echo -e "\n${message}" >&2
@@ -890,8 +1110,8 @@ prompt_user() {
 # Asks for a wheel index URL, offering a default, and prints the answer.
 prompt_text_input() {
     local prompt="$1" default="$2" input
-    if [[ "${USE_GUI}" == true ]] && command -v zenity &>/dev/null; then
-        input=$(gui_dialog --entry --title="Custom wxPython Wheel Index" --text="${prompt}" --entry-text="${default}") && [ -n "${input}" ] || exit 0
+    if [[ "${USE_GUI}" == true ]] && input=$(gui_prompt entry "Custom wxPython Wheel Index" "${prompt}" "${default}"); then
+        [ -n "${input}" ] || exit 0
     else
         # To stderr: stdout is the answer.
         echo -e "\n${prompt}" >&2
@@ -2729,6 +2949,7 @@ main() {
     # Other users run what this creates, so no group-writable umask such as Ubuntu's 002.
     umask 022
     PKG_MANAGER_PERMISSION=false PSYCHOPY_GIT_TAG=false SUDO_KEEPALIVE_PID="" SUDO_CAN_PRESERVE_ENV="" USE_GUI=false
+    GUI_BACKEND=none GUI_BIN="" GUI_PROBLEM="" GUI_DIRS=()
     STUDIO=false STUDIO_OFFER_DECIDED=false PKG_MANAGER_UPDATED=false BUILD_DEPS_READY=false SCRIPT_UPDATED=false WXPYTHON_BUILT=false
 
     # Answered before anything is created or checked, so they work offline and leave nothing behind in /tmp.
@@ -2752,8 +2973,13 @@ main() {
 
     if ${USE_GUI}; then
         [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog
-        command -v zenity &>/dev/null || log_message "ERROR: zenity is not installed or not available in PATH. Cannot use GUI mode." nolog
         check_connection
+        setup_gui_backend
+        if [ "${GUI_BACKEND}" = none ]; then
+            # zenity only helps where there is a display.
+            [ -n "${DISPLAY}${WAYLAND_DISPLAY}${WAYLAND_SOCKET}" ] && ! zenity_available && GUI_PROBLEM="${GUI_PROBLEM:-the installer GUI could not be used}, and zenity is not installed"
+            log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
+        fi
         check_script_update
         show_gui
     else

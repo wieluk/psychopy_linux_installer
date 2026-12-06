@@ -51,12 +51,14 @@ Install `curl` with your package manager if it is not already installed, then ru
 # Command line
 bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer)
 
-# Graphical installer (needs zenity)
+# Graphical installer
 bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --gui
 
 # PsychoPy Studio
 bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --studio
 ```
+
+The graphical installer shows every option in one window and the matching command line, which you can copy to repeat the installation without the window. It needs no extra packages: the installer downloads the window program of its release (x86_64 or aarch64) into its temporary folder, checks its sha256 checksum and deletes it afterwards. Where it can't run, the installer falls back to `zenity` if that is installed. The installation itself then continues in the terminal.
 
 To keep the installer for later use:
 
@@ -91,7 +93,7 @@ chmod +x psychopy_linux_installer
 | `--studio` | Install PsychoPy Studio (an AppImage) instead of the classic app. | *false* |
 | `--studio-version=VERSION` | PsychoPy Studio version, with `--studio`. | `latest` |
 | `--remove-studio-settings` | Delete the PsychoPy Studio settings in `~/.config/psychopy4`, with `--studio`. | *false* |
-| `--gui` | Start the graphical installer; takes no other options. | *false* |
+| `--gui` | Choose the options in a window; takes no other options. | *false* |
 | `-f`, `--force-overwrite` | Replace an existing installation folder. | *false* |
 | `--log-level=[debug\|info\|warning\|error]` | Terminal output; `debug` shows every command's output. | `info` |
 | `--version` | Print the installer version. | |
@@ -130,6 +132,7 @@ This removes the installation with its shortcuts and command, and asks before re
 - Make sure your package manager works and isn't locked by another process.
 - If the prebuilt wxPython doesn't work, retry with `--build-wxpython`. Building takes 30 minutes or more and needs about 4 GB free in `/tmp`.
 - On RHEL, Rocky or Alma Linux, enable EPEL (`sudo dnf install epel-release && sudo crb enable`) and re-run the installer: some packages, and from version 10 on WebKitGTK, are only there.
+- If `--gui` can't open its window (e.g. over SSH without X forwarding), the log says why; install `zenity` or run the installer with options instead. `PSYCHOPY_INSTALLER_GUI=zenity` always uses zenity, and `PSYCHOPY_INSTALLER_GUI=/path/to/psychopy_linux_installer_gui` uses a GUI you built from `gui/` with `cargo build --release`.
 - Check the log file; its path is shown in the terminal.
 - Search the [existing issues](https://github.com/wieluk/psychopy_linux_installer/issues?q=is%3Aissue) before opening a new one.
 

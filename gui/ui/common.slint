@@ -1,0 +1,306 @@
+// Shared look and building blocks of the installer windows.
+
+import { ComboBox, LineEdit, Palette } from "std-widgets.slint";
+
+export struct NoteItem {
+    // 0 info, 1 warning, 2 error
+    level: int,
+    text: string,
+}
+
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> window: dark ? #1c1c1c : #f3f3f3;
+    out property <color> card: dark ? #262626 : #ffffff;
+    out property <color> card-border: dark ? #3a3a3a : #e1e1e1;
+    out property <color> hover: dark ? #ffffff0d : #0000000a;
+    out property <color> text: dark ? #ffffff : #1b1b1b;
+    out property <color> muted: dark ? #c5c5c5 : #5d5d5d;
+    out property <color> error: dark ? #ff99a4 : #c42b1c;
+    out property <color> warning: dark ? #fce100 : #8a5300;
+    out property <color> info: dark ? #99ebff : #005fb8;
+    out property <brush> accent: Palette.accent-background;
+    out property <color> accent-soft: dark ? #60cdff1f : #005fb812;
+    out property <length> label-width: 150px;
+}
+
+// A small round badge: "!" for errors and warnings, "i" for information.
+export component NoteLine inherits HorizontalLayout {
+    in property <NoteItem> note;
+    property <color> tone: note.level == 2 ? Theme.error : note.level == 1 ? Theme.warning : Theme.info;
+    spacing: 8px;
+    accessible-role: text;
+    accessible-label: (note.level == 2 ? "Error: " : note.level == 1 ? "Warning: " : "") + note.text;
+
+    VerticalLayout {
+        alignment: start;
+        padding-top: 1px;
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: tone;
+            Text {
+                text: note.level == 0 ? "i" : "!";
+                color: Theme.dark ? #000000 : #ffffff;
+                font-size: 11px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    Text {
+        text: note.text;
+        wrap: word-wrap;
+        color: note.level == 0 ? Theme.muted : tone;
+        horizontal-stretch: 1;
+        vertical-alignment: center;
+    }
+}
+
+export component Notes inherits VerticalLayout {
+    in property <[NoteItem]> notes;
+    spacing: 6px;
+    for note in notes: NoteLine {
+        note: note;
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    background: Theme.card;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        alignment: start;
+        if root.title != "": VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: 15px;
+                font-weight: 600;
+                color: Theme.text;
+                accessible-role: text;
+            }
+
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        @children
+    }
+}
+
+export component FieldLabel inherits Text {
+    min-width: Theme.label-width;
+    max-width: Theme.label-width;
+    color: Theme.text;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+export component Hint inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+// A dropdown whose "Other…" entry reveals a text field for any value.
+export component ChoiceField inherits HorizontalLayout {
+    in property <[string]> model;
+    in-out property <int> index;
+    in-out property <string> custom;
+    in property <bool> enabled: true;
+    in property <string> placeholder: "Enter a value";
+    in property <string> label;
+    callback changed();
+    spacing: 8px;
+
+    ComboBox {
+        model: root.model;
+        current-index <=> root.index;
+        enabled: root.enabled;
+        horizontal-stretch: 1;
+        min-width: 180px;
+        accessible-label: root.label;
+        selected => {
+            root.changed();
+        }
+    }
+
+    if root.model[root.index] == "Other…": LineEdit {
+        text <=> root.custom;
+        placeholder-text: root.placeholder;
+        enabled: root.enabled;
+        horizontal-stretch: 1;
+        accessible-label: root.label + " (custom)";
+        edited => {
+            root.changed();
+        }
+    }
+}
+
+// A large selectable tile, used like a radio button.
+export component OptionTile inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> selected;
+    callback clicked();
+    border-radius: 8px;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Theme.accent : focus.has-focus ? Theme.muted : Theme.card-border;
+    background: root.selected ? Theme.accent-soft : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: radio-button;
+    accessible-checked: root.selected;
+    accessible-label: root.title;
+    accessible-description: root.subtitle;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border-width: 2px;
+                border-color: root.selected ? Theme.accent : Theme.muted;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.accent;
+                    visible: root.selected;
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 3px;
+            Text {
+                text: root.title;
+                font-weight: 600;
+                color: Theme.text;
+            }
+
+            Text {
+                text: root.subtitle;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+}
+
+// A radio button with a one-line explanation.
+export component RadioOption inherits Rectangle {
+    in property <string> text;
+    in property <string> description;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback clicked();
+    border-radius: 6px;
+    background: touch.has-hover && root.enabled ? Theme.hover : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: radio-button;
+    accessible-checked: root.checked;
+    accessible-label: root.text;
+    accessible-description: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    HorizontalLayout {
+        padding: 6px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 1px;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                border-width: 2px;
+                border-color: root.checked ? Theme.accent : focus.has-focus ? Theme.text : Theme.muted;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.accent;
+                    visible: root.checked;
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 1px;
+            Text {
+                text: root.text;
+                color: Theme.text;
+            }
+
+            if root.description != "": Text {
+                text: root.description;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+}

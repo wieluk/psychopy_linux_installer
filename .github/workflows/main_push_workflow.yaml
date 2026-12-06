@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - psychopy_linux_installer
+      - gui/**
       - .github/workflows/main_push_workflow.yaml
       - .github/workflows/reusable_*.yaml
       - .github/scripts/**
@@ -38,6 +39,12 @@ jobs:
     with:
       test-mode: "quick"
 
+  gui-no-release:
+    name: GUI (no new release)
+    needs: check-if-release
+    if: needs.check-if-release.outputs.result == 'no-release'
+    uses: ./.github/workflows/reusable_gui.yaml
+
   # 1. The installer's own source build works everywhere before anything is published.
   test-installation-build:
     name: Test Installation (Build)
@@ -66,10 +73,20 @@ jobs:
       id-token: write
     uses: ./.github/workflows/reusable_build.yaml
 
+  # 3b. The --gui binary, opened on every system, then attached to the pre-release.
+  build-gui:
+    name: Build GUI
+    needs: create-pre-release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/reusable_gui.yaml
+    with:
+      upload: true
+
   # 4. The installer with those wheels, on every system.
   test-installation-release:
     name: Test Installation (new release)
-    needs: build-binaries
+    needs: [build-binaries, build-gui]
     uses: ./.github/workflows/reusable_test.yaml
 
   # 5. Only now does the release become the one users download.

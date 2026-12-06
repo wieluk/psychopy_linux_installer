@@ -1,0 +1,124 @@
+name: reusable gui workflow
+
+# Builds the --gui binary (gui/) for x86_64 and aarch64, opens each of its windows on every tested system, and with
+# upload: true attaches it to the installer's release, where the installer downloads it from.
+# Built in manylinux_2_28 images, so it needs no glibc newer than 2.28 and links nothing but glibc (gui_build.sh checks).
+
+on:
+  workflow_call:
+    inputs:
+      upload:
+        required: false
+        type: boolean
+        default: false
+        description: "Attach the binaries to the release of the installer's version"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and check the GUI
+        run: bash .github/scripts/gui_build.sh "${{ matrix.arch }}" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  # Only Xvfb and the X client libraries every desktop has are installed; the binary itself must need nothing else.
+  smoke:
+    name: Open windows on ${{ matrix.image }} (${{ matrix.arch }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64]
+        runner: [ubuntu-latest]
+        image: [ubuntu:22.04, ubuntu:26.04, debian:oldstable, fedora:latest, archlinux:latest, opensuse/leap:latest, almalinux:9]
+        include:
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: ubuntu:24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # Minimal images lack git and tar, which actions/checkout needs, and some lack gzip.
+      - name: Install checkout prerequisites
+        run: |
+          if command -v apt-get > /dev/null; then
+            apt-get update -qq && apt-get install -y -qq git tar gzip ca-certificates
+          elif command -v dnf > /dev/null; then
+            dnf install -y git tar gzip ca-certificates
+          elif command -v pacman > /dev/null; then
+            pacman -Syu --noconfirm git tar gzip ca-certificates
+          elif command -v zypper > /dev/null; then
+            zypper --non-interactive install git tar gzip ca-certificates
+          fi
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gui-${{ matrix.arch }}
+          path: dist
+
+      - name: Open every window
+        run: bash .github/scripts/gui_smoke.sh "dist/psychopy_linux_installer_gui-${{ matrix.arch }}.gz" screenshots
+
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-screenshots-${{ strategy.job-index }}-${{ matrix.arch }}
+          path: screenshots/
+          if-no-files-found: ignore
+
+  upload:
+    name: Attach to the release
+    if: inputs.upload
+    needs: smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gui-x86_64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gui-aarch64
+          path: dist
+
+      - name: Upload the binaries and their checksums
+        run: |
+          version=$(./psychopy_linux_installer --version)
+          ls -la dist
+          gh release upload "v${version}" dist/psychopy_linux_installer_gui-* --clobber

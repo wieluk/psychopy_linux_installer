@@ -1,0 +1,222 @@
+// The questions the installer asks while it runs: pick one option, or enter a text.
+
+import { Button, LineEdit, ScrollView, StandardListView } from "std-widgets.slint";
+import { Theme } from "common.slint";
+
+component Message inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> message;
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        Image {
+            source: @image-url("images/psychopy.png");
+            width: 32px;
+            height: 32px;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.heading;
+            font-size: 17px;
+            font-weight: 600;
+            color: Theme.text;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+
+    // Long messages, such as release notes, scroll instead of growing the window off screen.
+    sv := ScrollView {
+        min-height: min(body.preferred-height, 80px);
+        preferred-height: min(body.preferred-height, 420px);
+        vertical-stretch: 1;
+        content-width: self.visible-width;
+        content-height: body.preferred-height;
+        body := Text {
+            width: sv.visible-width - 12px;
+            text: root.message;
+            wrap: word-wrap;
+            color: Theme.text;
+            accessible-role: text;
+        }
+    }
+}
+
+export component ChooseWindow inherits Window {
+    title: "PsychoPy Linux Installer";
+    icon: @image-url("images/psychopy.png");
+    default-font-family: "Inter";
+    background: Theme.window;
+    // Wrapped text would otherwise make the window as wide as its longest paragraph.
+    width: 620px;
+
+    in property <string> heading;
+    in property <string> message;
+    in property <[string]> options;
+    // 0 a row of buttons, 1 a column of buttons, 2 a filterable list
+    in property <int> layout-kind;
+    in property <[StandardListViewItem]> filtered;
+    in-out property <int> list-current: 0;
+    callback chosen(string);
+    callback chosen-filtered(int);
+    callback filter(string);
+    callback cancel();
+
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 16px;
+
+            Message {
+                heading: root.heading;
+                message: root.message;
+            }
+
+            if root.layout-kind == 0: HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                for option[i] in root.options: Button {
+                    text: option;
+                    primary: i == 0;
+                    clicked => {
+                        root.chosen(option);
+                    }
+                }
+            }
+
+            if root.layout-kind == 1: VerticalLayout {
+                spacing: 8px;
+                for option[i] in root.options: Button {
+                    text: option;
+                    primary: i == 0;
+                    clicked => {
+                        root.chosen(option);
+                    }
+                }
+            }
+
+            if root.layout-kind == 2: VerticalLayout {
+                spacing: 10px;
+                LineEdit {
+                    placeholder-text: "Filter";
+                    accessible-label: "Filter the options";
+                    edited(text) => {
+                        root.filter(text);
+                    }
+                    accepted => {
+                        root.chosen-filtered(root.list-current);
+                    }
+                }
+
+                StandardListView {
+                    min-height: 180px;
+                    preferred-height: 280px;
+                    model: root.filtered;
+                    current-item <=> root.list-current;
+                    item-pointer-event(index, event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left && event.modifiers.control == false {
+                            root.list-current = index;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => {
+                            root.cancel();
+                        }
+                    }
+
+                    Button {
+                        text: "OK";
+                        primary: true;
+                        enabled: root.list-current >= 0 && root.list-current < root.filtered.length;
+                        clicked => {
+                            root.chosen-filtered(root.list-current);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component EntryWindow inherits Window {
+    title: "PsychoPy Linux Installer";
+    icon: @image-url("images/psychopy.png");
+    default-font-family: "Inter";
+    background: Theme.window;
+    // Wrapped text would otherwise make the window as wide as its longest paragraph.
+    width: 620px;
+
+    in property <string> heading;
+    in property <string> message;
+    in-out property <string> value;
+    callback submit(string);
+    callback cancel();
+
+    init => {
+        input.focus();
+    }
+
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 16px;
+
+            Message {
+                heading: root.heading;
+                message: root.message;
+            }
+
+            input := LineEdit {
+                text <=> root.value;
+                accessible-label: root.heading;
+                accepted(text) => {
+                    root.submit(text);
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+
+                Button {
+                    text: "OK";
+                    primary: true;
+                    clicked => {
+                        root.submit(root.value);
+                    }
+                }
+            }
+        }
+    }
+}

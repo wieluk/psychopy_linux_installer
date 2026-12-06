@@ -4,3 +4,4 @@ __pycache__
 .github/psychopy_tests/test_program/data
 .vscode
 .github/psychopy_tests/test_program/test_program.py
+gui/target
