@@ -9,6 +9,7 @@
 mod dialog;
 mod fetch;
 mod form;
+mod location;
 mod model;
 mod protocol;
 mod snapshot;

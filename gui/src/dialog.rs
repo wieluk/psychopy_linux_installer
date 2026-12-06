@@ -43,7 +43,37 @@ fn layout_kind(options: &[String]) -> i32 {
     }
 }
 
-fn filter_options(options: &[String], filter: &str) -> Vec<usize> {
+/// The option drawn as the default (blue) button: the first one, unless it destroys something.
+pub fn primary_index(options: &[String]) -> i32 {
+    let destructive = |o: &str| {
+        let o = o.to_lowercase();
+        ["overwrite", "replace", "delete", "remove"]
+            .iter()
+            .any(|w| o.contains(w))
+    };
+    match options.first() {
+        Some(first) if !destructive(first) => 0,
+        _ => -1,
+    }
+}
+
+/// In a list, an option such as "Cancel installation" becomes the Cancel button instead of a list entry.
+pub fn split_cancel(options: &[String]) -> (Vec<String>, Option<String>) {
+    let is_cancel = |o: &String| {
+        let o = o.to_lowercase();
+        o.starts_with("cancel") || o == "quit"
+    };
+    match options.iter().position(is_cancel) {
+        Some(i) => {
+            let mut rest = options.to_vec();
+            let cancel = rest.remove(i);
+            (rest, Some(cancel))
+        }
+        None => (options.to_vec(), None),
+    }
+}
+
+pub fn filter_options(options: &[String], filter: &str) -> Vec<usize> {
     let filter = filter.trim().to_lowercase();
     (0..options.len())
         .filter(|&i| filter.is_empty() || options[i].to_lowercase().contains(&filter))
@@ -60,7 +90,18 @@ pub fn choose(
     let (heading, message) = split_heading(title, text);
     window.set_heading(heading.into());
     window.set_message(message.into());
-    window.set_layout_kind(layout_kind(options));
+    let kind = layout_kind(options);
+    let (options, cancel_option) = if kind == 2 {
+        split_cancel(options)
+    } else {
+        (options.to_vec(), None)
+    };
+    let options = &options[..];
+    window.set_layout_kind(kind);
+    window.set_primary_index(primary_index(options));
+    if let Some(cancel) = &cancel_option {
+        window.set_cancel_text(cancel.into());
+    }
     window.set_options(ModelRc::new(VecModel::from(
         options.iter().map(SharedString::from).collect::<Vec<_>>(),
     )));
@@ -114,7 +155,12 @@ pub fn choose(
     }
     {
         let finish = finish(result.clone());
-        window.on_cancel(move || finish(Outcome::Cancelled));
+        window.on_cancel(move || {
+            finish(match &cancel_option {
+                Some(option) => Outcome::Answered(option.clone()),
+                None => Outcome::Cancelled,
+            })
+        });
     }
     window.window().on_close_requested(|| {
         let _ = slint::quit_event_loop();
@@ -227,6 +273,25 @@ mod tests {
             layout_kind(&strings(&["a", "b", "c", "d", "e", "f", "g"])),
             2
         );
+    }
+
+    #[test]
+    fn destructive_answers_are_never_the_default() {
+        assert_eq!(primary_index(&strings(&["Update now", "Skip update"])), 0);
+        assert_eq!(
+            primary_index(&strings(&["Overwrite directory", "Cancel installation"])),
+            -1
+        );
+        assert_eq!(primary_index(&[]), -1);
+    }
+
+    #[test]
+    fn cancel_options_leave_the_list() {
+        let (rest, cancel) =
+            split_cancel(&strings(&["a", "Build from source", "Cancel installation"]));
+        assert_eq!(rest, ["a", "Build from source"]);
+        assert_eq!(cancel.as_deref(), Some("Cancel installation"));
+        assert_eq!(split_cancel(&strings(&["a", "b"])).1, None);
     }
 
     #[test]

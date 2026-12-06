@@ -9,6 +9,7 @@ use std::thread;
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 use crate::fetch::{self, PypiInfo};
+use crate::location;
 use crate::model::{self, Facts, Form, Level, Note, Prebuilt, Section, WxSource};
 use crate::protocol::{self, Context};
 use crate::versions;
@@ -140,6 +141,23 @@ fn set_choice_parts(
     }
 }
 
+/// "latest (2026.2.5)" says which release 'latest' is; the option's value stays 'latest'.
+fn latest_label(latest: &Option<String>) -> String {
+    match latest {
+        Some(version) => format!("latest ({version})"),
+        None => "latest".to_string(),
+    }
+}
+
+/// The value a dropdown entry stands for.
+fn entry_value(entry: &str) -> &str {
+    if entry.starts_with("latest (") && entry.ends_with(')') {
+        "latest"
+    } else {
+        entry
+    }
+}
+
 /// The dropdown's entry, or the typed text when "Other…" is chosen.
 fn choice_value(ui: &FormWindow, field: Field) -> String {
     let (model, index, custom) = get_choice(ui, field);
@@ -150,7 +168,7 @@ fn choice_value(ui: &FormWindow, field: Field) -> String {
     if entry == OTHER {
         custom.trim().to_string()
     } else {
-        entry.to_string()
+        entry_value(&entry).to_string()
     }
 }
 
@@ -163,7 +181,7 @@ fn set_choice(ui: &FormWindow, field: Field, items: &[String], value: &str) {
         }
     }
     entries.push(OTHER.to_string());
-    let (index, custom) = match entries.iter().position(|e| e == value) {
+    let (index, custom) = match entries.iter().position(|e| entry_value(e) == value) {
         Some(i) if entries[i] != OTHER => (i, String::new()),
         _ if value.is_empty() => (0, String::new()),
         _ => (entries.len() - 1, value.to_string()),
@@ -183,7 +201,7 @@ const OTHER_SERIES: usize = 3;
 
 /// 'latest', the newest release of the last few series, and git.
 fn psychopy_entries(st: &State) -> Vec<String> {
-    let mut entries = vec!["latest".to_string()];
+    let mut entries = vec![latest_label(&st.facts.psychopy_latest)];
     if let Some(info) = &st.psychopy {
         entries.extend(versions::recent_series(&info.versions, PSYCHOPY_SERIES));
     }
@@ -192,7 +210,7 @@ fn psychopy_entries(st: &State) -> Vec<String> {
 }
 
 fn app_entries(st: &State) -> Vec<String> {
-    let mut entries = vec!["latest".to_string()];
+    let mut entries = vec![latest_label(&st.facts.app_latest)];
     if let Some(info) = &st.app {
         entries.extend(versions::recent_series(&info.versions, OTHER_SERIES));
     }
@@ -232,7 +250,7 @@ fn wx_entries(st: &State, python: &str) -> Vec<String> {
 }
 
 fn studio_entries(st: &State) -> Vec<String> {
-    let mut entries = vec!["latest".to_string()];
+    let mut entries = vec![latest_label(&st.facts.studio_latest)];
     entries.extend(versions::recent_series(&st.studio_versions, OTHER_SERIES));
     entries
 }
@@ -371,6 +389,13 @@ fn refresh(ui: &FormWindow) {
         }
 
         let form = read_form(ui, st);
+        // Looked at again whenever the folder changes; a missing folder costs a few stat calls.
+        let base = model::resolve_install_dir(&form.install_dir, &st.ctx.home, &st.cwd);
+        if !form.install_dir.trim().is_empty()
+            && st.facts.location.as_ref().is_none_or(|l| l.base != base)
+        {
+            st.facts.location = Some(location::inspect(&base));
+        }
         let review = model::review(&form, &st.facts, &st.ctx, &st.cwd);
 
         let installer = if st.ctx.installer.is_empty() {
@@ -729,6 +754,7 @@ pub fn run(
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
         facts: Facts {
             os_name: ctx.os_name.clone(),
+            root: location::is_root(),
             ..Facts::default()
         },
         psychopy: None,

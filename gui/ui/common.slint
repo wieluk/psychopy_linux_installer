@@ -21,7 +21,7 @@ export global Theme {
     out property <color> info: dark ? #99ebff : #005fb8;
     out property <brush> accent: Palette.accent-background;
     out property <color> accent-soft: dark ? #60cdff1f : #005fb812;
-    out property <length> label-width: 150px;
+    out property <length> label-width: 124px;
 }
 
 // A small round badge: "!" for errors and warnings, "i" for information.
@@ -115,8 +115,8 @@ export component Hint inherits Text {
     wrap: word-wrap;
 }
 
-// A dropdown whose "Other…" entry reveals a text field for any value.
-export component ChoiceField inherits HorizontalLayout {
+// A dropdown whose "Other…" entry reveals a text field for any value, below it so it fits a narrow column.
+export component ChoiceField inherits VerticalLayout {
     in property <[string]> model;
     in-out property <int> index;
     in-out property <string> custom;
@@ -124,14 +124,13 @@ export component ChoiceField inherits HorizontalLayout {
     in property <string> placeholder: "Enter a value";
     in property <string> label;
     callback changed();
-    spacing: 8px;
+    spacing: 6px;
 
     ComboBox {
         model: root.model;
         current-index <=> root.index;
         enabled: root.enabled;
-        horizontal-stretch: 1;
-        min-width: 180px;
+        min-width: 140px;
         accessible-label: root.label;
         selected => {
             root.changed();
@@ -142,9 +141,45 @@ export component ChoiceField inherits HorizontalLayout {
         text <=> root.custom;
         placeholder-text: root.placeholder;
         enabled: root.enabled;
-        horizontal-stretch: 1;
         accessible-label: root.label + " (custom)";
         edited => {
+            root.changed();
+        }
+    }
+}
+
+// A label and its dropdown, for the two-column version grid; the label lines up with the dropdown.
+export component LabeledChoice inherits HorizontalLayout {
+    in property <string> text;
+    in property <[string]> model;
+    in-out property <int> index;
+    in-out property <string> custom;
+    in property <string> placeholder;
+    callback changed();
+    spacing: 12px;
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        alignment: start;
+        Text {
+            text: root.text;
+            min-width: Theme.label-width;
+            max-width: Theme.label-width;
+            height: 32px;
+            color: Theme.text;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+
+    ChoiceField {
+        horizontal-stretch: 1;
+        label: root.text + " version";
+        model: root.model;
+        index <=> root.index;
+        custom <=> root.custom;
+        placeholder: root.placeholder;
+        changed => {
             root.changed();
         }
     }

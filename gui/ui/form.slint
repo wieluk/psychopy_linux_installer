@@ -1,7 +1,7 @@
 // The installer's main window: every option on one page, the result and the command in a fixed bar below.
 
 import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { Card, ChoiceField, FieldLabel, Hint, NoteItem, Notes, OptionTile, RadioOption, Theme } from "common.slint";
+import { Card, ChoiceField, FieldLabel, Hint, LabeledChoice, NoteItem, Notes, OptionTile, RadioOption, Theme } from "common.slint";
 
 export struct UserItem {
     name: string,
@@ -66,6 +66,13 @@ export component FormWindow inherits Window {
     in-out property <bool> cleanup;
     // ask, auto, error, continue, force
     in-out property <int> sudo-index;
+    property <[string]> sudo-descriptions: [
+        "Asks before each command that needs sudo: use sudo, use it from now on, skip it, or quit.",
+        "Uses sudo whenever a command needs it; you enter your password once.",
+        "Stops the installation when a command needs sudo.",
+        "Skips sudo, and carries on when a command fails for lack of rights.",
+        "Uses sudo for every command that usually needs it, without trying first.",
+    ];
     in-out property <bool> non-interactive;
     in-out property <int> log-index: 1;
 
@@ -80,6 +87,8 @@ export component FormWindow inherits Window {
     in property <string> first-error;
     in property <bool> can-install;
     in property <bool> browse-available;
+    // Run by the installer for the whole installation, not only for the form.
+    in property <bool> session;
 
     callback changed();
     callback user-toggled(int, bool);
@@ -191,16 +200,12 @@ export component FormWindow inherits Window {
                     Card {
                         title: "Versions";
                         subtitle: root.studio ? "Choose 'Other…' to enter any version; it is checked right away." : "'latest' is the newest release. Choose 'Other…' to enter any version, for Python also a patch release such as 3.10.12; it is checked right away.";
-                        if !root.studio: GridLayout {
-                            spacing-horizontal: 12px;
-                            spacing-vertical: 10px;
-                            Row {
-                                FieldLabel {
+                        if !root.studio: VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 24px;
+                                LabeledChoice {
                                     text: "PsychoPy";
-                                }
-
-                                ChoiceField {
-                                    label: "PsychoPy version";
                                     model: root.psychopy-model;
                                     index <=> root.psychopy-index;
                                     custom <=> root.psychopy-custom;
@@ -209,15 +214,9 @@ export component FormWindow inherits Window {
                                         root.changed();
                                     }
                                 }
-                            }
 
-                            if root.show-app-version: Row {
-                                FieldLabel {
+                                if root.show-app-version: LabeledChoice {
                                     text: "PsychoPy App";
-                                }
-
-                                ChoiceField {
-                                    label: "PsychoPy App version";
                                     model: root.app-model;
                                     index <=> root.app-index;
                                     custom <=> root.app-custom;
@@ -226,15 +225,15 @@ export component FormWindow inherits Window {
                                         root.changed();
                                     }
                                 }
+                                if !root.show-app-version: Rectangle {
+                                    horizontal-stretch: 1;
+                                }
                             }
 
-                            Row {
-                                FieldLabel {
+                            HorizontalLayout {
+                                spacing: 24px;
+                                LabeledChoice {
                                     text: "Python";
-                                }
-
-                                ChoiceField {
-                                    label: "Python version";
                                     model: root.python-model;
                                     index <=> root.python-index;
                                     custom <=> root.python-custom;
@@ -243,15 +242,9 @@ export component FormWindow inherits Window {
                                         root.changed();
                                     }
                                 }
-                            }
 
-                            Row {
-                                FieldLabel {
+                                LabeledChoice {
                                     text: "wxPython";
-                                }
-
-                                ChoiceField {
-                                    label: "wxPython version";
                                     model: root.wx-model;
                                     index <=> root.wx-index;
                                     custom <=> root.wx-custom;
@@ -264,13 +257,9 @@ export component FormWindow inherits Window {
                         }
 
                         if root.studio: HorizontalLayout {
-                            spacing: 12px;
-                            FieldLabel {
+                            spacing: 24px;
+                            LabeledChoice {
                                 text: "PsychoPy Studio";
-                            }
-
-                            ChoiceField {
-                                label: "PsychoPy Studio version";
                                 model: root.studio-model;
                                 index <=> root.studio-index;
                                 custom <=> root.studio-custom;
@@ -278,6 +267,10 @@ export component FormWindow inherits Window {
                                 changed => {
                                     root.changed();
                                 }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
                             }
                         }
 
@@ -669,58 +662,36 @@ export component FormWindow inherits Window {
                                     text: "Don't ask anything during the installation (non-interactive)";
                                     checked <=> root.non-interactive;
                                     toggled => {
+                                        // Asking can't work without questions.
+                                        if self.checked && root.sudo-index == 0 {
+                                            root.sudo-index = 1;
+                                        }
                                         root.changed();
                                     }
                                 }
 
-                                RadioOption {
-                                    text: "Ask each time";
-                                    description: "Ask before each command that needs sudo.";
-                                    checked: root.sudo-index == 0 && !root.non-interactive;
-                                    enabled: !root.non-interactive;
-                                    clicked => {
-                                        root.sudo-index = 0;
-                                        root.changed();
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    padding-top: 4px;
+                                    FieldLabel {
+                                        text: "When a command needs sudo";
                                     }
-                                }
 
-                                RadioOption {
-                                    text: "Automatically";
-                                    description: "Use sudo whenever a command needs it.";
-                                    checked: root.sudo-index == 1 || (root.non-interactive && root.sudo-index == 0);
-                                    clicked => {
-                                        root.sudo-index = 1;
-                                        root.changed();
-                                    }
-                                }
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        horizontal-stretch: 1;
+                                        ComboBox {
+                                            model: root.non-interactive ? ["Automatically (non-interactive)", "Automatically", "Stop", "Continue without", "Always"] : ["Ask each time", "Automatically", "Stop", "Continue without", "Always"];
+                                            current-index <=> root.sudo-index;
+                                            accessible-label: "Sudo mode";
+                                            selected => {
+                                                root.changed();
+                                            }
+                                        }
 
-                                RadioOption {
-                                    text: "Stop";
-                                    description: "Stop the installation when a command needs sudo.";
-                                    checked: root.sudo-index == 2;
-                                    clicked => {
-                                        root.sudo-index = 2;
-                                        root.changed();
-                                    }
-                                }
-
-                                RadioOption {
-                                    text: "Continue without";
-                                    description: "Skip sudo, and carry on when a command fails for lack of rights.";
-                                    checked: root.sudo-index == 3;
-                                    clicked => {
-                                        root.sudo-index = 3;
-                                        root.changed();
-                                    }
-                                }
-
-                                RadioOption {
-                                    text: "Always";
-                                    description: "Use sudo for every command that usually needs it, without checking first.";
-                                    checked: root.sudo-index == 4;
-                                    clicked => {
-                                        root.sudo-index = 4;
-                                        root.changed();
+                                        Hint {
+                                            text: root.sudo-descriptions[root.sudo-index];
+                                        }
                                     }
                                 }
                             }
@@ -788,21 +759,40 @@ export component FormWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 8px;
-                        preview := LineEdit {
-                            text: root.command-preview;
-                            read-only: true;
-                            font-size: 12px;
+                        // Wraps, so the options show and not just the installer's path; selectable for copying.
+                        Rectangle {
                             horizontal-stretch: 1;
-                            accessible-label: "Equivalent command line";
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            background: Theme.window;
+                            height: min(preview.preferred-height, 64px) + 12px;
+                            clip: true;
+                            preview := TextInput {
+                                x: 8px;
+                                y: 6px;
+                                width: parent.width - 16px;
+                                text: root.command-preview;
+                                read-only: true;
+                                single-line: false;
+                                wrap: char-wrap;
+                                font-size: 12px;
+                                color: Theme.text;
+                                selection-background-color: Theme.accent-soft;
+                                accessible-label: "Equivalent command line";
+                            }
                         }
 
-                        Button {
-                            text: root.copied ? "Copied" : "Copy command";
-                            clicked => {
-                                preview.select-all();
-                                preview.copy();
-                                preview.clear-selection();
-                                root.copied = true;
+                        VerticalLayout {
+                            alignment: start;
+                            Button {
+                                text: root.copied ? "Copied" : "Copy command";
+                                clicked => {
+                                    preview.select-all();
+                                    preview.copy();
+                                    preview.clear-selection();
+                                    root.copied = true;
+                                }
                             }
                         }
                     }
@@ -810,7 +800,7 @@ export component FormWindow inherits Window {
                     HorizontalLayout {
                         spacing: 10px;
                         Text {
-                            text: root.first-error != "" ? root.first-error : "The installation continues in the terminal, which may ask for your password.";
+                            text: root.first-error != "" ? root.first-error : root.session ? "Progress, questions and the password prompt then show in this window." : "The installation continues in the terminal, which may ask for your password.";
                             color: root.first-error != "" ? Theme.error : Theme.muted;
                             wrap: word-wrap;
                             vertical-alignment: center;

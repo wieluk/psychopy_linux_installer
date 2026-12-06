@@ -58,6 +58,10 @@ export component ChooseWindow inherits Window {
     in property <[string]> options;
     // 0 a row of buttons, 1 a column of buttons, 2 a filterable list
     in property <int> layout-kind;
+    // The option drawn as the default button; -1 for none.
+    in property <int> primary-index: 0;
+    // The list's Cancel button; it may stand for one of the options, such as "Cancel installation".
+    in property <string> cancel-text: "Cancel";
     in property <[StandardListViewItem]> filtered;
     in-out property <int> list-current: 0;
     callback chosen(string);
@@ -88,7 +92,7 @@ export component ChooseWindow inherits Window {
                 alignment: end;
                 for option[i] in root.options: Button {
                     text: option;
-                    primary: i == 0;
+                    primary: i == root.primary-index;
                     clicked => {
                         root.chosen(option);
                     }
@@ -99,7 +103,7 @@ export component ChooseWindow inherits Window {
                 spacing: 8px;
                 for option[i] in root.options: Button {
                     text: option;
-                    primary: i == 0;
+                    primary: i == root.primary-index;
                     clicked => {
                         root.chosen(option);
                     }
@@ -135,7 +139,7 @@ export component ChooseWindow inherits Window {
                     spacing: 10px;
                     alignment: end;
                     Button {
-                        text: "Cancel";
+                        text: root.cancel-text;
                         clicked => {
                             root.cancel();
                         }

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::location::{self, Location};
 use crate::protocol::Context;
 use crate::versions;
 
@@ -66,7 +67,15 @@ pub struct Facts {
     pub wx_prebuilt: Prebuilt,
     /// This system as the installer names it, e.g. ubuntu-24.04.
     pub os_name: String,
+    /// The installation folder as it is now; None until looked at.
+    pub location: Option<Location>,
+    /// Whether the installer runs as root, which needs no sudo.
+    pub root: bool,
 }
+
+/// Roughly what an installation takes, uv's cache included (it lives in the installation folder).
+const CLASSIC_BYTES: u64 = 3_000_000_000;
+const STUDIO_BYTES: u64 = 1_000_000_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Prebuilt {
@@ -251,6 +260,102 @@ fn version_problem(label: &str, version: &str) -> Option<String> {
 }
 
 /// Checks the form and builds the installer arguments, in the order --help lists them.
+/// Free space, whether sudo is needed for the folder, and the installations already there.
+fn location_notes(
+    place: &Location,
+    form: &Form,
+    leaf: &str,
+    root: bool,
+    note: &mut impl FnMut(Section, Level, String),
+) {
+    let others: Vec<&str> = place
+        .installs
+        .iter()
+        .map(String::as_str)
+        .filter(|name| *name != leaf)
+        .collect();
+    if !others.is_empty() {
+        note(
+            Section::Location,
+            Level::Info,
+            format!(
+                "Already installed here: {}. They stay as they are.",
+                others.join(", ")
+            ),
+        );
+    }
+
+    let needed = if form.studio {
+        STUDIO_BYTES
+    } else {
+        CLASSIC_BYTES
+    };
+    match place.free_bytes {
+        Some(free) if free < needed => note(
+            Section::Location,
+            Level::Warning,
+            format!(
+                "Only {} free in '{}'; PsychoPy{} needs about {}.",
+                location::human_size(free),
+                place.existing,
+                if form.studio { " Studio" } else { "" },
+                location::human_size(needed)
+            ),
+        ),
+        Some(free) => note(
+            Section::Location,
+            Level::Info,
+            format!(
+                "{} free in '{}'; about {} is needed.",
+                location::human_size(free),
+                place.existing,
+                location::human_size(needed)
+            ),
+        ),
+        None => {}
+    }
+
+    if place.writable || root {
+        return;
+    }
+    let sudo = if form.non_interactive && form.sudo_mode == "ask" {
+        "auto"
+    } else {
+        form.sudo_mode.as_str()
+    };
+    let folder = &place.existing;
+    match sudo {
+        "error" => note(
+            Section::Location,
+            Level::Error,
+            format!(
+                "You can't write to '{folder}', and with sudo set to 'Stop' the installation would stop there. Choose a folder of your own or another sudo setting."
+            ),
+        ),
+        "continue" => note(
+            Section::Location,
+            Level::Warning,
+            format!(
+                "You can't write to '{folder}', and with sudo set to 'Continue without' creating the installation there will fail."
+            ),
+        ),
+        "ask" => note(
+            Section::Location,
+            Level::Info,
+            format!(
+                "You can't write to '{folder}', so the installer will ask to use sudo (your password) to create the installation."
+            ),
+        ),
+        _ => note(
+            Section::Location,
+            Level::Info,
+            format!(
+                "You can't write to '{folder}', so the installer uses sudo (your password) to create the installation."
+            ),
+        ),
+    }
+}
+
 pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
     let mut notes = Vec::new();
     let mut args: Vec<String> = Vec::new();
@@ -612,6 +717,9 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
             Level::Warning,
             "This folder already exists; the installer will ask before replacing it.".into(),
         );
+    }
+    if let Some(place) = facts.location.as_ref().filter(|l| l.base == base) {
+        location_notes(place, form, &leaf, facts.root, &mut note);
     }
 
     // --- Packages ---
@@ -1005,6 +1113,55 @@ mod tests {
         f.all_users = true;
         f.wx_source = WxSource::Build;
         assert_eq!(run(&f).args, ["--build-wxpython", "--target-users=*"]);
+    }
+
+    #[test]
+    fn the_folder_says_what_it_needs() {
+        let ctx = ctx();
+        let mut f = Form::new(&ctx);
+        f.install_dir = "/opt/psychopy".into();
+        let mut facts = Facts {
+            location: Some(Location {
+                base: "/opt/psychopy".into(),
+                existing: "/opt".into(),
+                free_bytes: Some(500_000_000),
+                writable: false,
+                installs: vec!["PsychoPy-2025.1.1-Python3.10".into()],
+            }),
+            ..Facts::default()
+        };
+        let texts = |facts: &Facts, f: &Form| -> Vec<(Level, String)> {
+            review(f, facts, &ctx, Path::new("/"))
+                .notes
+                .into_iter()
+                .filter(|n| n.section == Section::Location)
+                .map(|n| (n.level, n.text))
+                .collect()
+        };
+        let notes = texts(&facts, &f);
+        assert!(
+            notes
+                .iter()
+                .any(|(l, t)| *l == Level::Info && t.contains("PsychoPy-2025.1.1-Python3.10"))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|(l, t)| *l == Level::Warning && t.starts_with("Only 500 MB free"))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|(l, t)| *l == Level::Info && t.contains("ask to use sudo"))
+        );
+
+        f.sudo_mode = "error".into();
+        assert!(texts(&facts, &f).iter().any(|(l, _)| *l == Level::Error));
+        facts.root = true;
+        assert!(!texts(&facts, &f).iter().any(|(_, t)| t.contains("sudo")));
+        // Facts about another folder don't count.
+        f.install_dir = "/srv".into();
+        assert!(texts(&facts, &f).is_empty());
     }
 
     #[test]
