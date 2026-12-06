@@ -228,6 +228,16 @@ fn classify(line: &str) -> Option<LogLine> {
     })
 }
 
+/// The log lines as plain text, one per line, for the clipboard.
+fn log_text(lines: impl Iterator<Item = LogLine>) -> String {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&line.text);
+        text.push('\n');
+    }
+    text
+}
+
 /// A message without its time, for the activity line and the result.
 fn message_text(line: &LogLine) -> String {
     let text = line
@@ -875,6 +885,19 @@ fn connect_callbacks(ui: &FormWindow) {
             Some(None) => answer_question(&ui, None),
         }
     });
+    on!(on_prepare_copy, |ui| {
+        let session = ui.global::<Session>();
+        let text = with_state(|st| {
+            let lines = if session.get_show_output() {
+                &st.output
+            } else {
+                &st.messages
+            };
+            log_text(lines.iter())
+        })
+        .unwrap_or_default();
+        session.set_copy_text(text.into());
+    });
     on!(on_stop, |ui| ask_to_stop(&ui));
     on!(on_close, |_ui| {
         let _ = slint::quit_event_loop();
@@ -1190,6 +1213,15 @@ mod tests {
         assert_eq!(classify("2026-12-06 10:00:09 - Done.").unwrap().kind, 1);
         assert_eq!(classify("Reading package lists...").unwrap().kind, 0);
         assert!(classify("   ").is_none());
+    }
+
+    #[test]
+    fn copied_logs_are_plain_lines() {
+        let lines = ["2026-12-06 10:00:09 - INFO: One", "output"]
+            .iter()
+            .filter_map(|l| classify(l))
+            .collect::<Vec<_>>();
+        assert_eq!(log_text(lines.into_iter()), "10:00:09  One\noutput\n");
     }
 
     #[test]

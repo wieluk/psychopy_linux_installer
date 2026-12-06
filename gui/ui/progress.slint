@@ -27,6 +27,9 @@ export global Session {
     in property <[LogLine]> output;
     in-out property <bool> show-output;
     in property <string> log-path;
+    // What the Copy button copies; filled by prepare-copy() just before.
+    in property <string> copy-text;
+    callback prepare-copy();
     in property <bool> can-open-log;
     // 0 running, 1 succeeded, 2 failed, 3 cancelled, 4 stopping
     in property <int> state;
@@ -128,17 +131,23 @@ component LogList inherits ListView {
         padding-right: 12px;
         padding-top: 1px;
         padding-bottom: 1px;
-        Text {
+        // Selectable, so part of a line can be copied with Ctrl+C; the Copy button takes the whole log.
+        TextInput {
             text: line.text;
+            read-only: true;
+            single-line: false;
             wrap: word-wrap;
             font-size: 12px;
             color: line.kind == 5 ? Theme.error : line.kind == 4 ? Theme.warning : line.kind == 3 ? Theme.info : line.kind == 0 ? Theme.muted : Theme.text;
+            selection-background-color: Theme.accent-soft;
+            selection-foreground-color: Theme.text;
         }
     }
 }
 
 export component ProgressPage inherits VerticalLayout {
     in property <string> target-path;
+    property <bool> log-copied;
 
     HorizontalLayout {
         vertical-stretch: 1;
@@ -302,6 +311,37 @@ export component ProgressPage inherits VerticalLayout {
                         CheckBox {
                             text: "Command output";
                             checked <=> Session.show-output;
+                        }
+
+                        // Copies what the log shows; the text goes through a hidden field, as Slint copies only from those.
+                        copy-field := TextInput {
+                            width: 0px;
+                            height: 0px;
+                            opacity: 0;
+                            read-only: true;
+                            single-line: false;
+                            text: Session.copy-text;
+                            accessible-role: none;
+                        }
+
+                        Button {
+                            text: root.log-copied ? "Copied" : "Copy";
+                            accessible-label: "Copy the log";
+                            clicked => {
+                                Session.prepare-copy();
+                                copy-field.select-all();
+                                copy-field.copy();
+                                copy-field.clear-selection();
+                                root.log-copied = true;
+                            }
+                        }
+
+                        Timer {
+                            interval: 2s;
+                            running: root.log-copied;
+                            triggered => {
+                                root.log-copied = false;
+                            }
                         }
                     }
 
