@@ -1,6 +1,6 @@
 name: reusable build workflow
 
-# Builds one wxPython wheel per system for the installer's default Python version and attaches it to the release.
+# Builds one wxPython wheel per system for the installer's default Python version, attaches it to the release and lists it on GitHub Pages.
 # Every release builds all of them fresh in clean Docker images; the release tests then install them on GitHub's full Ubuntu VMs.
 # Other Python versions and systems not listed here build wxPython from source during the install (see "Prebuilt wheels" in the README).
 
@@ -73,3 +73,29 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash .github/scripts/build_release_wheel.sh "${{ matrix.os_tag }}"
+
+  # Lists every release's wheels on GitHub Pages, one page per release and system, for the installer and 'uv pip install --find-links'.
+  pages:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Write the wheel pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/scripts/wheel_pages.sh site
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - id: deploy
+        uses: actions/deploy-pages@v5

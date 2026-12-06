@@ -56,6 +56,9 @@ STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
 # Compiled packages PsychoPy depends on. Their newest release can lack a wheel for an older Python or glibc, so uv takes the newest release that has one instead of compiling.
 PREFER_WHEEL_PACKAGES="cryptography,dukpy,ffpyplayer,gevent,greenlet,h5py,matplotlib,msgpack,numpy,opencv-python,pandas,pillow,pocketsphinx,psutil,psychtoolbox,pyqt5,pyqt6,pyyaml,pyzmq,scipy,tables,ujson,zope-interface"
 
+# One page per release and system that lists the release's wheel for it, for 'uv pip install --find-links'.
+WHEEL_PAGES_URL="https://wieluk.github.io/psychopy_linux_installer/wheels"
+
 # Git dependencies pinned to a commit, so later pushes to these repositories can't change what gets installed.
 CODE_TRANSLATOR_URL="git+https://gitlab.com/peircej/metapensiero.pj.git@4bdd1c0bfad67bc820b38faf3b22dacb87fc2a45"
 PYPI_SEARCH_URL="git+https://github.com/wieluk/pypi-search@d77a58ee219b042fb4dc53c8912f3742aa6b31bd"
@@ -1826,50 +1829,18 @@ github_wheel_os_tags() {
     esac
 }
 
-# Name of the wxPython wheel for an OS tag in this installer's GitHub release; the release workflow builds and names them with this function.
-release_wheel_name() {
-    local abi
-    abi=$(python_abi "${PYTHON_VERSION}")
-    echo "wxPython-${WXPYTHON_VERSION}-${abi}-${abi}-${PROCESSOR_STRUCTURE}-${1}.whl"
+# The page that lists a system's release wheel, e.g. ubuntu-24 -> .../wheels/v3.3.0/ubuntu24/; the wheel's build tag is the same name after a 1.
+wheel_page_name() {
+    local name="${1,,}"
+    echo "${name//[^a-z0-9]/}"
 }
 
-# Attempts to install wxPython from a GitHub released wheel.
+# Installs wxPython from the wheel this installer's release has for this system or the one it is based on; uv checks it against the sha256 on the page.
 install_wxpython_from_github() {
-    local wheel_name download_url download_path renamed_wheel os_tag
-
+    local os_tag
     for os_tag in $(github_wheel_os_tags); do
-        wheel_name=$(release_wheel_name "${os_tag}")
-        download_url="https://github.com/wieluk/psychopy_linux_installer/releases/download/v${SCRIPT_VERSION}/${wheel_name}"
-
-        if ! curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${download_url}" >/dev/null; then
-            log log_message "INFO: No matching wxPython wheel at '${download_url}'."
-            continue
-        fi
-
-        log_message "INFO: Downloading '${wheel_name}' from GitHub releases ..."
-        [ "${os_tag}" != "${OS_VERSION}" ] && log_message "NOTE: Using the wheel built for '${os_tag}', the distribution this system is based on."
-
-        download_path="${WORK_DIR}/${wheel_name}"
-        if ! log curl "${CURL_DOWNLOAD_OPTS[@]}" -L -o "${download_path}" "${download_url}"; then
-            log_message "WARNING: Downloading '${wheel_name}' failed."
-            continue
-        fi
-        if ! verify_github_asset "${download_path}" wieluk/psychopy_linux_installer "v${SCRIPT_VERSION}" "${wheel_name}"; then
-            rm -f "${download_path}"
-            continue
-        fi
-
-        # pip needs a valid wheel filename, and the working directory may be read only.
-        renamed_wheel="${WORK_DIR}/${wheel_name%-"${os_tag}".whl}.whl"
-        mv "${download_path}" "${renamed_wheel}"
-        if log "${UV_INSTALL_DIR}/uv" pip install "${renamed_wheel}" && wxpython_loads; then
-            log_message "INFO: Successfully installed wxPython '${WXPYTHON_VERSION}' from the GitHub release."
-            return 0
-        fi
-        log_message "WARNING: Installing wxPython from '${renamed_wheel}' failed."
-        rm -f "${renamed_wheel}"
+        install_wxpython_wheel "the release wheel for '${os_tag}'" --find-links "${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/$(wheel_page_name "${os_tag}")/" && return 0
     done
-    log log_message "INFO: No usable wxPython '${WXPYTHON_VERSION}' wheel in the GitHub release."
     return 1
 }
 

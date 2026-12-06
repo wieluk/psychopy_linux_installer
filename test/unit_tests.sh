@@ -1184,8 +1184,14 @@ assert_eq "Python 3.9 defaults to the legacy wxPython" "${WXPYTHON_LEGACY_VERSIO
 assert_eq "Python 3.10 defaults to the current wxPython" "${DEFAULT_OPTS[WXPYTHON_VERSION]}" "$(default_wxpython_version 3.10)"
 assert_false "Python 3.10 is not legacy (3.1 prefix must not match)" -- is_legacy_python 3.10
 assert_eq "option_flag turns an option name into its flag" "--remove-psychopy-settings" "$(option_flag REMOVE_PSYCHOPY_SETTINGS)"
-assert_eq "release wheels are named the way the release workflow uploads them" "wxPython-4.2.1-cp39-cp39-linux_x86_64-arch.whl" \
-    "$(PYTHON_VERSION=3.9 WXPYTHON_VERSION=4.2.1 PROCESSOR_STRUCTURE=linux_x86_64; release_wheel_name arch)"
+assert_eq "a system's wheel page drops dashes and dots" "opensuseleap16" "$(wheel_page_name opensuse-leap-16)"
+assert_eq "the el-9 wheel page" "el9" "$(wheel_page_name el-9)"
+# shellcheck disable=SC2034  # read by the sourced install_wxpython_from_github
+assert_eq "the release step tries the page of this system, then of the one it is based on" \
+    "${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/linuxmint22/ ${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/ubuntu24/" \
+    "$(OS_VERSION=linuxmint-22 OS_ID=linuxmint OS_ID_LIKE="ubuntu debian" OS_UBUNTU_BASE=24.04 OS_DEBIAN_BASE=""
+        install_wxpython_wheel() { printf '%s ' "$3"; return 1; }
+        install_wxpython_from_github | xargs)"
 assert_eq "package_command builds the apt-get install command" "apt-get install -y -qq --no-remove --no-install-recommends" \
     "$(PKG_MANAGER=apt-get; package_command cmd install; echo "${cmd[*]}")"
 assert_false "package_command refuses an unknown package manager" -- bash -c "source '${INSTALLER}'; PKG_MANAGER=none; package_command cmd remove"

@@ -58,6 +58,11 @@ jobs:
   build-binaries:
     name: Build Binaries
     needs: create-pre-release
+    # Uploading wheels needs contents, publishing the wheel pages needs pages and id-token.
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
     uses: ./.github/workflows/reusable_build.yaml
 
   # 4. The installer with those wheels, on every system.
