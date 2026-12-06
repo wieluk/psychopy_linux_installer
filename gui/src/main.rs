@@ -1,12 +1,21 @@
-//! Graphical front end of psychopy_linux_installer.
+//! The window of psychopy_linux_installer, which downloads, runs and deletes this binary; it installs nothing
+//! itself. `session` is the window for a whole installation, `send` how the installer talks to it.
 //!
-//! The installer downloads this binary, runs it and deletes it again. It never installs anything itself:
-//! `session` is the installer's window for a whole installation (the form, then the steps, the log, the
-//! questions and the result), and `send` is how the installer talks to it (see session.rs).
-//!
-//! Exit codes: 0 done, 2 no window could be opened (or, for `send`, no window answered), 3 wrong usage;
-//! `send` also exits 1 when the user cancelled.
+//! Exit codes: 0 done, 1 cancelled (`send`), 2 no window (or none answered), 3 wrong usage.
 
+/// A callback that runs `body` with the window while it exists.
+macro_rules! with_ui {
+    ($ui:expr, |$w:ident $(, $arg:pat_param)*| $body:expr) => {{
+        let weak = slint::ComponentHandle::as_weak($ui);
+        move |$($arg),*| {
+            if let Some($w) = weak.upgrade() {
+                $body
+            }
+        }
+    }};
+}
+
+mod desktop;
 mod dialog;
 mod fetch;
 mod form;
@@ -14,8 +23,8 @@ mod location;
 mod model;
 mod protocol;
 mod session;
-mod snapshot;
 mod versions;
+mod wheel;
 
 slint::include_modules!();
 
@@ -24,30 +33,29 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
-use protocol::{Context, PROTOCOL};
+use protocol::Context;
 
 const EXIT_NO_UI: u8 = 2;
 const EXIT_USAGE: u8 = 3;
-/// Set by the installer when it has no terminal: sudo then runs this binary as its askpass helper (with the
-/// prompt as the only argument), which prints the password last typed into the window at this socket.
+/// Set when sudo runs this binary as its askpass helper: it prints the password last typed into the window.
 const ASKPASS_ENV: &str = "PSYCHOPY_INSTALLER_GUI_ASKPASS";
-/// Set on the re-run that skips Wayland, so it is tried only once.
+/// Marks the one re-run without Wayland.
 const X11_RETRY_ENV: &str = "PSYCHOPY_INSTALLER_GUI_X11_RETRY";
 
 const USAGE: &str = "\
 Usage:
   psychopy_linux_installer_gui session --socket=PATH [--installer-pid=PID] < KEY=VALUE pairs, NUL-separated
-  psychopy_linux_installer_gui session --smoke-test=FILE.png < KEY=VALUE pairs
+  psychopy_linux_installer_gui session --smoke-test < KEY=VALUE pairs
   psychopy_linux_installer_gui send --socket=PATH -- REQUEST [ARG...]
-  psychopy_linux_installer_gui --protocol | --version | --help
+  psychopy_linux_installer_gui --version | --help
 
---smoke-test shows the window, saves a screenshot and exits; 'preview=...' in the input picks what it shows.
+--smoke-test shows the window for a moment and exits; 'preview=...' in the input picks what it shows.
 Meant to be run by psychopy_linux_installer, not by hand.";
 
 struct Request {
     mode: String,
     options: Vec<String>,
-    smoke: Option<PathBuf>,
+    smoke: bool,
     socket: Option<PathBuf>,
     installer_pid: Option<i32>,
 }
@@ -56,12 +64,16 @@ fn parse_request(args: &[String]) -> Result<Request, String> {
     let mut request = Request {
         mode: args.first().cloned().unwrap_or_default(),
         options: Vec::new(),
-        smoke: None,
+        smoke: false,
         socket: None,
         installer_pid: None,
     };
     let mut rest = args.iter().skip(1);
     while let Some(arg) = rest.next() {
+        if arg == "--smoke-test" {
+            request.smoke = true;
+            continue;
+        }
         if arg == "--" {
             request.options.extend(rest.by_ref().cloned());
             break;
@@ -70,7 +82,6 @@ fn parse_request(args: &[String]) -> Result<Request, String> {
             .split_once('=')
             .ok_or_else(|| format!("unexpected argument '{arg}'"))?;
         match key {
-            "--smoke-test" => request.smoke = Some(PathBuf::from(value)),
             "--socket" => request.socket = Some(PathBuf::from(value)),
             "--installer-pid" => {
                 request.installer_pid = Some(
@@ -83,8 +94,8 @@ fn parse_request(args: &[String]) -> Result<Request, String> {
         }
     }
     match request.mode.as_str() {
-        "session" if request.socket.is_none() && request.smoke.is_none() => {
-            Err("session needs --socket=PATH (or --smoke-test=FILE.png)".into())
+        "session" if request.socket.is_none() && !request.smoke => {
+            Err("session needs --socket=PATH (or --smoke-test)".into())
         }
         "send" if request.socket.is_none() => Err("send needs --socket=PATH".into()),
         "send" if request.options.is_empty() => Err("send needs a request after --".into()),
@@ -93,15 +104,19 @@ fn parse_request(args: &[String]) -> Result<Request, String> {
     }
 }
 
-/// Software rendering through winit: needs no GPU, OpenGL or Mesa, only the display server.
+/// Software rendering needs no GPU or OpenGL; the app ID (WM_CLASS on X11) gives docks the name and icon.
 fn select_backend() -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
+        .with_winit_window_attributes_hook(|attributes| {
+            use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
+            attributes.with_name(desktop::APP_ID, desktop::APP_ID)
+        })
         .select()
 }
 
-/// A Wayland session that refuses the connection (an old compositor, a sandbox) usually still runs XWayland.
+/// A Wayland compositor that refuses the window usually still runs XWayland.
 fn retry_on_x11(input: &[u8]) -> Option<ExitCode> {
     if env::var_os("WAYLAND_DISPLAY").is_none()
         || env::var_os("DISPLAY").is_none()
@@ -132,16 +147,7 @@ fn retry_on_x11(input: &[u8]) -> Option<ExitCode> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if let Some(socket) = env::var_os(ASKPASS_ENV)
-        && !matches!(args.first().map(String::as_str), Some("send" | "session"))
-    {
-        return session::send(&PathBuf::from(socket), &["askpass".to_string()]);
-    }
     match args.first().map(String::as_str) {
-        Some("--protocol") => {
-            println!("{PROTOCOL}");
-            return ExitCode::SUCCESS;
-        }
         Some("--version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -149,6 +155,11 @@ fn main() -> ExitCode {
         Some("--help" | "-h") => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
+        }
+        Some("send" | "session") => {}
+        // sudo passes its prompt as the only argument.
+        _ if let Some(socket) = env::var_os(ASKPASS_ENV) => {
+            return session::send(&PathBuf::from(socket), &["askpass".to_string()]);
         }
         _ => {}
     }
@@ -164,16 +175,16 @@ fn main() -> ExitCode {
         }
     };
 
-    // Its own session, so Ctrl-C in the installer's terminal, or stopping the installation, leaves the window open.
-    // The X11 retry stays in its parent's, so the installer ends both by signalling that process group.
+    // Its own session, so Ctrl-C in the installer's terminal leaves the window open; the X11 retry stays in
+    // its parent's, so signalling that group ends both.
     if env::var_os(X11_RETRY_ENV).is_none() {
-        // SAFETY: setsid has no preconditions; failing (already a group leader) changes nothing.
+        // SAFETY: setsid has no preconditions.
         unsafe {
             libc::setsid();
         }
     }
 
-    // Read before any window exists, so a retry on X11 can hand the same input on.
+    // Read first, so a retry on X11 gets the same input.
     let input = match protocol::read_stdin() {
         Ok(input) => input,
         Err(e) => {
@@ -222,7 +233,7 @@ mod tests {
         assert_eq!(r.options, ["choose", "--no", "x=y"]);
         let r = parse_request(&strings(&["session", "--socket=/s", "--installer-pid=42"])).unwrap();
         assert_eq!(r.installer_pid, Some(42));
-        assert!(parse_request(&strings(&["session", "--smoke-test=a.png"])).is_ok());
+        assert!(parse_request(&strings(&["session", "--smoke-test"])).is_ok());
         assert!(parse_request(&strings(&["session"])).is_err());
         assert!(parse_request(&strings(&["send", "--socket=/s"])).is_err());
         assert!(parse_request(&strings(&["form"])).is_err());

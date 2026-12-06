@@ -1,13 +1,11 @@
 #!/bin/bash
-# Opens every window of the --gui binary on a virtual display and saves screenshots, on the distribution it runs on.
+# Opens every view of the --gui binary on a virtual display, on the distribution it runs on.
 #
-# Usage: gui_smoke.sh BINARY.gz SCREENSHOT_DIR
+# Usage: gui_smoke.sh BINARY.gz
 #   Installs only Xvfb and the X client libraries every desktop has; the binary itself must need nothing else.
 set -euo pipefail
 gz="$(realpath "${1:?gzipped GUI binary}")"
-shots="$(realpath -m "${2:?screenshot directory}")"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-mkdir -p "${shots}"
 
 if command -v apt-get >/dev/null 2>&1; then
     apt-get update -qq
@@ -26,7 +24,7 @@ chmod 700 "${bin}"
 
 # Without a display the GUI must say so with exit code 2, which the installer reports instead of hanging.
 status=0
-env -u DISPLAY -u WAYLAND_DISPLAY "${bin}" session --smoke-test="${shots}/none.png" </dev/null 2>/dev/null || status=$?
+env -u DISPLAY -u WAYLAND_DISPLAY "${bin}" session --smoke-test </dev/null 2>/dev/null || status=$?
 [ "${status}" -eq 2 ] || { echo "ERROR: without a display the GUI exited with ${status}, not 2." >&2; exit 1; }
 
 Xvfb :99 -screen 0 1280x2000x24 -nolisten tcp >/dev/null 2>&1 &
@@ -51,24 +49,29 @@ form_input() {
     )
 }
 
-shot() {
+# A view that can't be drawn crashes the window.
+view() {
     local name="${1}"
     shift
-    form_input "$@" | "${bin}" session --smoke-test="${shots}/${name}.png"
+    form_input "$@" | "${bin}" session --smoke-test || { echo "ERROR: the window crashed showing '${name}'." >&2; exit 1; }
 }
-shot form
-shot form-advanced-dark "preview=advanced,dark,tall"
-shot form-studio "default.STUDIO=true"
-shot progress "preview=progress"
-shot success "preview=success"
-shot password-dark "preview=progress,password,dark"
-shot choose "preview=progress,choose"
-shot choose-list "preview=progress,list"
-shot entry "preview=progress,entry"
+view form
+view form-advanced-dark "preview=advanced,dark,tall"
+view form-studio "default.STUDIO=true"
+view progress "preview=progress"
+view progress-output-dark "preview=progress,output,dark"
+view success "preview=success"
+view password-dark "preview=progress,password,dark"
+view choose "preview=progress,choose"
+view choose-tiles "preview=progress,tiles"
+view choose-list "preview=progress,list"
+view entry "preview=progress,entry"
+view wheel "preview=progress,wheel"
+view wheel-dark "preview=progress,wheel,dark"
 
-# The installation window answers the installer over its socket until the screenshot ends it.
+# The installation window answers the installer over its socket until the smoke test ends it.
 sock_dir="$(mktemp -d)"
-form_input | "${bin}" session --socket="${sock_dir}/socket" --installer-pid=$$ --smoke-test="${shots}/session.png" &
+form_input | "${bin}" session --socket="${sock_dir}/socket" --installer-pid=$$ --smoke-test &
 session_pid=$!
 for _ in $(seq 1 50); do
     [ -e "${sock_dir}/socket" ] && break
@@ -87,7 +90,4 @@ status=0
 send ping 2>/dev/null || status=$?
 [ "${status}" -eq 2 ] || { echo "ERROR: with the window gone, send gave ${status}, not 2." >&2; exit 1; }
 rm -rf "${sock_dir}"
-for shot in form form-advanced-dark form-studio progress success password-dark session choose choose-list entry; do
-    [ -s "${shots}/${shot}.png" ] || { echo "ERROR: no screenshot of '${shot}'." >&2; exit 1; }
-done
-echo "All GUI windows opened; screenshots in ${shots}."
+echo "All GUI views opened."

@@ -98,6 +98,8 @@ jobs:
           elif command -v pacman > /dev/null; then
             pacman -Sy --noconfirm git tar ca-certificates
           elif command -v zypper > /dev/null; then
+            # The image can be newer than its repository, whose -devel packages then can't install; real systems match it.
+            zypper --non-interactive dup --replacefiles
             zypper --non-interactive install git tar ca-certificates
           else
             echo "Unsupported package manager"

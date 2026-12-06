@@ -3396,7 +3396,6 @@ version = "0.1.0"
 dependencies = [
  "fontique",
  "libc",
- "png",
  "rfd",
  "rustls",
  "rustls-native-certs",
@@ -4018,6 +4017,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",

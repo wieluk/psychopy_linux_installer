@@ -1,5 +1,4 @@
-//! What the installation folder looks like before anything is installed: free space, whether this user
-//! can write there (or the installer needs sudo), and which installations it already holds.
+//! The installation folder beforehand: free space, whether sudo is needed, and installations already there.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -7,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Location {
-    /// The folder the facts are about.
     pub base: String,
     /// The nearest folder of `base` that exists; the installer creates the rest.
     pub existing: String,
@@ -20,7 +18,7 @@ pub struct Location {
 }
 
 /// The nearest folder of `path` that exists.
-fn existing_ancestor(path: &Path) -> PathBuf {
+pub fn existing_ancestor(path: &Path) -> PathBuf {
     let mut candidate = path.to_path_buf();
     while !candidate.is_dir() {
         if !candidate.pop() {

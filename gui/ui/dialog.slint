@@ -1,21 +1,67 @@
-// The questions the installer asks while it runs, shown over the installation window: pick one option,
-// or enter a text or a password.
+// The installer's questions while it runs: options, a text or password, or where wxPython comes from.
 
-import { Button, LineEdit, ScrollView, StandardListView } from "std-widgets.slint";
-import { Theme } from "common.slint";
+import { Button, LineEdit, ListView, ScrollView, Spinner, StandardListView } from "std-widgets.slint";
+import { KeyClick, PathField, RadioMark, RadioOption, Theme } from "common.slint";
+
+// "Use sudo (this and future 'apt' commands)" shows as the title "Use sudo" and its detail.
+export struct ChoiceItem {
+    value: string,
+    title: string,
+    detail: string,
+}
+
+// An extras.wxpython.org folder in the wxPython question.
+export struct WheelFolder {
+    name: string,
+    // 0 checking, 1 has a matching wheel, 2 has none, 3 couldn't be checked
+    state: int,
+    suggested: bool,
+}
+
+// 0 a question, 1 a warning, 2 a password, 3 a package; marks from the bundled font, pictures drawn.
+component DialogIcon inherits Rectangle {
+    in property <int> kind;
+    property <color> tone: kind == 1 ? Theme.warning : Theme.info;
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    background: kind == 1 ? (Theme.dark ? #fce10024 : #8a530018) : Theme.accent-soft;
+    accessible-role: none;
+
+    if root.kind <= 1: Text {
+        text: root.kind == 1 ? "!" : "?";
+        color: root.tone;
+        font-size: 22px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.kind >= 2: Path {
+        width: 22px;
+        height: 22px;
+        viewbox-width: 22;
+        viewbox-height: 22;
+        stroke: root.tone;
+        stroke-width: 2px;
+        commands: root.kind == 2 ? "M 6 10 L 16 10 L 16 18 L 6 18 Z M 8 10 L 8 7 A 3 3 0 0 1 14 7 L 14 10 M 11 13 L 11 15"
+            : "M 11 3 L 18 7 L 18 15 L 11 19 L 4 15 L 4 7 Z M 4 7 L 11 11 L 18 7 M 11 11 L 11 19";
+    }
+}
 
 component Message inherits VerticalLayout {
     in property <string> heading;
     in property <string> message;
-    spacing: 10px;
+    in property <int> icon;
+    spacing: 12px;
 
     HorizontalLayout {
-        spacing: 12px;
-        Image {
-            source: @image-url("images/psychopy.png");
-            width: 32px;
-            height: 32px;
-            accessible-role: none;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: start;
+            DialogIcon {
+                kind: root.icon;
+            }
         }
 
         Text {
@@ -26,10 +72,11 @@ component Message inherits VerticalLayout {
             vertical-alignment: center;
             wrap: word-wrap;
             horizontal-stretch: 1;
+            accessible-role: text;
         }
     }
 
-    // Long messages, such as release notes, scroll instead of growing the window off screen.
+    // Long messages, such as release notes, scroll.
     if root.message != "": sv := ScrollView {
         min-height: min(body.preferred-height, 80px);
         preferred-height: min(body.preferred-height, 420px);
@@ -40,8 +87,79 @@ component Message inherits VerticalLayout {
             width: sv.visible-width - 12px;
             text: root.message;
             wrap: word-wrap;
-            color: Theme.text;
+            color: Theme.muted;
             accessible-role: text;
+        }
+    }
+}
+
+// An option as a full-width tile; a click answers at once.
+component ChoiceTile inherits Rectangle {
+    in property <ChoiceItem> item;
+    in property <bool> primary;
+    callback clicked();
+    min-height: 48px;
+    border-radius: 8px;
+    border-width: root.primary || focus.has-focus ? 2px : 1px;
+    border-color: root.primary ? Theme.accent : focus.has-focus ? Theme.muted : Theme.card-border;
+    background: touch.pressed ? Theme.accent-soft : touch.has-hover ? Theme.hover : Theme.card;
+    accessible-role: button;
+    accessible-label: root.item.title;
+    accessible-description: root.item.detail;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    animate background { duration: 100ms; }
+
+    focus := KeyClick {
+        activated => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.title;
+                color: Theme.text;
+                font-weight: root.primary ? 600 : 400;
+                wrap: word-wrap;
+            }
+
+            if root.item.detail != "": Text {
+                text: root.item.detail;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 8px;
+                height: 12px;
+                viewbox-width: 8;
+                viewbox-height: 12;
+                commands: "M 2 1 L 7 6 L 2 11";
+                stroke: touch.has-hover ? Theme.text : Theme.muted;
+                stroke-width: 1.5px;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
         }
     }
 }
@@ -49,46 +167,79 @@ component Message inherits VerticalLayout {
 export component ChoosePanel inherits VerticalLayout {
     in property <string> heading;
     in property <string> message;
-    in property <[string]> options;
-    // 0 a row of buttons, 1 a column of buttons, 2 a filterable list
+    in property <int> icon;
+    in property <[ChoiceItem]> items;
+    // 0 a row of buttons, 1 a column of tiles, 2 a filterable list
     in property <int> layout-kind;
-    // The option drawn as the default button; -1 for none.
+    // The option drawn as the default; -1 for none.
     in property <int> primary-index: 0;
-    // The list's Cancel button; it may stand for one of the options, such as "Cancel installation".
-    in property <string> cancel-text: "Cancel";
+    // Such as "Cancel installation", as its own button; empty for none.
+    in property <string> cancel-text;
     in property <[StandardListViewItem]> filtered;
     in-out property <int> list-current: 0;
     callback chosen(string);
     callback chosen-filtered(int);
     callback filter(string);
     callback cancel();
-    padding: 22px;
-    spacing: 16px;
+    padding: 24px;
+    spacing: 18px;
+
+    public function key(event: KeyEvent) -> EventResult {
+        if event.text == Key.Escape && (root.cancel-text != "" || root.layout-kind == 2) {
+            root.cancel();
+            return accept;
+        }
+        if event.text == Key.Return && root.layout-kind != 2 && root.primary-index >= 0 && root.primary-index < root.items.length {
+            root.chosen(root.items[root.primary-index].value);
+            return accept;
+        }
+        reject
+    }
 
     Message {
         heading: root.heading;
         message: root.message;
+        icon: root.icon;
     }
 
     if root.layout-kind == 0: HorizontalLayout {
         spacing: 10px;
-        alignment: end;
-        for option[i] in root.options: Button {
-            text: option;
+        if root.cancel-text != "": Button {
+            text: root.cancel-text;
+            clicked => {
+                root.cancel();
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        for item[i] in root.items: Button {
+            text: item.title;
             primary: i == root.primary-index;
             clicked => {
-                root.chosen(option);
+                root.chosen(item.value);
             }
         }
     }
 
     if root.layout-kind == 1: VerticalLayout {
         spacing: 8px;
-        for option[i] in root.options: Button {
-            text: option;
+        for item[i] in root.items: ChoiceTile {
+            item: item;
             primary: i == root.primary-index;
             clicked => {
-                root.chosen(option);
+                root.chosen(item.value);
+            }
+        }
+        if root.cancel-text != "": HorizontalLayout {
+            padding-top: 6px;
+            alignment: end;
+            Button {
+                text: root.cancel-text;
+                clicked => {
+                    root.cancel();
+                }
             }
         }
     }
@@ -122,7 +273,7 @@ export component ChoosePanel inherits VerticalLayout {
             spacing: 10px;
             alignment: end;
             Button {
-                text: root.cancel-text;
+                text: root.cancel-text != "" ? root.cancel-text : "Cancel";
                 clicked => {
                     root.cancel();
                 }
@@ -143,6 +294,7 @@ export component ChoosePanel inherits VerticalLayout {
 export component EntryPanel inherits VerticalLayout {
     in property <string> heading;
     in property <string> message;
+    in property <int> icon;
     in-out property <string> value;
     in property <bool> password;
     // Shown under the field, e.g. after a wrong password.
@@ -150,16 +302,25 @@ export component EntryPanel inherits VerticalLayout {
     in property <string> ok-text: "OK";
     callback submit(string);
     callback cancel();
-    padding: 22px;
-    spacing: 16px;
+    padding: 24px;
+    spacing: 18px;
 
     public function focus-input() {
         input.focus();
     }
 
+    public function key(event: KeyEvent) -> EventResult {
+        if event.text == Key.Escape {
+            root.cancel();
+            return accept;
+        }
+        reject
+    }
+
     Message {
         heading: root.heading;
         message: root.message;
+        icon: root.icon;
     }
 
     VerticalLayout {
@@ -167,6 +328,7 @@ export component EntryPanel inherits VerticalLayout {
         input := LineEdit {
             text <=> root.value;
             input-type: root.password ? InputType.password : InputType.text;
+            placeholder-text: root.password ? "Password" : "";
             accessible-label: root.heading;
             accepted(text) => {
                 root.submit(text);
@@ -193,8 +355,300 @@ export component EntryPanel inherits VerticalLayout {
         Button {
             text: root.ok-text;
             primary: true;
+            enabled: root.password || root.value != "";
             clicked => {
                 root.submit(root.value);
+            }
+        }
+    }
+}
+
+component CheckLine inherits HorizontalLayout {
+    // 0 nothing to check, 1 checking, 2 has a matching wheel, 3 has none, 4 couldn't be read
+    in property <int> state;
+    in property <string> found-text;
+    spacing: 6px;
+    accessible-role: text;
+    accessible-label: label.text;
+
+    if root.state == 1: Spinner {
+        width: 14px;
+        height: 14px;
+        indeterminate: true;
+    }
+    if root.state >= 2: Text {
+        text: root.state == 2 ? "✓" : root.state == 3 ? "✕" : "?";
+        color: root.state == 2 ? Theme.success : root.state == 3 ? Theme.error : Theme.warning;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    label := Text {
+        text: root.state == 0 ? "" : root.state == 1 ? "Checking…" : root.state == 2 ? root.found-text : root.state == 3 ? "No matching wheel here." : "Can't be read; check the address.";
+        color: root.state == 3 ? Theme.error : Theme.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+}
+
+component FolderRow inherits Rectangle {
+    in property <WheelFolder> folder;
+    in property <bool> selected;
+    callback clicked();
+    height: 34px;
+    border-radius: 6px;
+    background: root.selected ? Theme.accent-soft : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: radio-button;
+    accessible-checked: root.selected;
+    accessible-label: root.folder.name;
+    accessible-description: status.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            RadioMark {
+                checked: root.selected;
+            }
+        }
+
+        Text {
+            text: root.folder.name;
+            color: root.folder.state == 2 ? Theme.muted : Theme.text;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+        }
+
+        if root.folder.suggested: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                border-radius: 9px;
+                background: Theme.accent-soft;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: "Suggested";
+                        font-size: 11px;
+                        color: Theme.info;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        if root.folder.state == 0: VerticalLayout {
+            alignment: center;
+            Spinner {
+                width: 14px;
+                height: 14px;
+                indeterminate: true;
+            }
+        }
+        status := Text {
+            text: root.folder.state == 0 ? "checking" : root.folder.state == 1 ? "✓ has a wheel" : root.folder.state == 2 ? "no wheel" : "not checked";
+            color: root.folder.state == 1 ? Theme.success : Theme.muted;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Where wxPython comes from once none of the automatic sources has it.
+export component WheelPanel inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> message;
+    // e.g. "wxPython 4.3.2 for Python 3.10"
+    in property <string> wanted;
+    in property <string> extras-url;
+    in property <[WheelFolder]> folders;
+    // 0 loading, 1 loaded, 2 couldn't be loaded
+    in property <int> folders-state;
+    // Every folder is checked and none has a matching wheel.
+    in property <bool> none-found;
+    // 0 an extras.wxpython.org folder, 1 another wheel index, 2 build from source
+    in-out property <int> source;
+    in-out property <int> folder: -1;
+    in-out property <string> custom;
+    in property <int> custom-check;
+    in property <bool> can-browse;
+    callback custom-edited(string);
+    callback browse();
+    callback submit(string);
+    callback cancel();
+    padding: 24px;
+    spacing: 12px;
+
+    property <bool> folder-ok: root.folder >= 0 && root.folder < root.folders.length && root.folders[root.folder].state != 2;
+    property <bool> can-continue: root.source == 2 || (root.source == 0 && root.folder-ok) || (root.source == 1 && root.custom != "" && root.custom-check != 3);
+
+    // Empty for building, else the wheel index.
+    function answer() -> string {
+        root.source == 2 ? "" : root.source == 0 ? root.extras-url + "/" + root.folders[root.folder].name + "/" : root.custom
+    }
+
+    public function key(event: KeyEvent) -> EventResult {
+        if event.text == Key.Escape {
+            root.cancel();
+            return accept;
+        }
+        if event.text == Key.Return && root.can-continue {
+            root.submit(root.answer());
+            return accept;
+        }
+        reject
+    }
+
+    Message {
+        heading: root.heading;
+        message: root.message;
+        icon: 3;
+    }
+
+    RadioOption {
+        text: "A wheel from extras.wxpython.org";
+        description: "Built for another distribution; one closely related to this system often works.";
+        checked: root.source == 0;
+        clicked => {
+            root.source = 0;
+        }
+    }
+
+    if root.source == 0: Rectangle {
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        background: Theme.card;
+        height: 196px;
+
+        if root.folders-state == 1: ListView {
+            for f[i] in root.folders: HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                padding-top: 2px;
+                FolderRow {
+                    folder: f;
+                    selected: i == root.folder;
+                    clicked => {
+                        root.folder = i;
+                    }
+                }
+            }
+        }
+        if root.folders-state != 1: HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            if root.folders-state == 0: VerticalLayout {
+                alignment: center;
+                Spinner {
+                    width: 16px;
+                    height: 16px;
+                    indeterminate: true;
+                }
+            }
+            Text {
+                text: root.folders-state == 0 ? "Loading the folders…" : "The folder list couldn't be loaded. Enter a wheel index instead.";
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if root.none-found: HorizontalLayout {
+        padding-left: 32px;
+        Text {
+            text: "None of these folders has " + root.wanted + ". Build it from source, or run the installer again with an older --wxpython-version.";
+            color: Theme.warning;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+
+    RadioOption {
+        text: "Another wheel index or folder";
+        description: "The address of a page listing wxPython wheels, or a folder with wheel files.";
+        checked: root.source == 1;
+        clicked => {
+            root.source = 1;
+        }
+    }
+
+    if root.source == 1: VerticalLayout {
+        padding-left: 32px;
+        spacing: 6px;
+        PathField {
+            text <=> root.custom;
+            placeholder: root.extras-url + "/…/";
+            label: "Wheel index address or folder";
+            can-browse: root.can-browse;
+            edited(text) => {
+                root.custom-edited(text);
+            }
+            accepted => {
+                if root.can-continue {
+                    root.submit(root.answer());
+                }
+            }
+            browse => {
+                root.browse();
+            }
+            init => {
+                self.focus-input();
+            }
+        }
+
+        CheckLine {
+            state: root.custom-check;
+            found-text: root.wanted + " found.";
+        }
+    }
+
+    RadioOption {
+        text: "Build from source";
+        description: "Works on any system, but takes 30 minutes or more and about 4 GB in /tmp.";
+        checked: root.source == 2;
+        clicked => {
+            root.source = 2;
+        }
+    }
+
+    HorizontalLayout {
+        padding-top: 8px;
+        spacing: 10px;
+        Button {
+            text: "Cancel installation";
+            clicked => {
+                root.cancel();
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        Button {
+            text: root.source == 2 ? "Build wxPython" : "Use this wheel";
+            primary: true;
+            enabled: root.can-continue;
+            clicked => {
+                root.submit(root.answer());
             }
         }
     }

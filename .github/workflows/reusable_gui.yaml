@@ -34,7 +34,7 @@ jobs:
       - name: Build and check the GUI
         run: bash .github/scripts/gui_build.sh "${{ matrix.arch }}" dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: gui-${{ matrix.arch }}
           path: dist/
@@ -78,21 +78,13 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: gui-${{ matrix.arch }}
           path: dist
 
       - name: Open every window
-        run: bash .github/scripts/gui_smoke.sh "dist/psychopy_linux_installer_gui-${{ matrix.arch }}.gz" screenshots
-
-      - name: Keep the screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gui-screenshots-${{ strategy.job-index }}-${{ matrix.arch }}
-          path: screenshots/
-          if-no-files-found: ignore
+        run: bash .github/scripts/gui_smoke.sh "dist/psychopy_linux_installer_gui-${{ matrix.arch }}.gz"
 
   upload:
     name: Attach to the release
@@ -107,12 +99,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: gui-x86_64
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: gui-aarch64
           path: dist

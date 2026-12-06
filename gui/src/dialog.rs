@@ -1,23 +1,97 @@
 //! How the installer's questions are laid out in the installation window.
 
-const APP_TITLE: &str = "PsychoPy Linux Installer";
+use crate::ChoiceItem;
 
-/// A short first paragraph becomes the heading, as in "Directory 'x' already exists.\n\nWhat would you like to do?".
+const APP_TITLE: &str = "PsychoPy Linux Installer";
+const HEADING_MAX: usize = 110;
+
+/// A short first paragraph, line or sentence becomes the heading.
 pub fn split_heading(title: &str, text: &str) -> (String, String) {
     if !title.trim().is_empty() {
         return (title.trim().to_string(), text.trim().to_string());
     }
     let text = text.trim();
+    let short = |s: &str| s.chars().count() <= HEADING_MAX && !s.contains('\n');
     if let Some((first, rest)) = text.split_once("\n\n")
-        && first.chars().count() <= 110
-        && !first.contains('\n')
+        && short(first.trim())
     {
         return (first.trim().to_string(), rest.trim().to_string());
     }
-    if text.chars().count() <= 110 && !text.contains('\n') {
+    if short(text) && !has_second_sentence(text) {
         return (text.to_string(), String::new());
     }
+    if let Some((first, rest)) = text.split_once('\n')
+        && short(first.trim())
+    {
+        return (first.trim().to_string(), rest.trim().to_string());
+    }
+    if let Some(end) = first_sentence_end(text)
+        && short(&text[..end])
+    {
+        return (
+            text[..end].trim().to_string(),
+            text[end..].trim().to_string(),
+        );
+    }
     (APP_TITLE.to_string(), text.to_string())
+}
+
+/// Where the first sentence ends (after its '.', '?' or '!' and before a space), if more text follows it.
+fn first_sentence_end(text: &str) -> Option<usize> {
+    text.char_indices().find_map(|(i, c)| {
+        let end = i + c.len_utf8();
+        let rest = &text[end..];
+        (matches!(c, '.' | '?' | '!') && rest.starts_with(' ') && !rest.trim().is_empty())
+            .then_some(end)
+    })
+}
+
+fn has_second_sentence(text: &str) -> bool {
+    first_sentence_end(text).is_some()
+}
+
+/// "Use sudo (this and future 'apt' commands)" becomes the title "Use sudo" and its detail; the answer stays whole.
+pub fn choice_items(options: &[String]) -> Vec<ChoiceItem> {
+    options
+        .iter()
+        .map(|option| {
+            let (title, detail) = match option.strip_suffix(')').and_then(|o| o.split_once(" (")) {
+                Some((title, detail)) if !title.trim().is_empty() => {
+                    (title.trim().to_string(), capitalize(detail.trim()))
+                }
+                _ => (option.clone(), String::new()),
+            };
+            ChoiceItem {
+                value: option.into(),
+                title: title.into(),
+                detail: detail.into(),
+            }
+        })
+        .collect()
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn destructive(option: &str) -> bool {
+    let option = option.to_lowercase();
+    ["overwrite", "replace", "delete", "remove", "stop"]
+        .iter()
+        .any(|w| option.contains(w))
+}
+
+/// The question's icon: 1, a warning, when an answer destroys something; else 0, a question.
+pub fn icon_kind(options: &[String]) -> i32 {
+    if options.iter().any(|o| destructive(o)) {
+        1
+    } else {
+        0
+    }
 }
 
 /// 0: a row of buttons, 1: a column of buttons, 2: a filterable list.
@@ -35,19 +109,13 @@ pub fn layout_kind(options: &[String]) -> i32 {
 
 /// The option drawn as the default (blue) button: the first one, unless it destroys something.
 pub fn primary_index(options: &[String]) -> i32 {
-    let destructive = |o: &str| {
-        let o = o.to_lowercase();
-        ["overwrite", "replace", "delete", "remove"]
-            .iter()
-            .any(|w| o.contains(w))
-    };
     match options.first() {
         Some(first) if !destructive(first) => 0,
         _ => -1,
     }
 }
 
-/// In a list, an option such as "Cancel installation" becomes the Cancel button instead of a list entry.
+/// An option such as "Cancel installation" or "Quit" becomes the Cancel button (and Escape).
 pub fn split_cancel(options: &[String]) -> (Vec<String>, Option<String>) {
     let is_cancel = |o: &String| {
         let o = o.to_lowercase();
@@ -100,6 +168,47 @@ mod tests {
         );
         let long = "x".repeat(200);
         assert_eq!(split_heading("", &long).0, APP_TITLE);
+        assert_eq!(
+            split_heading("", "No wheel was found.\nWould you like to build it?"),
+            (
+                "No wheel was found.".into(),
+                "Would you like to build it?".into()
+            )
+        );
+        assert_eq!(
+            split_heading("", "Need sudo for 'bob'. Proceed?"),
+            ("Need sudo for 'bob'.".into(), "Proceed?".into())
+        );
+        assert_eq!(
+            split_heading("", "Installing wxPython 4.3.2 ..."),
+            ("Installing wxPython 4.3.2 ...".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn parenthesised_parts_become_details() {
+        let items = choice_items(&strings(&[
+            "Use sudo (this and future 'apt' commands)",
+            "Quit",
+            "(odd)",
+        ]));
+        assert_eq!(items[0].title, "Use sudo");
+        assert_eq!(items[0].detail, "This and future 'apt' commands");
+        assert_eq!(items[0].value, "Use sudo (this and future 'apt' commands)");
+        assert_eq!(
+            (items[1].title.as_str(), items[1].detail.as_str()),
+            ("Quit", "")
+        );
+        assert_eq!(items[2].title, "(odd)");
+    }
+
+    #[test]
+    fn destructive_answers_warn() {
+        assert_eq!(
+            icon_kind(&strings(&["Overwrite directory", "Cancel installation"])),
+            1
+        );
+        assert_eq!(icon_kind(&strings(&["Update now", "Skip update"])), 0);
     }
 
     #[test]

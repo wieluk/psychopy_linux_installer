@@ -1,8 +1,8 @@
-// The installation as it runs: its steps, progress, log and result, and the installer's questions over it.
+// The installation: steps, progress, log, result, and the questions over it.
 
-import { Button, CheckBox, ListView, ProgressIndicator, Spinner } from "std-widgets.slint";
-import { Theme } from "common.slint";
-import { ChoosePanel, EntryPanel } from "dialog.slint";
+import { Button, ListView, ProgressIndicator, Spinner } from "std-widgets.slint";
+import { Badge, Panel, Theme } from "common.slint";
+import { ChoiceItem, ChoosePanel, EntryPanel, WheelFolder, WheelPanel } from "dialog.slint";
 
 export struct StepItem {
     title: string,
@@ -12,12 +12,14 @@ export struct StepItem {
 }
 
 export struct LogLine {
+    // HH:MM:SS of a message; empty for command output.
+    time: string,
     text: string,
-    // 0 command output, 1 plain message, 2 info, 3 note, 4 warning, 5 error
+    // 0 command output, 1 plain message, 2 info, 3 note, 4 warning, 5 error, 6 a step's heading
     kind: int,
 }
 
-// Everything the installation view shows; filled by session.rs.
+// Filled by session.rs.
 export global Session {
     in property <[StepItem]> steps;
     in property <string> activity;
@@ -27,7 +29,7 @@ export global Session {
     in property <[LogLine]> output;
     in-out property <bool> show-output;
     in property <string> log-path;
-    // What the Copy button copies; filled by prepare-copy() just before.
+    // Filled by prepare-copy() for the Copy button.
     in property <string> copy-text;
     callback prepare-copy();
     in property <bool> can-open-log;
@@ -41,14 +43,17 @@ export global Session {
     callback close();
     callback stop();
 
-    // The question over the window: 0 none, 1 choose, 2 text, 3 password
+    // The question over the window: 0 none, 1 choose, 2 text, 3 password, 4 where wxPython comes from
     in property <int> question;
     in property <string> q-heading;
     in property <string> q-message;
-    in property <[string]> q-options;
+    // 0 a question, 1 a warning, 2 a password, 3 a package
+    in property <int> q-icon;
+    in property <[ChoiceItem]> q-items;
     in property <int> q-layout;
     in property <int> q-primary;
-    in property <string> q-cancel-text: "Cancel";
+    // The option that cancels, as its own button; empty for none.
+    in property <string> q-cancel-text;
     in property <[StandardListViewItem]> q-filtered;
     in-out property <int> q-list-current;
     in-out property <string> q-value;
@@ -59,6 +64,20 @@ export global Session {
     callback q-filter(string);
     callback q-submit(string);
     callback q-cancel();
+
+    // The wxPython question (4); see wheel.rs.
+    in property <string> w-wanted;
+    in property <string> w-extras-url;
+    in property <[WheelFolder]> w-folders;
+    in property <int> w-folders-state;
+    in property <bool> w-none-found;
+    in-out property <int> w-source;
+    in-out property <int> w-folder: -1;
+    in-out property <string> w-custom;
+    in property <int> w-custom-check;
+    in property <bool> w-can-browse;
+    callback w-custom-edited(string);
+    callback w-browse();
 }
 
 component StepIcon inherits Rectangle {
@@ -79,7 +98,6 @@ component StepIcon inherits Rectangle {
         border-width: root.state == 0 ? 2px : 0px;
         border-color: Theme.card-border;
         background: root.state == 2 ? Theme.success : root.state == 3 ? Theme.error : transparent;
-        // Drawn, so it doesn't depend on a font having the glyphs.
         if root.state == 2: Path {
             width: 12px;
             height: 12px;
@@ -101,46 +119,105 @@ component StepIcon inherits Rectangle {
     }
 }
 
-component Panel inherits Rectangle {
-    background: Theme.card;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: Theme.card-border;
-}
-
-// The log, kept at its newest line until the user scrolls up; created anew for each view, so it starts there.
+// The log, kept at its newest line until the user scrolls up.
 component LogList inherits ListView {
     in property <[LogLine]> lines;
     property <bool> follow: true;
-    changed content-height => {
+    function stick() {
         if self.follow {
             self.content-y = min(0px, self.visible-height - self.content-height);
         }
+    }
+    changed content-height => {
+        self.stick();
     }
     changed visible-height => {
-        if self.follow {
-            self.content-y = min(0px, self.visible-height - self.content-height);
-        }
+        self.stick();
     }
-    // Only the user's scrolling decides; the list moving itself (its height estimate changes as wrapped lines
-    // are laid out) must not stop the following.
+    // Only the user's scrolling stops the following, not the list re-estimating its height.
     scrolled => {
         self.follow = self.content-y <= self.visible-height - self.content-height + 24px;
     }
     for line in root.lines: HorizontalLayout {
         padding-right: 12px;
-        padding-top: 1px;
-        padding-bottom: 1px;
-        // Selectable, so part of a line can be copied with Ctrl+C; the Copy button takes the whole log.
+        padding-top: line.kind == 6 ? 12px : 2px;
+        padding-bottom: line.kind == 6 ? 4px : 2px;
+        spacing: 8px;
+        if line.kind != 6: Text {
+            width: 58px;
+            text: line.time;
+            font-size: 12px;
+            color: Theme.muted;
+            opacity: 0.8;
+            vertical-alignment: top;
+            accessible-role: none;
+        }
+        if line.kind != 6: VerticalLayout {
+            width: 14px;
+            alignment: start;
+            padding-top: 1px;
+            if line.kind >= 3 && line.kind <= 5: Badge {
+                size: 14px;
+                level: line.kind - 3;
+            }
+        }
+        // Selectable for Ctrl+C.
         TextInput {
             text: line.text;
             read-only: true;
             single-line: false;
             wrap: word-wrap;
-            font-size: 12px;
+            font-size: line.kind == 6 ? 13px : 12px;
+            font-weight: line.kind == 6 ? 600 : 400;
             color: line.kind == 5 ? Theme.error : line.kind == 4 ? Theme.warning : line.kind == 3 ? Theme.info : line.kind == 0 ? Theme.muted : Theme.text;
             selection-background-color: Theme.accent-soft;
             selection-foreground-color: Theme.text;
+        }
+    }
+}
+
+// Two choices side by side.
+component Segmented inherits Rectangle {
+    in property <string> first;
+    in property <string> second;
+    in-out property <bool> second-chosen;
+    height: 30px;
+    border-radius: 6px;
+    background: Theme.window;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for label[i] in [root.first, root.second]: segment := Rectangle {
+            property <bool> chosen: (i == 1) == root.second-chosen;
+            border-radius: 4px;
+            background: self.chosen ? Theme.card : touch.has-hover ? Theme.hover : transparent;
+            drop-shadow-blur: self.chosen ? 2px : 0px;
+            drop-shadow-color: #00000030;
+            accessible-role: radio-button;
+            accessible-checked: self.chosen;
+            accessible-label: label;
+            accessible-action-default => {
+                root.second-chosen = i == 1;
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: label;
+                    font-size: 12px;
+                    color: segment.chosen ? Theme.text : Theme.muted;
+                    font-weight: segment.chosen ? 600 : 400;
+                    vertical-alignment: center;
+                }
+            }
+            touch := TouchArea {
+                clicked => {
+                    root.second-chosen = i == 1;
+                }
+            }
         }
     }
 }
@@ -157,7 +234,6 @@ export component ProgressPage inherits VerticalLayout {
         padding-bottom: 18px;
         spacing: 14px;
 
-        // ---------- Steps ----------
         Panel {
             width: 250px;
             VerticalLayout {
@@ -206,7 +282,6 @@ export component ProgressPage inherits VerticalLayout {
             spacing: 14px;
             horizontal-stretch: 1;
 
-            // ---------- Now / result ----------
             Panel {
                 VerticalLayout {
                     padding: 18px;
@@ -282,7 +357,6 @@ export component ProgressPage inherits VerticalLayout {
                 }
             }
 
-            // ---------- Log ----------
             Panel {
                 vertical-stretch: 1;
                 VerticalLayout {
@@ -308,12 +382,13 @@ export component ProgressPage inherits VerticalLayout {
                             vertical-alignment: center;
                         }
 
-                        CheckBox {
-                            text: "Command output";
-                            checked <=> Session.show-output;
+                        Segmented {
+                            first: "Messages";
+                            second: "All output";
+                            second-chosen <=> Session.show-output;
                         }
 
-                        // Copies what the log shows; the text goes through a hidden field, as Slint copies only from those.
+                        // Slint copies only from text fields, so through a hidden one.
                         copy-field := TextInput {
                             width: 0px;
                             height: 0px;
@@ -358,7 +433,6 @@ export component ProgressPage inherits VerticalLayout {
         }
     }
 
-    // ---------- Buttons ----------
     Rectangle {
         height: 1px;
         background: Theme.card-border;
@@ -412,65 +486,126 @@ export component ProgressPage inherits VerticalLayout {
     }
 }
 
-// The installer's question, over a dimmed window; nothing behind it can be clicked meanwhile.
+// The open question over the dimmed window; Enter picks the default, Escape cancels.
 export component QuestionOverlay inherits Rectangle {
-    background: #00000080;
+    property <bool> shown;
+    background: root.shown ? #00000080 : #00000000;
+    init => {
+        root.shown = true;
+    }
+
+    animate background { duration: 150ms; }
 
     TouchArea { }
 
     card := Rectangle {
-        width: min(620px, root.width - 48px);
+        width: min(Session.question == 4 ? 680px : 600px, root.width - 48px);
         height: min(panels.preferred-height, root.height - 48px);
         x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
+        y: (root.height - self.height) / 2 + (root.shown ? 0px : 12px);
+        opacity: root.shown ? 1 : 0;
         background: Theme.window;
-        border-radius: 10px;
+        border-radius: 12px;
         border-width: 1px;
         border-color: Theme.card-border;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: #00000060;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #00000066;
+        clip: true;
+
+        animate opacity, y { duration: 180ms; easing: ease-out; }
 
         panels := VerticalLayout {
-        if Session.question == 1: ChoosePanel {
-            heading: Session.q-heading;
-            message: Session.q-message;
-            options: Session.q-options;
-            layout-kind: Session.q-layout;
-            primary-index: Session.q-primary;
-            cancel-text: Session.q-cancel-text;
-            filtered: Session.q-filtered;
-            list-current <=> Session.q-list-current;
-            chosen(option) => {
-                Session.q-chosen(option);
+            if Session.question == 1: FocusScope {
+                init => {
+                    self.focus();
+                }
+                key-pressed(event) => {
+                    choose.key(event)
+                }
+                choose := ChoosePanel {
+                    heading: Session.q-heading;
+                    message: Session.q-message;
+                    icon: Session.q-icon;
+                    items: Session.q-items;
+                    layout-kind: Session.q-layout;
+                    primary-index: Session.q-primary;
+                    cancel-text: Session.q-cancel-text;
+                    filtered: Session.q-filtered;
+                    list-current <=> Session.q-list-current;
+                    chosen(option) => {
+                        Session.q-chosen(option);
+                    }
+                    chosen-filtered(row) => {
+                        Session.q-chosen-filtered(row);
+                    }
+                    filter(text) => {
+                        Session.q-filter(text);
+                    }
+                    cancel => {
+                        Session.q-cancel();
+                    }
+                }
             }
-            chosen-filtered(row) => {
-                Session.q-chosen-filtered(row);
-            }
-            filter(text) => {
-                Session.q-filter(text);
-            }
-            cancel => {
-                Session.q-cancel();
-            }
-        }
 
-        if Session.question == 2 || Session.question == 3: entry := EntryPanel {
-            heading: Session.q-heading;
-            message: Session.q-message;
-            value <=> Session.q-value;
-            password: Session.question == 3;
-            problem: Session.q-problem;
-            ok-text: Session.q-ok-text;
-            init => {
-                self.focus-input();
+            if Session.question == 2 || Session.question == 3: FocusScope {
+                key-pressed(event) => {
+                    entry.key(event)
+                }
+                entry := EntryPanel {
+                    heading: Session.q-heading;
+                    message: Session.q-message;
+                    icon: Session.q-icon;
+                    value <=> Session.q-value;
+                    password: Session.question == 3;
+                    problem: Session.q-problem;
+                    ok-text: Session.q-ok-text;
+                    init => {
+                        self.focus-input();
+                    }
+                    submit(text) => {
+                        Session.q-submit(text);
+                    }
+                    cancel => {
+                        Session.q-cancel();
+                    }
+                }
             }
-            submit(text) => {
-                Session.q-submit(text);
+
+            if Session.question == 4: FocusScope {
+                init => {
+                    self.focus();
+                }
+                key-pressed(event) => {
+                    wheel.key(event)
+                }
+                wheel := WheelPanel {
+                    heading: Session.q-heading;
+                    message: Session.q-message;
+                    wanted: Session.w-wanted;
+                    extras-url: Session.w-extras-url;
+                    folders: Session.w-folders;
+                    folders-state: Session.w-folders-state;
+                    none-found: Session.w-none-found;
+                    source <=> Session.w-source;
+                    folder <=> Session.w-folder;
+                    custom <=> Session.w-custom;
+                    custom-check: Session.w-custom-check;
+                    can-browse: Session.w-can-browse;
+                    custom-edited(text) => {
+                        Session.w-custom-edited(text);
+                    }
+                    browse => {
+                        Session.w-browse();
+                    }
+                    submit(answer) => {
+                        Session.q-submit(answer);
+                    }
+                    cancel => {
+                        Session.q-cancel();
+                    }
+                }
             }
-            cancel => {
-                Session.q-cancel();
-            }
-        }
         }
     }
 }

@@ -375,12 +375,12 @@ print_header "installer GUI"
 
 GUI_TEST_DIR="${TMPDIR}/gui-test"
 mkdir -p "${GUI_TEST_DIR}"
-# A stand-in for the GUI binary: answers --protocol, records what the window gets, and replies as FAKE_* say.
+# A stand-in for the GUI binary: answers --version (unless FAKE_BROKEN), records what the window gets, and replies as FAKE_* say.
 FAKE_GUI="${GUI_TEST_DIR}/fake_gui"
 cat >"${FAKE_GUI}" <<'FAKE'
 #!/bin/bash
 case "$1" in
---protocol) echo "${FAKE_PROTOCOL:-1}"; exit 0 ;;
+--version) [ -z "${FAKE_BROKEN}" ]; exit ;;
 session)
     # session --socket=PATH --installer-pid=PID: the socket appears once the window is up.
     cat >"${FAKE_INPUT:-/dev/null}"
@@ -555,8 +555,8 @@ setup_case() {
 assert_eq "no display, no GUI" "no graphical display (neither DISPLAY nor WAYLAND_DISPLAY is set)" \
     "$(env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET bash -c "$(declare -f); $(declare -p DEFAULT_OPTS); setup_case")"
 assert_eq "a local binary from PSYCHOPY_INSTALLER_GUI" "fake_gui" "$(DISPLAY=:9 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
-assert_eq "a binary for another protocol is not used" "'${FAKE_GUI}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary for protocol ${GUI_PROTOCOL}" \
-    "$(DISPLAY=:9 FAKE_PROTOCOL=2 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
+assert_eq "a binary that doesn't run is not used" "'${FAKE_GUI}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary" \
+    "$(DISPLAY=:9 FAKE_BROKEN=1 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
 assert_eq "without the release binary there is no GUI" "offline" "$(DISPLAY=:9 setup_case)"
 
 # prepare_gui_binary with the "download" being a gzip of the fake binary.
@@ -965,27 +965,73 @@ assert_eq "a given wheel index is tried first" "index cache pypi extras github b
 assert_eq "the first source that works ends the search" "cache pypi extras" "$(FIRST_WORKING=extras wx_order_case)"
 assert_eq "--build-wxpython skips the wheels" "build" "$(FORCE_BUILD=true FIRST_WORKING=none wx_order_case)"
 
-# No wheel anywhere, so the user is asked: ANSWER replies to the first prompt, PICKED is what the folder picker returns.
+# A wheel from a wheel index the user named is kept where the next run's local cache looks.
+kept_wheel_case() {
+    (
+        stub_wxpython_checks
+        PYTHON_VERSION=3.10 OS_VERSION=testos-1 WORK_DIR=$(mktemp -d)
+        index=$(mktemp -d)
+        WXPYTHON_WHEEL_CACHE_DIR="${WORK_DIR}/cache"
+        touch "${index}/wxPython-4.3.2-cp310-cp310-linux_$(uname -m).whl" "${index}/wxPython-4.3.2-cp311-cp311-linux_$(uname -m).whl"
+        sudo_wrapper() { "$@"; }
+        set_shared_permissions() { :; }
+        install_wxpython_wheel() { [[ "$*" == *"$(wxpython_local_wheel_dir)"* ]] && echo "FROM CACHE"; [[ "$*" == *"${index}"* ]]; }
+        install_wxpython_from_index "${index}/" >/dev/null
+        ls "$(wxpython_local_wheel_dir)"
+        install_wxpython_from_local_cache
+        rm -rf "${WORK_DIR}" "${index}"
+    ) 2>&1 | tr '\n' ' ' | xargs
+}
+assert_eq "a wheel from a named index is kept and found again" "wxPython-4.3.2-cp310-cp310-linux_$(uname -m).whl FROM CACHE" "$(kept_wheel_case)"
+
+# No wheel anywhere, so the user is asked: REPLIES are the replies to the prompts in order ('|'-separated),
+# CUSTOM the typed wheel index, and only WHEELS_AT has a matching wheel.
 wx_prompt_case() {
     (
         stub_wxpython_checks
-        BUILD_WXPYTHON=false NON_INTERACTIVE=false WXPYTHON_WHEEL_INDEX=""
+        BUILD_WXPYTHON=false NON_INTERACTIVE=false WXPYTHON_WHEEL_INDEX="" USE_GUI="${GUI:-false}" GUI_SOCKET="${GUI:+/x}"
+        PYTHON_VERSION=3.10 OS_VERSION_FULL=testos-1
+        answers_file=$(mktemp)
+        tr '|' '\n' <<<"${REPLIES}" >"${answers_file}"
         install_wxpython_from_local_cache() { return 1; }
         install_wxpython_wheel() { return 1; }
         install_wxpython_from_github() { return 1; }
-        prompt_user() { echo "${ANSWER}"; }
-        select_wxpython_wheel_index() { [ "${PICKED}" = "cancel" ] && return 1; echo "${PICKED}"; }
+        suggested_wxpython_wheel_url() { echo "${WX_EXTRAS_URL}/ubuntu-24.04/"; }
+        curl() { printf '<a href="debian-12/">debian-12/</a>\n<a href="ubuntu-24.04/">ubuntu-24.04/</a>\n'; }
+        # Takes the next answer.
+        prompt_user() {
+            head -n1 "${answers_file}"
+            sed -i 1d "${answers_file}"
+        }
+        prompt_text_input() { echo "${CUSTOM}"; }
+        wxpython_index_wheels() { [ "${1}" = "${WHEELS_AT}" ] && echo "${1}wxPython-4.3.2-cp310-cp310-linux_x86_64.whl"; }
+        gui_send() { [ "$1" = wheel ] || return 2; printf '%s' "${GUI_ANSWER}"; return "${GUI_STATUS:-0}"; }
         install_wxpython_from_index() { echo "INDEX $1"; }
         build_wxpython() { echo "BUILD"; }
         log_message() { case "$1" in ERROR:*) echo "STOPPED"; exit 1 ;; esac; }
         install_wxpython
+        rm -f "${answers_file}"
     ) 2>&1 | tr '\n' ' ' | xargs
 }
-assert_eq "'Build from source' builds" "BUILD" "$(ANSWER="Build from source" wx_prompt_case)"
-assert_eq "'Cancel installation' stops without building" "STOPPED" "$(ANSWER="Cancel installation" wx_prompt_case)"
-assert_eq "a picked index is installed" "INDEX https://x/" "$(ANSWER="Select wheel index" PICKED="https://x/" wx_prompt_case)"
-assert_eq "'Build from source' in the folder picker builds" "BUILD" "$(ANSWER="Select wheel index" PICKED="" wx_prompt_case)"
-assert_eq "'Cancel installation' in the folder picker stops without building" "STOPPED" "$(ANSWER="Select wheel index" PICKED="cancel" wx_prompt_case)"
+extras="${WX_EXTRAS_URL}"
+assert_eq "'Build from source' builds" "BUILD" "$(REPLIES="Build from source (30 minutes or more)" wx_prompt_case)"
+assert_eq "'Cancel installation' stops without building" "STOPPED" "$(REPLIES="Cancel installation" wx_prompt_case)"
+assert_eq "a picked folder with the wheel is installed" "INDEX ${extras}/ubuntu-24.04/" "$(REPLIES="ubuntu-24.04 (suggested)" WHEELS_AT="${extras}/ubuntu-24.04/" wx_prompt_case)"
+assert_eq "a folder without the wheel is asked again" "INDEX ${extras}/ubuntu-24.04/" "$(REPLIES="debian-12|ubuntu-24.04 (suggested)" WHEELS_AT="${extras}/ubuntu-24.04/" wx_prompt_case)"
+assert_eq "a typed wheel index is installed" "INDEX /wheels/" "$(REPLIES="Enter a wheel index URL or folder" CUSTOM=/wheels/ WHEELS_AT=/wheels/ wx_prompt_case)"
+assert_eq "this system's folder is offered first" "OPTIONS ubuntu-24.04 (suggested) debian-12 Enter a wheel index URL or folder Build from source (30 minutes or more) Cancel installation" "$(
+    (
+        stub_wxpython_checks
+        PYTHON_VERSION=3.10 OS_VERSION_FULL=testos-1 USE_GUI=false
+        suggested_wxpython_wheel_url() { echo "${WX_EXTRAS_URL}/ubuntu-24.04/"; }
+        curl() { printf '<a href="debian-12/">debian-12/</a>\n<a href="ubuntu-24.04/">ubuntu-24.04/</a>\n'; }
+        prompt_user() { shift; echo "OPTIONS $*" >&2; echo "Cancel installation"; }
+        select_wxpython_wheel_index
+    ) 2>&1
+)"
+assert_eq "the window's wheel index is installed" "INDEX https://w/" "$(GUI=true GUI_ANSWER=https://w/ wx_prompt_case)"
+assert_eq "the window's 'Build from source' builds" "BUILD" "$(GUI=true GUI_ANSWER="" wx_prompt_case)"
+assert_eq "cancelling in the window stops without building" "STOPPED" "$(GUI=true GUI_STATUS=1 wx_prompt_case)"
 
 echo -e "\n${BOLD}Summary:${NC}"
 if [ "${ERRORS}" -ne 0 ]; then

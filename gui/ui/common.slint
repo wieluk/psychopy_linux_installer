@@ -1,6 +1,6 @@
 // Shared look and building blocks of the installer windows.
 
-import { ComboBox, LineEdit, Palette } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, Palette } from "std-widgets.slint";
 
 export struct NoteItem {
     // 0 info, 1 warning, 2 error
@@ -23,12 +23,108 @@ export global Theme {
     out property <brush> accent: Palette.accent-background;
     out property <color> accent-soft: dark ? #60cdff1f : #005fb812;
     out property <length> label-width: 124px;
+    // 0 info, 1 warning, 2 error
+    public pure function tone(level: int) -> color {
+        level == 2 ? self.error : level == 1 ? self.warning : self.info
+    }
 }
 
-// A small round badge: "!" for errors and warnings, "i" for information.
+// The cards' look: a white (dark: grey) panel with a thin border.
+export component Panel inherits Rectangle {
+    background: Theme.card;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.card-border;
+}
+
+// Space and Enter click the control it sits in.
+export component KeyClick inherits FocusScope {
+    callback activated();
+    key-pressed(event) => {
+        if event.text == " " || event.text == "\n" {
+            root.activated();
+            return accept;
+        }
+        reject
+    }
+}
+
+// A path or address, with Browse… where the desktop has a file chooser.
+export component PathField inherits HorizontalLayout {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> can-browse;
+    callback edited(string);
+    callback accepted();
+    callback browse();
+    spacing: 8px;
+
+    public function focus-input() {
+        input.focus();
+    }
+
+    input := LineEdit {
+        text <=> root.text;
+        placeholder-text: root.placeholder;
+        horizontal-stretch: 1;
+        accessible-label: root.label;
+        edited(text) => {
+            root.edited(text);
+        }
+        accepted => {
+            root.accepted();
+        }
+    }
+
+    if root.can-browse: Button {
+        text: "Browse…";
+        clicked => {
+            root.browse();
+        }
+    }
+}
+
+// A radio button's circle.
+export component RadioMark inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> focused;
+    in property <length> size: 16px;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    border-width: 2px;
+    border-color: root.checked ? Theme.accent : root.focused ? Theme.text : Theme.muted;
+    Rectangle {
+        width: root.size - 10px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Theme.accent;
+        visible: root.checked;
+    }
+}
+
+// 0 info, 1 warning, 2 error, as a round badge with "i" or "!".
+export component Badge inherits Rectangle {
+    in property <int> level;
+    in property <length> size: 16px;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: Theme.tone(root.level);
+    Text {
+        text: root.level == 0 ? "i" : "!";
+        color: Theme.dark ? #000000 : #ffffff;
+        font-size: root.size * 0.7;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 export component NoteLine inherits HorizontalLayout {
     in property <NoteItem> note;
-    property <color> tone: note.level == 2 ? Theme.error : note.level == 1 ? Theme.warning : Theme.info;
+    property <color> tone: Theme.tone(note.level);
     spacing: 8px;
     accessible-role: text;
     accessible-label: (note.level == 2 ? "Error: " : note.level == 1 ? "Warning: " : "") + note.text;
@@ -36,19 +132,8 @@ export component NoteLine inherits HorizontalLayout {
     VerticalLayout {
         alignment: start;
         padding-top: 1px;
-        Rectangle {
-            width: 16px;
-            height: 16px;
-            border-radius: 8px;
-            background: tone;
-            Text {
-                text: note.level == 0 ? "i" : "!";
-                color: Theme.dark ? #000000 : #ffffff;
-                font-size: 11px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
+        Badge {
+            level: note.level;
         }
     }
 
@@ -69,13 +154,9 @@ export component Notes inherits VerticalLayout {
     }
 }
 
-export component Card inherits Rectangle {
+export component Card inherits Panel {
     in property <string> title;
     in property <string> subtitle;
-    background: Theme.card;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: Theme.card-border;
 
     VerticalLayout {
         padding: 18px;
@@ -204,13 +285,9 @@ export component OptionTile inherits Rectangle {
         root.clicked();
     }
 
-    focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == " " || event.text == "\n" {
-                root.clicked();
-                return accept;
-            }
-            reject
+    focus := KeyClick {
+        activated => {
+            root.clicked();
         }
     }
 
@@ -220,19 +297,9 @@ export component OptionTile inherits Rectangle {
         VerticalLayout {
             alignment: start;
             padding-top: 2px;
-            Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 9px;
-                border-width: 2px;
-                border-color: root.selected ? Theme.accent : Theme.muted;
-                Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.accent;
-                    visible: root.selected;
-                }
+            RadioMark {
+                size: 18px;
+                checked: root.selected;
             }
         }
 
@@ -283,14 +350,10 @@ export component RadioOption inherits Rectangle {
         }
     }
 
-    focus := FocusScope {
+    focus := KeyClick {
         enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == " " || event.text == "\n" {
-                root.clicked();
-                return accept;
-            }
-            reject
+        activated => {
+            root.clicked();
         }
     }
 
@@ -300,19 +363,9 @@ export component RadioOption inherits Rectangle {
         VerticalLayout {
             alignment: start;
             padding-top: 1px;
-            Rectangle {
-                width: 16px;
-                height: 16px;
-                border-radius: 8px;
-                border-width: 2px;
-                border-color: root.checked ? Theme.accent : focus.has-focus ? Theme.text : Theme.muted;
-                Rectangle {
-                    width: 6px;
-                    height: 6px;
-                    border-radius: 3px;
-                    background: Theme.accent;
-                    visible: root.checked;
-                }
+            RadioMark {
+                checked: root.checked;
+                focused: focus.has-focus;
             }
         }
 

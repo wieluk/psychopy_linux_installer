@@ -24,8 +24,7 @@ fn compare_release(a: &[u64], b: &[u64]) -> Ordering {
     Ordering::Equal
 }
 
-/// Like the installer's is_version_greater: release numbers only, and false for 'latest' or 'git'.
-/// Unlike `sort -V`, 3.10 and 3.10.0 are equal, which is all the checks need.
+/// Like the installer's is_version_greater: release numbers only, false for 'latest' or 'git'.
 pub fn is_greater(a: &str, b: &str) -> bool {
     match (release(a), release(b)) {
         (Some(a), Some(b)) => compare_release(&a, &b) == Ordering::Greater,
@@ -77,8 +76,7 @@ pub fn is_final(version: &str) -> bool {
     !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
-/// The newest final release of each of the newest `limit` series, a series being the first two numbers
-/// (2026.2.x, 4.3.x). `versions` must be sorted newest first.
+/// The newest final release of each of the newest `limit` series (2026.2.x); `versions` sorted newest first.
 pub fn recent_series(versions: &[String], limit: usize) -> Vec<String> {
     let mut picked: Vec<String> = Vec::new();
     let mut series: Vec<Vec<u64>> = Vec::new();

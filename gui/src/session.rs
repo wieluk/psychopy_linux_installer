@@ -1,13 +1,12 @@
-//! `session`: one window for the whole installation. It shows the form; after Install it shows the steps,
-//! the log and the result, and asks the installer's questions (including the sudo password) itself.
+//! The window for a whole installation: the form, then the steps, log, questions and result.
 //!
-//! The installer talks to it with `send`, one request per run, over a Unix socket in a folder only its user
-//! can open. A request is NUL-separated fields; the answer is a status byte (0 answered, 1 cancelled,
-//! 2 unknown request) followed by the answer's text. `send` prints that text and exits with the status, and
-//! with 2 when no window answers, so the installer then asks in the terminal instead.
+//! `send` passes one request (NUL-separated fields) over a Unix socket in a folder only the user can open;
+//! the answer is a status byte (0 answered, 1 cancelled, 2 unknown) and its text, which `send` prints before
+//! exiting with the status, or with 2 when no window answers (the installer then asks in the terminal).
 //!
-//! Requests: `ping`; `form` (waits for Install: the arguments, NUL-separated, or 1 for Cancel);
+//! Requests: `ping`; `form` (waits for Install: the arguments, NUL-separated, or 1 for Cancel); `askpass`;
 //! `choose MESSAGE OPTION...`; `entry TITLE MESSAGE DEFAULT`; `password MESSAGE [PROBLEM]`;
+//! `wheel WX PYTHON EXTRAS_URL SUGGESTED_URL SYSTEM ARCH` (see wheel.rs);
 //! `log FILE` (follow this log file, also after it moved); `steps ID=TITLE...`; `step ID [DETAIL]`;
 //! `done success|failed|cancelled|updated [MESSAGE] [START_COMMAND]`.
 
@@ -28,7 +27,9 @@ use slint::{
     Timer, TimerMode, VecModel, Weak,
 };
 
-use crate::{FormWindow, LogLine, Session, StepItem, dialog, form, protocol, snapshot};
+use crate::{
+    ChoiceItem, FormWindow, LogLine, Session, StepItem, desktop, dialog, form, protocol, wheel,
+};
 
 const ANSWERED: u8 = 0;
 const CANCELLED: u8 = 1;
@@ -40,8 +41,6 @@ const NO_SESSION: u8 = 2;
 const MAX_OUTPUT_LINES: usize = 5000;
 const STOP: &str = "Stop the installation";
 const KEEP_GOING: &str = "Keep installing";
-
-// ---------- the installer's side ----------
 
 /// Sends one request to the session and prints its answer; the exit code is the answer's status.
 pub fn send(socket: &Path, request: &[String]) -> ExitCode {
@@ -87,17 +86,18 @@ fn exchange(socket: &Path, request: &[String]) -> io::Result<Vec<u8>> {
     Ok(answer)
 }
 
-fn reply(mut stream: UnixStream, status: u8, text: &[u8]) {
+/// Answers a request; a question the window asks itself (a preview) has no stream.
+fn reply(stream: impl Into<Option<UnixStream>>, status: u8, text: &[u8]) {
+    let Some(mut stream) = stream.into() else {
+        return;
+    };
     let mut bytes = Vec::with_capacity(text.len() + 1);
     bytes.push(status);
     bytes.extend_from_slice(text);
-    // The installer may be gone already (stopped); nothing is waiting for the answer then.
     let _ = stream.write_all(&bytes);
 }
 
-// ---------- the log ----------
-
-/// Reads the installer's log file as it grows; after the installer moves it, it continues in the new file.
+/// Reads the installer's log as it grows, also after the installer moved it.
 #[derive(Default)]
 struct LogFollower {
     path: Option<PathBuf>,
@@ -111,7 +111,6 @@ impl LogFollower {
         if self.path.as_ref() == Some(&path) {
             return;
         }
-        // The moved file starts with what was read so far, so reading goes on where it stopped.
         let mut file = File::open(&path).ok();
         if let Some(f) = file.as_mut() {
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -127,7 +126,7 @@ impl LogFollower {
         self.path = Some(path);
     }
 
-    /// The complete lines written since the last call, at most about a megabyte at a time.
+    /// The complete lines written since the last call, up to a megabyte at a time.
     fn read_lines(&mut self) -> Vec<String> {
         let Some(file) = self.file.as_mut() else {
             // Created later than announced, or not readable yet.
@@ -187,8 +186,7 @@ fn clean_line(line: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// A log line as shown: log_message lines ("2026-01-02 10:11:12 - INFO: ...") become messages with
-/// their time and level; anything else is command output.
+/// log_message lines ("2026-01-02 10:11:12 - INFO: ...") become messages, STEP lines headings, the rest output.
 fn classify(line: &str) -> Option<LogLine> {
     let line = clean_line(line);
     if line.trim().is_empty() {
@@ -207,66 +205,69 @@ fn classify(line: &str) -> Option<LogLine> {
         && b[..4].iter().all(u8::is_ascii_digit);
     if !stamped {
         return Some(LogLine {
+            time: SharedString::new(),
             text: line.into(),
             kind: 0,
         });
     }
     let time = &line[11..19];
     let message = &line[22..];
-    let (kind, text) = if let Some(rest) = message.strip_prefix("INFO: ") {
-        (2, rest)
-    } else if let Some(rest) = message.strip_prefix("NOTE: ") {
-        (3, rest)
-    } else if message.starts_with("WARNING:") {
-        (4, message)
-    } else if message.starts_with("ERROR:") {
-        (5, message)
-    } else {
-        (1, message)
-    };
+    let (kind, text) = LEVELS
+        .iter()
+        .find_map(|&(prefix, kind)| Some((kind, message.strip_prefix(prefix)?)))
+        .unwrap_or((1, message));
     Some(LogLine {
-        text: format!("{time}  {text}").into(),
+        time: time.into(),
+        text: text.trim_start().into(),
         kind,
     })
 }
 
-/// The log lines as plain text, one per line, for the clipboard.
+/// log_message's prefixes and the kinds of LogLine they become.
+const LEVELS: [(&str, i32); 5] = [
+    ("INFO:", 2),
+    ("NOTE:", 3),
+    ("WARNING:", 4),
+    ("ERROR:", 5),
+    ("STEP:", 6),
+];
+
+/// The log lines as plain text, one per line with its time and level, for the clipboard.
 fn log_text(lines: impl Iterator<Item = LogLine>) -> String {
     let mut text = String::new();
     for line in lines {
+        if !line.time.is_empty() {
+            text.push_str(&line.time);
+            text.push_str("  ");
+        }
+        if let Some((prefix, _)) = LEVELS
+            .iter()
+            .find(|&&(_, kind)| kind == line.kind && kind != 2)
+        {
+            text.push_str(prefix);
+            text.push(' ');
+        }
         text.push_str(&line.text);
         text.push('\n');
     }
     text
 }
 
-/// A message without its time, for the activity line and the result.
-fn message_text(line: &LogLine) -> String {
-    let text = line
-        .text
-        .split_once("  ")
-        .map(|(_, text)| text)
-        .unwrap_or(&line.text);
-    text.strip_prefix("ERROR: ").unwrap_or(text).to_string()
-}
-
-// ---------- the window's state ----------
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Choose,
     Entry,
     Password,
+    Wheel,
 }
 
 struct Question {
-    stream: UnixStream,
+    stream: Option<UnixStream>,
     kind: Kind,
-    /// Kept to show again after the stop confirmation used the same place.
     heading: String,
     message: String,
     options: Vec<String>,
-    /// Decided before a cancel option leaves the list, so the list (with its Cancel button) stays a list.
+    /// Decided before the cancel option leaves `options`.
     layout: i32,
     /// The options the list's filter leaves, as indexes into `options`.
     shown: Vec<usize>,
@@ -327,8 +328,7 @@ fn installer_alive(pid: i32) -> bool {
     alive || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// The window's own messages go to the installer's log, also after it moved to another file system,
-/// where the file the installer opened for them is no longer the log.
+/// The window's own messages follow the log when the installer moves it.
 fn write_output_to(path: &str) {
     use std::os::fd::AsRawFd;
     if path.is_empty() {
@@ -343,10 +343,8 @@ fn write_output_to(path: &str) {
     }
 }
 
-/// Like Ctrl-C in the installer's terminal: its whole process group gets SIGINT, so the command it runs
-/// stops too and the installer cleans up. If it doesn't lead its own group (`curl ... | bash`, or started
-/// by another program), the group isn't only the installer's: then the commands it started get SIGINT
-/// one by one, and the installer SIGTERM, which runs its cleanup.
+/// Like Ctrl-C in its terminal: SIGINT to the installer's process group, or, when it doesn't lead one
+/// (`curl ... | bash`), to each command it started and SIGTERM to the installer, which then cleans up.
 fn interrupt_installer(pid: i32) {
     // SAFETY: plain signal calls on the installer, its own process group or its child processes.
     unsafe {
@@ -361,7 +359,7 @@ fn interrupt_installer(pid: i32) {
     }
 }
 
-/// The processes below `pid`, leaving out `skip` and everything below it (this window, which the installer started).
+/// The processes below `pid`, without `skip` (this window) and its own.
 fn descendants(pid: i32, skip: i32) -> Vec<i32> {
     let parents: Vec<(i32, i32)> = std::fs::read_dir("/proc")
         .into_iter()
@@ -424,8 +422,6 @@ fn duration_text(d: Duration) -> String {
     }
 }
 
-// ---------- showing the state ----------
-
 fn show_steps(ui: &FormWindow, st: &State) {
     let items: Vec<StepItem> = st
         .steps
@@ -454,9 +450,12 @@ fn show_question(ui: &FormWindow, st: &mut State) {
         session.set_question(1);
         session.set_q_heading("Stop the installation?".into());
         session.set_q_message("The command running now is interrupted, as with Ctrl-C in the terminal, and the installer cleans up its temporary files. What it installed so far stays; run the installer again to finish or replace it.".into());
-        session.set_q_options(strings(&options));
+        session.set_q_icon(1);
+        session.set_q_items(choice_model(&options));
         session.set_q_layout(0);
-        session.set_q_primary(-1);
+        // Keep installing, so Enter doesn't stop it.
+        session.set_q_primary(1);
+        session.set_q_cancel_text(SharedString::new());
         return;
     }
     let Some(q) = st.question.as_ref() else {
@@ -467,14 +466,20 @@ fn show_question(ui: &FormWindow, st: &mut State) {
         Kind::Choose => 1,
         Kind::Entry => 2,
         Kind::Password => 3,
+        Kind::Wheel => 4,
     });
     session.set_q_heading(q.heading.as_str().into());
     session.set_q_message(q.message.as_str().into());
+    session.set_q_icon(match q.kind {
+        Kind::Password => 2,
+        Kind::Wheel => 3,
+        _ => dialog::icon_kind(&q.options),
+    });
     if q.kind == Kind::Choose {
-        session.set_q_options(strings(&q.options));
+        session.set_q_items(choice_model(&q.options));
         session.set_q_layout(q.layout);
         session.set_q_primary(dialog::primary_index(&q.options));
-        session.set_q_cancel_text(q.cancel_option.clone().unwrap_or("Cancel".into()).into());
+        session.set_q_cancel_text(q.cancel_option.clone().unwrap_or_default().into());
         show_filtered(ui, q);
     }
 }
@@ -490,10 +495,8 @@ fn show_filtered(ui: &FormWindow, q: &Question) {
     session.set_q_filtered(ModelRc::new(VecModel::from(items)));
 }
 
-fn strings(items: &[String]) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        items.iter().map(SharedString::from).collect::<Vec<_>>(),
-    ))
+fn choice_model(options: &[String]) -> ModelRc<ChoiceItem> {
+    ModelRc::new(VecModel::from(dialog::choice_items(options)))
 }
 
 fn show_elapsed(ui: &FormWindow, st: &State) {
@@ -505,7 +508,6 @@ fn show_elapsed(ui: &FormWindow, st: &State) {
     ui.global::<Session>().set_elapsed(text.into());
 }
 
-/// Reads what the log gained and shows it.
 fn poll_log(ui: &FormWindow) {
     with_state(|st| {
         let mut activity = None;
@@ -515,10 +517,10 @@ fn poll_log(ui: &FormWindow) {
             };
             if item.kind != 0 {
                 if item.kind == 5 {
-                    st.last_error = message_text(&item);
+                    st.last_error = item.text.to_string();
                 }
                 if item.kind <= 3 {
-                    activity = Some(message_text(&item));
+                    activity = Some(item.text.to_string());
                 }
                 st.messages.push(item.clone());
             }
@@ -535,8 +537,6 @@ fn poll_log(ui: &FormWindow) {
     });
 }
 
-// ---------- the installer's requests ----------
-
 fn handle(ui: &FormWindow, fields: Vec<String>, stream: UnixStream) {
     let kind = fields.first().map(String::as_str).unwrap_or("");
     let arg = |i: usize| fields.get(i).cloned().unwrap_or_default();
@@ -551,7 +551,7 @@ fn handle(ui: &FormWindow, fields: Vec<String>, stream: UnixStream) {
             None => st.form_waiter = Some(stream),
         })
         .unwrap_or(()),
-        "choose" | "entry" | "password" => ask(ui, &fields, stream),
+        "choose" | "entry" | "password" | "wheel" => ask(ui, &fields, Some(stream)),
         "log" => {
             let path = arg(1);
             write_output_to(&path);
@@ -622,19 +622,24 @@ fn answer_form(stream: UnixStream, answer: Option<Vec<String>>) {
     }
 }
 
-fn ask(ui: &FormWindow, fields: &[String], stream: UnixStream) {
+fn ask(ui: &FormWindow, fields: &[String], stream: Option<UnixStream>) {
     let field = |i: usize| fields.get(i).cloned().unwrap_or_default();
     let session = ui.global::<Session>();
     let (kind, title, text) = match fields[0].as_str() {
         "choose" => (Kind::Choose, String::new(), field(1)),
         "entry" => (Kind::Entry, field(1), field(2)),
+        "wheel" => (Kind::Wheel, String::new(), String::new()),
         _ => (
             Kind::Password,
             "Administrator rights needed".into(),
             field(1),
         ),
     };
-    let (heading, message) = dialog::split_heading(&title, &protocol::unescape(&text));
+    let (heading, message) = if kind == Kind::Wheel {
+        wheel::open(ui, fields)
+    } else {
+        dialog::split_heading(&title, &protocol::unescape(&text))
+    };
     session.set_q_problem(SharedString::new());
     session.set_q_ok_text("OK".into());
     let mut options = Vec::new();
@@ -644,17 +649,17 @@ fn ask(ui: &FormWindow, fields: &[String], stream: UnixStream) {
         Kind::Choose => {
             options = fields[2..].to_vec();
             layout = dialog::layout_kind(&options);
-            if layout == 2 {
-                (options, cancel_option) = dialog::split_cancel(&options);
-            }
+            (options, cancel_option) = dialog::split_cancel(&options);
         }
         Kind::Entry => session.set_q_value(field(3).into()),
+        Kind::Wheel => {}
         Kind::Password => {
             session.set_q_value(SharedString::new());
             session.set_q_problem(field(2).into());
             session.set_q_ok_text("Continue".into());
         }
     }
+    let real = stream.is_some();
     with_state(|st| {
         // One question at a time: an older one nobody answered is dropped.
         if let Some(old) = st.question.take() {
@@ -673,10 +678,12 @@ fn ask(ui: &FormWindow, fields: &[String], stream: UnixStream) {
         show_question(ui, st);
     });
     // The window may be behind others while the installation runs.
-    let _ = ui.show();
+    if real {
+        let _ = ui.show();
+    }
 }
 
-/// Answers the open question (None: cancelled) and hides it.
+/// Answers the open question (None: cancelled).
 fn answer_question(ui: &FormWindow, answer: Option<String>) {
     with_state(|st| {
         if let Some(q) = st.question.take() {
@@ -765,8 +772,6 @@ fn finish(ui: &FormWindow, kind: &str, message: &str, start_command: &str) {
     }
 }
 
-// ---------- the user's actions ----------
-
 fn install(ui: &FormWindow) {
     let Some(args) = form::chosen_args(ui) else {
         return;
@@ -793,7 +798,7 @@ fn cancel_form(ui: &FormWindow) {
         }
         st.phase = Phase::Finished;
         st.hidden = true;
-        // A question over the form (such as the update offer) is cancelled with it, which ends the installer.
+        // A question over the form, such as the update offer, goes with it.
         if let Some(q) = st.question.take() {
             reply(q.stream, CANCELLED, b"");
         }
@@ -827,7 +832,6 @@ fn stop(ui: &FormWindow) {
             return;
         }
         st.phase = Phase::Stopping;
-        // Its question can't be answered any more; the installer's request ends with it.
         st.question = None;
         show_question(ui, st);
         ui.global::<Session>().set_state(4);
@@ -837,7 +841,7 @@ fn stop(ui: &FormWindow) {
     });
 }
 
-/// The window's close button: Cancel on the form, a question while installing, closing once it's over.
+/// The close button: Cancel on the form, the stop question while installing, closing once it's over.
 fn close_requested(ui: &FormWindow) -> CloseRequestResponse {
     match with_state(|st| st.phase).unwrap_or(Phase::Finished) {
         Phase::Form => {
@@ -856,7 +860,7 @@ fn close_requested(ui: &FormWindow) -> CloseRequestResponse {
     }
 }
 
-/// Notices an installer that ended without saying so (killed), so the window doesn't wait forever.
+/// Notices an installer that was killed, so the window doesn't wait forever.
 fn check_installer(ui: &FormWindow) {
     let Some((phase, hidden)) = with_state(|st| {
         let gone = st.installer_pid.is_some_and(|pid| !installer_alive(pid));
@@ -880,14 +884,9 @@ fn check_installer(ui: &FormWindow) {
 fn connect_callbacks(ui: &FormWindow) {
     let session = ui.global::<Session>();
     macro_rules! on {
-        ($setter:ident, |$ui:ident $(, $arg:ident)*| $body:expr) => {{
-            let weak = ui.as_weak();
-            session.$setter(move |$($arg),*| {
-                if let Some($ui) = weak.upgrade() {
-                    $body
-                }
-            });
-        }};
+        ($setter:ident, $($callback:tt)*) => {
+            session.$setter(with_ui!(ui, $($callback)*))
+        };
     }
     on!(on_q_chosen, |ui, option| {
         let confirming = with_state(|st| {
@@ -984,39 +983,22 @@ fn connect_callbacks(ui: &FormWindow) {
             spawn_detached(&command, &[]);
         }
     });
-    {
-        let weak = ui.as_weak();
-        ui.on_install(move || {
-            if let Some(ui) = weak.upgrade() {
-                install(&ui);
-            }
+    ui.on_install(with_ui!(ui, |ui| install(&ui)));
+    ui.on_cancel(with_ui!(ui, |ui| cancel_form(&ui)));
+    let weak = ui.as_weak();
+    ui.window()
+        .on_close_requested(move || match weak.upgrade() {
+            Some(ui) => close_requested(&ui),
+            None => CloseRequestResponse::HideWindow,
         });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_cancel(move || {
-            if let Some(ui) = weak.upgrade() {
-                cancel_form(&ui);
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.window()
-            .on_close_requested(move || match weak.upgrade() {
-                Some(ui) => close_requested(&ui),
-                None => CloseRequestResponse::HideWindow,
-            });
-    }
 }
 
-/// Accepts the installer's connections on a thread and handles each request in the window's thread.
 fn serve(listener: UnixListener, weak: Weak<FormWindow>) {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let mut bytes = Vec::new();
-            // The installer sends its request and closes its side; a stuck client mustn't block the others.
+            // A stuck client mustn't block the others.
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             if stream.read_to_end(&mut bytes).is_err() {
                 continue;
@@ -1041,14 +1023,15 @@ fn serve(listener: UnixListener, weak: Weak<FormWindow>) {
     });
 }
 
-/// Shows the window until the user closes it; Err when no window can be shown. Without a socket
-/// (only with --smoke-test) nothing can reach it.
+/// Shows the window until the user closes it; Err when no window can be shown.
 pub fn run(
     ctx: protocol::Context,
     socket: Option<PathBuf>,
     installer_pid: Option<i32>,
-    smoke: Option<PathBuf>,
+    smoke: bool,
 ) -> Result<(), slint::PlatformError> {
+    // Before the window maps, so the dock finds it; removed when this returns.
+    let _dock_entry = (!smoke).then(desktop::register).flatten();
     let ui = form::build(ctx)?;
     let messages = Rc::new(VecModel::<LogLine>::default());
     let output = Rc::new(VecModel::<LogLine>::default());
@@ -1079,37 +1062,35 @@ pub fn run(
         })
     });
     connect_callbacks(&ui);
+    wheel::connect(&ui);
     show_preview(&ui);
 
     let log_timer = Timer::default();
-    {
-        let weak = ui.as_weak();
-        log_timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
-            if let Some(ui) = weak.upgrade() {
-                poll_log(&ui);
-            }
-        });
-    }
+    log_timer.start(
+        TimerMode::Repeated,
+        Duration::from_millis(250),
+        with_ui!(&ui, |ui| poll_log(&ui)),
+    );
     let clock = Timer::default();
-    {
-        let weak = ui.as_weak();
-        clock.start(TimerMode::Repeated, Duration::from_secs(1), move || {
-            if let Some(ui) = weak.upgrade() {
-                with_state(|st| show_elapsed(&ui, st));
-                check_installer(&ui);
-            }
-        });
-    }
+    clock.start(
+        TimerMode::Repeated,
+        Duration::from_secs(1),
+        with_ui!(&ui, |ui| {
+            with_state(|st| show_elapsed(&ui, st));
+            check_installer(&ui);
+        }),
+    );
 
-    if let Some(path) = smoke {
-        snapshot::schedule(&ui, path, || {
+    // Long enough to draw every view; a view that can't be drawn crashes the window.
+    if smoke {
+        Timer::single_shot(Duration::from_millis(2500), || {
             let _ = slint::quit_event_loop();
         });
     }
 
     form::set_size(&ui);
     ui.show()?;
-    // Only once the window is up, so a failed start leaves no socket that answers nothing.
+    // Only once the window is up, so a failed start leaves no socket.
     if let Some(socket) = &socket {
         let listener = UnixListener::bind(socket).map_err(|e| {
             slint::PlatformError::Other(format!("cannot listen on '{}': {e}", socket.display()))
@@ -1124,11 +1105,11 @@ pub fn run(
     Ok(())
 }
 
-/// CI screenshot states: 'progress' (installing), 'success' / 'failed' (finished), and the questions
-/// 'choose' (buttons), 'list' (a filterable list), 'entry' (a text) and 'password'.
+/// CI preview states: progress (with output), success, failed, and the questions choose, tiles, list,
+/// entry, password and wheel.
 fn show_preview(ui: &FormWindow) {
     let wanted = [
-        "progress", "success", "failed", "choose", "list", "entry", "password",
+        "progress", "success", "failed", "choose", "tiles", "list", "entry", "password", "wheel",
     ]
     .into_iter()
     .any(form::preview);
@@ -1170,13 +1151,17 @@ fn show_preview(ui: &FormWindow) {
         .collect();
     session.set_steps(ModelRc::new(VecModel::from(steps)));
     let lines = [
+        "2026-12-06 10:00:01 - STEP: [1/8] Check versions and options",
         "2026-12-06 10:00:01 - NOTE: Logging to temporary file: '/tmp/psychopy_linux_installer_20261206_100001_x.log'",
         "2026-12-06 10:00:02 - Initiating PsychoPy-2026.2.5 installation using psychopy_linux_installer(3.5.0) on ubuntu-24.04 (linux_x86_64).",
+        "2026-12-06 10:00:09 - STEP: [3/8] Install system packages",
         "2026-12-06 10:00:09 - INFO: Installing PsychoPy dependencies. This might take a while ...",
         "Reading package lists...",
+        "2026-12-06 10:01:30 - STEP: [4/8] Set up Python 3.10",
         "2026-12-06 10:01:30 - INFO: Creating Python environment with uv ...",
         "Using CPython 3.10.19",
         "2026-12-06 10:01:41 - WARNING: '/tmp' only has '3GB' free.",
+        "2026-12-06 10:01:42 - STEP: [5/8] Install wxPython",
         "2026-12-06 10:01:42 - INFO: Installing wxpython '4.3.2' ...",
     ];
     let items: Vec<LogLine> = lines.iter().filter_map(|l| classify(l)).collect();
@@ -1194,6 +1179,7 @@ fn show_preview(ui: &FormWindow) {
         "/opt/psychopy/PsychoPy-2026.2.5-Python3.10/psychopy_linux_installer_20261206.log".into(),
     );
     session.set_can_open_log(true);
+    session.set_show_output(form::preview("output"));
     if finished {
         session.set_state(1);
         session.set_progress(1.0);
@@ -1207,22 +1193,32 @@ fn show_preview(ui: &FormWindow) {
         session.set_result_text("wxPython is not installed. Something went wrong during the installation. You can try '--build-wxpython'.".into());
         session.set_elapsed("Took 2 min 3 s".into());
     }
+    let ask_preview = |fields: &[&str]| {
+        let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+        ask(ui, &fields, None);
+    };
     if form::preview("choose") {
-        let options = [
-            "Overwrite directory".to_string(),
-            "Cancel installation".to_string(),
-        ];
-        session.set_question(1);
-        session.set_q_heading(
-            "Directory '/opt/psychopy/PsychoPy-2026.2.5-Python3.10' already exists.".into(),
-        );
-        session.set_q_message("What would you like to do?".into());
-        session.set_q_layout(dialog::layout_kind(&options));
-        session.set_q_primary(dialog::primary_index(&options));
-        session.set_q_options(strings(&options));
+        ask_preview(&[
+            "choose",
+            "Directory '/opt/psychopy/PsychoPy-2026.2.5-Python3.10' already exists.\n\nWhat would you like to do?",
+            "Overwrite directory",
+            "Cancel installation",
+        ]);
+    }
+    if form::preview("tiles") {
+        ask_preview(&[
+            "choose",
+            "Command 'apt-get install -y libgtk-3-dev' needs root privileges.\n\nHow would you like to proceed?",
+            "Use sudo (this and future 'apt' commands)",
+            "Automatically use sudo",
+            "Continue without sudo",
+            "Quit",
+        ]);
     }
     if form::preview("list") {
-        let all: Vec<String> = [
+        ask_preview(&[
+            "choose",
+            "Select the folder matching your Linux distribution/version.",
             "debian-12",
             "debian-13",
             "fedora-41",
@@ -1231,35 +1227,24 @@ fn show_preview(ui: &FormWindow) {
             "ubuntu-24.04",
             "Build from source",
             "Cancel installation",
-        ]
-        .map(String::from)
-        .to_vec();
-        let (options, cancel) = dialog::split_cancel(&all);
-        session.set_question(1);
-        session.set_q_heading("Select the folder matching your Linux distribution/version.".into());
-        session.set_q_message(SharedString::new());
-        session.set_q_layout(dialog::layout_kind(&all));
-        session.set_q_cancel_text(cancel.unwrap_or_default().into());
-        session.set_q_filtered(ModelRc::new(VecModel::from(
-            options
-                .iter()
-                .map(|o| StandardListViewItem::from(o.as_str()))
-                .collect::<Vec<_>>(),
-        )));
+        ]);
     }
     if form::preview("entry") {
-        session.set_question(2);
-        session.set_q_heading("Custom wxPython Wheel Index".into());
-        session.set_q_message("Enter the URL for a custom wxPython wheel index.".into());
-        session.set_q_value(
-            "https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/".into(),
-        );
+        ask_preview(&[
+            "entry",
+            "wxPython wheel index",
+            "Enter the URL for a custom wxPython wheel index.",
+            "https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/",
+        ]);
     }
     if form::preview("password") {
-        session.set_question(3);
-        session.set_q_heading("Administrator rights needed".into());
-        session.set_q_message("To run 'apt-get install -y libgtk-3-dev', the installer needs sudo. Enter the password of 'abc'.".into());
-        session.set_q_ok_text("Continue".into());
+        ask_preview(&[
+            "password",
+            "To run 'apt-get install -y libgtk-3-dev', the installer needs sudo. Enter the password of 'abc'.",
+        ]);
+    }
+    if form::preview("wheel") {
+        wheel::preview(ui);
     }
 }
 
@@ -1289,16 +1274,18 @@ mod tests {
     fn log_lines_become_messages_or_output() {
         let line = classify("2026-12-06 10:00:09 - INFO: Installing PsychoPy ...").unwrap();
         assert_eq!(
-            (line.text.as_str(), line.kind),
-            ("10:00:09  Installing PsychoPy ...", 2)
+            (line.time.as_str(), line.text.as_str(), line.kind),
+            ("10:00:09", "Installing PsychoPy ...", 2)
         );
-        assert_eq!(message_text(&line), "Installing PsychoPy ...");
+        assert_eq!(line.text, "Installing PsychoPy ...");
         let line = classify("2026-12-06 10:00:09 - ERROR: Failed.").unwrap();
+        assert_eq!((line.text.as_str(), line.kind), ("Failed.", 5));
+        assert_eq!(line.text, "Failed.");
+        let line = classify("2026-12-06 10:00:09 - STEP: [3/8] Install system packages").unwrap();
         assert_eq!(
             (line.text.as_str(), line.kind),
-            ("10:00:09  ERROR: Failed.", 5)
+            ("[3/8] Install system packages", 6)
         );
-        assert_eq!(message_text(&line), "Failed.");
         assert_eq!(classify("2026-12-06 10:00:09 - Done.").unwrap().kind, 1);
         assert_eq!(classify("Reading package lists...").unwrap().kind, 0);
         assert!(classify("   ").is_none());
@@ -1306,11 +1293,18 @@ mod tests {
 
     #[test]
     fn copied_logs_are_plain_lines() {
-        let lines = ["2026-12-06 10:00:09 - INFO: One", "output"]
-            .iter()
-            .filter_map(|l| classify(l))
-            .collect::<Vec<_>>();
-        assert_eq!(log_text(lines.into_iter()), "10:00:09  One\noutput\n");
+        let lines = [
+            "2026-12-06 10:00:09 - INFO: One",
+            "output",
+            "2026-12-06 10:00:10 - WARNING: Two",
+        ]
+        .iter()
+        .filter_map(|l| classify(l))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            log_text(lines.into_iter()),
+            "10:00:09  One\noutput\n10:00:10  WARNING: Two\n"
+        );
     }
 
     #[test]

@@ -54,18 +54,17 @@ pub struct Facts {
     pub studio_latest: Option<String>,
     /// Whether the chosen wheel index has a matching wheel: None while unknown.
     pub wx_index_has_wheel: Option<bool>,
-    /// Every release of each, to check a typed version right away; None until loaded.
+    /// Every release of each; None until loaded.
     pub psychopy_versions: Option<HashSet<String>>,
     pub app_versions: Option<HashSet<String>>,
     pub wx_versions: Option<HashSet<String>>,
     pub studio_versions: Option<HashSet<String>>,
     /// Python patch releases (3.x.y) on python.org for the tested minors.
     pub python_patches: Option<HashSet<String>>,
-    /// PsychoPy versions not on PyPI looked up as GitHub tags: None while asking or when GitHub can't be asked.
+    /// PsychoPy versions missing on PyPI looked up as GitHub tags; None while unknown.
     pub psychopy_tags: HashMap<String, Option<bool>>,
-    /// Where a prebuilt wxPython for the chosen versions would come from.
     pub wx_prebuilt: Prebuilt,
-    /// This system as the installer names it, e.g. ubuntu-24.04.
+    /// e.g. ubuntu-24.04
     pub os_name: String,
     /// The installation folder as it is now; None until looked at.
     pub location: Option<Location>,
@@ -115,7 +114,6 @@ pub struct Note {
     pub text: String,
 }
 
-/// The result of checking the form.
 #[derive(Debug, Clone)]
 pub struct Review {
     pub args: Vec<String>,
@@ -136,7 +134,6 @@ impl Review {
 pub const SHORTCUTS: [&str; 3] = ["psychopy", "builder", "coder"];
 
 impl Form {
-    /// The form as the installer's defaults leave it.
     pub fn new(ctx: &Context) -> Form {
         let d = |key: &str| ctx.default_of(key).to_string();
         let shortcuts = d("DESKTOP_SHORTCUTS");
@@ -207,12 +204,12 @@ pub fn default_venv_name(form: &Form, facts: &Facts) -> String {
     }
 }
 
-/// The venv name as the installer will get it: blanks become underscores, as the old GUI did.
+/// Blanks become underscores.
 pub fn clean_venv_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join("_")
 }
 
-/// The install directory the way main() resolves it: ~ expanded, relative to the working directory, no trailing /.
+/// The install directory as main() resolves it: ~ expanded, absolute, no trailing /.
 pub fn resolve_install_dir(dir: &str, home: &str, cwd: &Path) -> String {
     let dir = dir.trim();
     let expanded = if dir == "~" {
@@ -235,7 +232,6 @@ pub fn resolve_install_dir(dir: &str, home: &str, cwd: &Path) -> String {
     }
 }
 
-/// The additional packages, cleaned up, or why they can't be used.
 fn parse_packages(text: &str) -> Result<String, String> {
     let mut packages = Vec::new();
     for package in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -259,7 +255,38 @@ fn version_problem(label: &str, version: &str) -> Option<String> {
     }
 }
 
-/// Checks the form and builds the installer arguments, in the order --help lists them.
+/// Checks a typed version and adds `--FLAG=VERSION` unless it is the default; false when it can't be used.
+/// `special` values such as 'latest' are taken without looking them up.
+#[allow(clippy::too_many_arguments)]
+fn version_arg(
+    label: &str,
+    version: &str,
+    default: &str,
+    flag: &str,
+    known: &Option<HashSet<String>>,
+    special: &[&str],
+    args: &mut Vec<String>,
+    note: &mut impl FnMut(Section, Level, String),
+) -> bool {
+    if let Some(problem) = version_problem(label, version) {
+        note(Section::Versions, Level::Error, problem);
+        return false;
+    }
+    if version != default {
+        args.push(format!("--{flag}={version}"));
+    }
+    if special.contains(&version) {
+        return true;
+    }
+    match unknown_release(known, version, label) {
+        Some(problem) => {
+            note(Section::Versions, Level::Error, problem);
+            false
+        }
+        None => true,
+    }
+}
+
 /// Free space, whether sudo is needed for the folder, and the installations already there.
 fn location_notes(
     place: &Location,
@@ -356,6 +383,7 @@ fn location_notes(
     }
 }
 
+/// Checks the form and builds the installer arguments, in the order --help lists them.
 pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
     let mut notes = Vec::new();
     let mut args: Vec<String> = Vec::new();
@@ -368,7 +396,6 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
     };
     let classic = !form.studio;
 
-    // --- App and versions ---
     let psychopy = form.psychopy_version.trim();
     let python = form.python_version.trim();
     let resolved_psychopy = resolved(psychopy, &facts.psychopy_latest);
@@ -381,20 +408,16 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
             Level::Info,
             "PsychoPy Studio is a single AppImage that brings its own Python and packages.".into(),
         );
-        let studio = form.studio_version.trim();
-        if let Some(problem) = version_problem("PsychoPy Studio", studio) {
-            note(Section::Versions, Level::Error, problem);
-        } else {
-            if studio != ctx.default_of("STUDIO_VERSION") {
-                args.push(format!("--studio-version={studio}"));
-            }
-            if studio != "latest"
-                && let Some(problem) =
-                    unknown_release(&facts.studio_versions, studio, "PsychoPy Studio")
-            {
-                note(Section::Versions, Level::Error, problem);
-            }
-        }
+        version_arg(
+            "PsychoPy Studio",
+            form.studio_version.trim(),
+            ctx.default_of("STUDIO_VERSION"),
+            "studio-version",
+            &facts.studio_versions,
+            &["latest"],
+            &mut args,
+            &mut note,
+        );
     } else {
         if let Some(problem) = version_problem("PsychoPy", psychopy) {
             note(Section::Versions, Level::Error, problem);
@@ -450,18 +473,16 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
                 .is_some_and(|v| versions::is_greater(v, "2026.1.99"));
         let app = form.app_version.trim();
         if shows_app_version {
-            if let Some(problem) = version_problem("PsychoPy App", app) {
-                note(Section::Versions, Level::Error, problem);
-            } else {
-                if app != ctx.default_of("PSYCHOPY_APP_VERSION") {
-                    args.push(format!("--psychopy-app-version={app}"));
-                }
-                if app != "latest"
-                    && let Some(problem) = unknown_release(&facts.app_versions, app, "PsychoPy App")
-                {
-                    note(Section::Versions, Level::Error, problem);
-                }
-            }
+            version_arg(
+                "PsychoPy App",
+                app,
+                ctx.default_of("PSYCHOPY_APP_VERSION"),
+                "psychopy-app-version",
+                &facts.app_versions,
+                &["latest"],
+                &mut args,
+                &mut note,
+            );
         }
 
         match versions::python_minor(python) {
@@ -534,21 +555,17 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
         }
 
         let wx = form.wx_version.trim();
-        if let Some(problem) = version_problem("wxPython", wx) {
-            note(Section::Versions, Level::Error, problem);
-        } else {
-            if wx != default_wx(ctx, python) {
-                args.push(format!("--wxpython-version={wx}"));
-            }
-            let known_wx = wx == "git" || unknown_release(&facts.wx_versions, wx, "").is_none();
-            if !known_wx {
-                note(
-                    Section::Versions,
-                    Level::Error,
-                    format!("wxPython {wx} doesn't exist."),
-                );
-            }
-            if known_wx && form.wx_source == WxSource::Auto {
+        if version_arg(
+            "wxPython",
+            wx,
+            &default_wx(ctx, python),
+            "wxpython-version",
+            &facts.wx_versions,
+            &["git"],
+            &mut args,
+            &mut note,
+        ) {
+            if form.wx_source == WxSource::Auto {
                 let system = if facts.os_name.is_empty() {
                     "this system".to_string()
                 } else {
@@ -647,7 +664,6 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
         }
     }
 
-    // --- Location ---
     let install_dir = form.install_dir.trim();
     if install_dir.is_empty() {
         note(
@@ -722,7 +738,6 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
         location_notes(place, form, &leaf, facts.root, &mut note);
     }
 
-    // --- Packages ---
     if classic {
         match parse_packages(&form.additional_packages) {
             Err(problem) => note(Section::Advanced, Level::Error, problem),
@@ -755,7 +770,6 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
         }
     }
 
-    // --- Sudo and interaction ---
     let sudo = form.sudo_mode.as_str();
     if form.non_interactive {
         // --non-interactive implies auto; 'ask' can't work without prompts.
@@ -767,7 +781,6 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
         args.push(format!("--sudo-mode={sudo}"));
     }
 
-    // --- Shortcuts and options ---
     let shortcuts = if form.studio {
         if form.shortcut_psychopy {
             "psychopy".to_string()
@@ -819,7 +832,7 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
                 .into(),
         );
     }
-    // The checkbox only shows for an existing folder, so a tick left from another folder doesn't count.
+    // The checkbox only shows for an existing folder.
     if form.force_overwrite && target_exists {
         args.push("--force-overwrite".into());
     }

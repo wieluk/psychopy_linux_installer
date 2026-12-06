@@ -28,8 +28,10 @@ release_id=$(curl -sSf "${auth[@]}" "${api}/releases/tags/${WHEEL_RELEASE}" | jq
 # Every asset of the store, page by page.
 store_assets() {
     local page=1 assets
-    while assets=$(curl -sSf "${auth[@]}" "${api}/releases/${release_id}/assets?per_page=100&page=${page}") &&
-        [ "$(jq length <<<"${assets}")" -gt 0 ]; do
+    while true; do
+        # A failed request ends the list too.
+        assets=$(curl -sSf "${auth[@]}" "${api}/releases/${release_id}/assets?per_page=100&page=${page}") || break
+        [ "$(jq length <<<"${assets}")" -gt 0 ] || break
         jq -c '.[]' <<<"${assets}"
         page=$((page + 1))
     done

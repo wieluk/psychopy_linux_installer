@@ -1,5 +1,4 @@
-//! Version lists and wheel checks from PyPI, python.org, GitHub and extras.wxpython.org.
-//! Every function returns an error string instead of failing: the form works without any of them.
+//! Version lists and wheel checks; failures are error strings, since the form works without them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -20,13 +19,11 @@ pub struct PypiInfo {
     pub linux_wheels: HashMap<String, Vec<String>>,
 }
 
-/// One agent with the system's CA certificates (proxies that inspect TLS install theirs there),
-/// and one with Mozilla's, for systems whose certificate store can't be read.
+/// Agents with the system's certificates (for TLS-inspecting proxies), then Mozilla's.
 fn agents() -> &'static [Agent] {
     static AGENTS: OnceLock<Vec<Agent>> = OnceLock::new();
     AGENTS.get_or_init(|| {
-        // ring builds without CMake; post-quantum key exchange, the reason it is deprecated, doesn't matter for
-        // reading public version lists.
+        // ring builds without CMake; its missing post-quantum key exchange doesn't matter here.
         #[allow(deprecated)]
         let crypto = Arc::new(rustls::crypto::ring::default_provider());
         let agent = |roots: RootCerts| {
@@ -211,22 +208,26 @@ pub fn is_wx_wheel(name: &str, wx: &str, abi: &str, arch: &str) -> bool {
         && name.contains(arch)
 }
 
-/// Whether a wheel index page lists a wxPython wheel for this version, Python and machine,
-/// as select_wxpython_wheel_index checks it.
+/// Whether a wheel index page lists a matching wxPython wheel.
 pub fn page_has_wheel(html: &str, wx: &str, abi: &str, arch: &str) -> bool {
     html.split(['"', '>', '<', '/', '#'])
         .any(|part| is_wx_wheel(part, wx, abi, arch))
+}
+
+fn folder_has_wheel(dir: &str, wx: &str, abi: &str, arch: &str) -> Option<bool> {
+    Some(
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .any(|e| is_wx_wheel(&e.file_name().to_string_lossy(), wx, abi, arch)),
+    )
 }
 
 /// Whether a wheel index (a URL or a local folder) has a matching wheel; None when it can't be read.
 pub fn index_has_wheel(index: &str, wx: &str, python: &str, arch: &str) -> Option<bool> {
     let abi = versions::python_abi(python);
     if !(index.starts_with("https://") || index.starts_with("http://")) {
-        let dir = std::fs::read_dir(index).ok()?;
-        return Some(
-            dir.flatten()
-                .any(|e| is_wx_wheel(&e.file_name().to_string_lossy(), wx, &abi, arch)),
-        );
+        return folder_has_wheel(index, wx, &abi, arch);
     }
     let url = if index.ends_with('/') {
         index.to_string()
@@ -237,8 +238,7 @@ pub fn index_has_wheel(index: &str, wx: &str, python: &str, arch: &str) -> Optio
     Some(page_has_wheel(&html, wx, &abi, arch))
 }
 
-/// Whether a PsychoPy version that isn't on PyPI is a tag of its GitHub repository, which the
-/// installer also takes (check_pypi_for_version); None when GitHub can't be asked.
+/// Whether a version missing on PyPI is a GitHub tag, which the installer also takes; None when unknown.
 pub fn psychopy_tag_exists(version: &str) -> Option<bool> {
     match get(&format!(
         "https://api.github.com/repos/psychopy/psychopy/git/refs/tags/{version}"
@@ -253,13 +253,10 @@ pub fn psychopy_tag_exists(version: &str) -> Option<bool> {
 /// Where the installer looks for a prebuilt wxPython, in its order (install_prebuilt_wxpython).
 #[derive(Debug, Clone, Default)]
 pub struct WheelSources {
-    /// Wheels an earlier run built for this system.
+    /// Wheels kept by earlier runs.
     pub local_dir: String,
-    /// PyPI's Linux wheels of the chosen version.
     pub pypi_wheels: Vec<String>,
-    /// extras.wxpython.org's folder for this system.
     pub extras_page: String,
-    /// The installer's wheel pages for this system and the ones it is based on.
     pub wheel_pages: Vec<String>,
 }
 
@@ -271,12 +268,8 @@ pub fn find_prebuilt_wx(
     arch: &str,
 ) -> Option<String> {
     let abi = versions::python_abi(python);
-    if let Ok(dir) = std::fs::read_dir(&sources.local_dir)
-        && dir
-            .flatten()
-            .any(|e| is_wx_wheel(&e.file_name().to_string_lossy(), wx, &abi, arch))
-    {
-        return Some("a wheel built by an earlier installation".into());
+    if folder_has_wheel(&sources.local_dir, wx, &abi, arch) == Some(true) {
+        return Some("a wheel kept by an earlier installation".into());
     }
     if sources
         .pypi_wheels
@@ -394,7 +387,7 @@ mod tests {
         };
         assert_eq!(
             find_prebuilt_wx(&sources, "4.2.1", "3.9.2", "x86_64").as_deref(),
-            Some("a wheel built by an earlier installation")
+            Some("a wheel kept by an earlier installation")
         );
         assert_eq!(find_prebuilt_wx(&sources, "4.2.1", "3.10", "x86_64"), None);
         std::fs::remove_dir_all(&dir).unwrap();

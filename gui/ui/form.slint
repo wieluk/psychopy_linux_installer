@@ -1,8 +1,8 @@
-// The installer's main window: every option on one page, the result and the command in a fixed bar below.
+// The main window: every option on one page, the command in a bar below.
 
 import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { ProgressPage, QuestionOverlay, Session } from "progress.slint";
-import { Card, ChoiceField, FieldLabel, Hint, LabeledChoice, NoteItem, Notes, OptionTile, RadioOption, Theme } from "common.slint";
+import { Card, ChoiceField, FieldLabel, Hint, LabeledChoice, NoteItem, Notes, OptionTile, PathField, RadioOption, Theme } from "common.slint";
 
 export struct UserItem {
     name: string,
@@ -111,7 +111,6 @@ export component FormWindow inherits Window {
         }
 
         VerticalLayout {
-            // ---------- Header ----------
             HorizontalLayout {
                 padding-left: 24px;
                 padding-right: 24px;
@@ -157,7 +156,6 @@ export component FormWindow inherits Window {
                 target-path: root.target-path;
             }
 
-            // ---------- Options ----------
             if root.page == 0: sv := ScrollView {
                 vertical-stretch: 1;
                 content-width: self.visible-width;
@@ -295,23 +293,16 @@ export component FormWindow inherits Window {
                                     text: "Folder";
                                 }
 
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    LineEdit {
-                                        text <=> root.install-dir;
-                                        placeholder-text: "/opt/psychopy";
-                                        horizontal-stretch: 1;
-                                        accessible-label: "Installation folder";
-                                        edited => {
-                                            root.changed();
-                                        }
+                                PathField {
+                                    text <=> root.install-dir;
+                                    placeholder: "/opt/psychopy";
+                                    label: "Installation folder";
+                                    can-browse: root.browse-available;
+                                    edited => {
+                                        root.changed();
                                     }
-
-                                    if root.browse-available: Button {
-                                        text: "Browse…";
-                                        clicked => {
-                                            root.browse-install-dir();
-                                        }
+                                    browse => {
+                                        root.browse-install-dir();
                                     }
                                 }
                             }
@@ -452,7 +443,6 @@ export component FormWindow inherits Window {
                         }
                     }
 
-                    // ---------- Advanced ----------
                     Card {
                         VerticalLayout {
                             spacing: 2px;
@@ -481,7 +471,6 @@ export component FormWindow inherits Window {
                                     spacing: 10px;
                                     VerticalLayout {
                                         alignment: center;
-                                        // Drawn, so it doesn't depend on a font having the arrow glyphs.
                                         Path {
                                             width: 12px;
                                             height: 12px;
@@ -565,23 +554,16 @@ export component FormWindow inherits Window {
                                         text: "requirements.txt";
                                     }
 
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        LineEdit {
-                                            text <=> root.requirements-file;
-                                            placeholder-text: "None";
-                                            horizontal-stretch: 1;
-                                            accessible-label: "Requirements file";
-                                            edited => {
-                                                root.changed();
-                                            }
+                                    PathField {
+                                        text <=> root.requirements-file;
+                                        placeholder: "None";
+                                        label: "Requirements file";
+                                        can-browse: root.browse-available;
+                                        edited => {
+                                            root.changed();
                                         }
-
-                                        if root.browse-available: Button {
-                                            text: "Browse…";
-                                            clicked => {
-                                                root.browse-requirements();
-                                            }
+                                        browse => {
+                                            root.browse-requirements();
                                         }
                                     }
                                 }
@@ -730,7 +712,6 @@ export component FormWindow inherits Window {
                 }
             }
 
-            // ---------- Summary bar ----------
             if root.page == 0: Rectangle {
                 height: 1px;
                 background: Theme.card-border;
@@ -765,7 +746,6 @@ export component FormWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 8px;
-                        // Wraps, so the options show and not just the installer's path; selectable for copying.
                         Rectangle {
                             horizontal-stretch: 1;
                             border-radius: 4px;

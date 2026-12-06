@@ -37,13 +37,6 @@ if [ "$(printf '%s\n' "${newest}" "${max_glibc}" | sort -V | tail -n1)" != "${ma
     exit 1
 fi
 
-# The installer refuses a binary that speaks another protocol, so a mismatch would silently disable the GUI.
-installer_protocol=$(sed -n 's/^GUI_PROTOCOL=\([0-9]*\)$/\1/p' "${repo}/psychopy_linux_installer")
-if [ "$("${bin}" --protocol)" != "${installer_protocol}" ]; then
-    echo "ERROR: The GUI speaks protocol $("${bin}" --protocol), the installer expects ${installer_protocol}." >&2
-    exit 1
-fi
-
 mkdir -p "${out}"
 gzip -9 -n -c "${bin}" >"${out}/${asset}.gz"
 (cd "${out}" && sha256sum "${asset}.gz" >"${asset}.gz.sha256")

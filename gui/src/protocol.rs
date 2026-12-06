@@ -1,12 +1,7 @@
-//! What the installer and the GUI exchange: NUL-separated KEY=VALUE pairs in, NUL-separated CLI arguments out.
-//! NUL can't occur in arguments, so values need no escaping in either direction.
+//! The installer's input (NUL-separated KEY=VALUE pairs) and the form's output (NUL-separated arguments).
 
 use std::collections::HashMap;
 use std::io::{self, Read};
-
-/// Bumped whenever the input keys or the session's requests change meaning; the installer refuses a binary
-/// with another one.
-pub const PROTOCOL: u32 = 1;
 
 /// The installer's view of things: defaults, users and paths.
 #[derive(Debug, Clone, Default)]
@@ -22,14 +17,12 @@ pub struct Context {
     pub wx_extras_url: String,
     /// The machine, as wheels name it: x86_64 or aarch64.
     pub arch: String,
-    /// This system as detect_os_version names it: os_version (ubuntu-24) keys the local wheel cache,
-    /// os_name (ubuntu-24.04) is for messages, extras_folder is its extras.wxpython.org folder.
+    /// As detect_os_version names them: ubuntu-24 (the wheel cache), ubuntu-24.04, its extras folder.
     pub os_version: String,
     pub os_name: String,
     pub extras_folder: String,
-    /// The installer's wxPython wheel pages for this system and the systems it is based on.
     pub wheel_pages: Vec<String>,
-    /// Screenshot states for CI: 'advanced' (expanded), 'dark' (dark theme), 'tall' (the whole page).
+    /// Preview states for CI: 'advanced' (expanded), 'dark' (dark theme), 'tall' (the whole page).
     pub preview: Vec<String>,
 }
 
@@ -84,7 +77,6 @@ impl Context {
     }
 }
 
-/// The installer's input, read whole before any window opens.
 pub fn read_stdin() -> io::Result<Vec<u8>> {
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input)?;

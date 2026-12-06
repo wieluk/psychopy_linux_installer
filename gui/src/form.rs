@@ -1,5 +1,4 @@
-//! The main window: fills it from the installer's defaults, keeps the checks and the command up to date,
-//! and loads version lists in the background so the window opens at once and works offline.
+//! The form: the installer's defaults, live checks and command, and version lists loaded in the background.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -47,9 +46,8 @@ struct State {
     wx_follows_python: bool,
     last_python: String,
     last_wx: String,
-    /// The wheel index, wxPython and Python the last wheel check was for.
+    /// What the last wheel index and prebuilt-wheel checks were for.
     wheel_checked: Option<(String, String, String)>,
-    /// The wxPython, Python, wheel cache folder and PyPI state the last prebuilt-wheel check was for.
     prebuilt_checked: Option<PrebuiltKey>,
     pending: usize,
     problems: Vec<String>,
@@ -64,80 +62,40 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|cell| cell.borrow_mut().as_mut().map(f))
 }
 
-// ---------- dropdowns ----------
-
 fn strings_model(items: &[String]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
         items.iter().map(SharedString::from).collect::<Vec<_>>(),
     ))
 }
 
-fn get_choice(ui: &FormWindow, field: Field) -> (ModelRc<SharedString>, i32, SharedString) {
-    match field {
-        Field::Psychopy => (
-            ui.get_psychopy_model(),
-            ui.get_psychopy_index(),
-            ui.get_psychopy_custom(),
-        ),
-        Field::App => (ui.get_app_model(), ui.get_app_index(), ui.get_app_custom()),
-        Field::Python => (
-            ui.get_python_model(),
-            ui.get_python_index(),
-            ui.get_python_custom(),
-        ),
-        Field::Wx => (ui.get_wx_model(), ui.get_wx_index(), ui.get_wx_custom()),
-        Field::Studio => (
-            ui.get_studio_model(),
-            ui.get_studio_index(),
-            ui.get_studio_custom(),
-        ),
-        Field::WxIndex => (
-            ui.get_wxindex_model(),
-            ui.get_wxindex_index(),
-            ui.get_wxindex_custom(),
-        ),
-    }
+/// Each dropdown's entries, chosen index and "Other…" text.
+macro_rules! choices {
+    ($($field:ident: $gm:ident $gi:ident $gc:ident, $sm:ident $si:ident $sc:ident;)*) => {
+        fn get_choice(ui: &FormWindow, field: Field) -> (ModelRc<SharedString>, i32, SharedString) {
+            match field {
+                $(Field::$field => (ui.$gm(), ui.$gi(), ui.$gc()),)*
+            }
+        }
+
+        fn set_choice_parts(ui: &FormWindow, field: Field, model: ModelRc<SharedString>, index: i32, custom: SharedString) {
+            match field {
+                $(Field::$field => {
+                    ui.$sm(model);
+                    ui.$si(index);
+                    ui.$sc(custom);
+                })*
+            }
+        }
+    };
 }
 
-fn set_choice_parts(
-    ui: &FormWindow,
-    field: Field,
-    model: ModelRc<SharedString>,
-    index: i32,
-    custom: SharedString,
-) {
-    match field {
-        Field::Psychopy => {
-            ui.set_psychopy_model(model);
-            ui.set_psychopy_index(index);
-            ui.set_psychopy_custom(custom);
-        }
-        Field::App => {
-            ui.set_app_model(model);
-            ui.set_app_index(index);
-            ui.set_app_custom(custom);
-        }
-        Field::Python => {
-            ui.set_python_model(model);
-            ui.set_python_index(index);
-            ui.set_python_custom(custom);
-        }
-        Field::Wx => {
-            ui.set_wx_model(model);
-            ui.set_wx_index(index);
-            ui.set_wx_custom(custom);
-        }
-        Field::Studio => {
-            ui.set_studio_model(model);
-            ui.set_studio_index(index);
-            ui.set_studio_custom(custom);
-        }
-        Field::WxIndex => {
-            ui.set_wxindex_model(model);
-            ui.set_wxindex_index(index);
-            ui.set_wxindex_custom(custom);
-        }
-    }
+choices! {
+    Psychopy: get_psychopy_model get_psychopy_index get_psychopy_custom, set_psychopy_model set_psychopy_index set_psychopy_custom;
+    App: get_app_model get_app_index get_app_custom, set_app_model set_app_index set_app_custom;
+    Python: get_python_model get_python_index get_python_custom, set_python_model set_python_index set_python_custom;
+    Wx: get_wx_model get_wx_index get_wx_custom, set_wx_model set_wx_index set_wx_custom;
+    Studio: get_studio_model get_studio_index get_studio_custom, set_studio_model set_studio_index set_studio_custom;
+    WxIndex: get_wxindex_model get_wxindex_index get_wxindex_custom, set_wxindex_model set_wxindex_index set_wxindex_custom;
 }
 
 /// "latest (2026.2.5)" says which release 'latest' is; the option's value stays 'latest'.
@@ -198,22 +156,31 @@ fn set_choice(ui: &FormWindow, field: Field, items: &[String], value: &str) {
 const PSYCHOPY_SERIES: usize = 5;
 const OTHER_SERIES: usize = 3;
 
-/// 'latest', the newest release of the last few series, and git.
+/// 'latest' and the newest release of each of the last few series.
+fn latest_entries(latest: &Option<String>, versions: &[String], series: usize) -> Vec<String> {
+    let mut entries = vec![latest_label(latest)];
+    entries.extend(versions::recent_series(versions, series));
+    entries
+}
+
+fn info_versions(info: &Option<PypiInfo>) -> &[String] {
+    info.as_ref()
+        .map(|i| i.versions.as_slice())
+        .unwrap_or_default()
+}
+
 fn psychopy_entries(st: &State) -> Vec<String> {
-    let mut entries = vec![latest_label(&st.facts.psychopy_latest)];
-    if let Some(info) = &st.psychopy {
-        entries.extend(versions::recent_series(&info.versions, PSYCHOPY_SERIES));
-    }
+    let mut entries = latest_entries(
+        &st.facts.psychopy_latest,
+        info_versions(&st.psychopy),
+        PSYCHOPY_SERIES,
+    );
     entries.push("git".to_string());
     entries
 }
 
 fn app_entries(st: &State) -> Vec<String> {
-    let mut entries = vec![latest_label(&st.facts.app_latest)];
-    if let Some(info) = &st.app {
-        entries.extend(versions::recent_series(&info.versions, OTHER_SERIES));
-    }
-    entries
+    latest_entries(&st.facts.app_latest, info_versions(&st.app), OTHER_SERIES)
 }
 
 /// The default first, then the other tested minors; a patch release goes under "Other…".
@@ -249,9 +216,7 @@ fn wx_entries(st: &State, python: &str) -> Vec<String> {
 }
 
 fn studio_entries(st: &State) -> Vec<String> {
-    let mut entries = vec![latest_label(&st.facts.studio_latest)];
-    entries.extend(versions::recent_series(&st.studio_versions, OTHER_SERIES));
-    entries
+    latest_entries(&st.facts.studio_latest, &st.studio_versions, OTHER_SERIES)
 }
 
 /// The extras.wxpython.org folder for this system, as suggested_wxpython_wheel_url picks it.
@@ -288,8 +253,6 @@ fn wx_index_value(ui: &FormWindow, extras_url: &str) -> String {
         _ => String::new(),
     }
 }
-
-// ---------- reading and checking the form ----------
 
 fn read_form(ui: &FormWindow, st: &State) -> Form {
     let users: Vec<String> = st
@@ -388,7 +351,6 @@ fn refresh(ui: &FormWindow) {
         }
 
         let form = read_form(ui, st);
-        // Looked at again whenever the folder changes; a missing folder costs a few stat calls.
         let base = model::resolve_install_dir(&form.install_dir, &st.ctx.home, &st.cwd);
         if !form.install_dir.trim().is_empty()
             && st.facts.location.as_ref().is_none_or(|l| l.base != base)
@@ -524,12 +486,10 @@ fn refresh(ui: &FormWindow) {
         for job in jobs {
             start(ui, job);
         }
-        // Shows "checking…" at once; the jobs just started aren't started again.
+        // Shows "checking…" at once.
         refresh(ui);
     }
 }
-
-// ---------- background work ----------
 
 enum Job {
     Pypi(&'static str),
@@ -672,21 +632,27 @@ fn apply(weak: Weak<FormWindow>, answer: Answer, counted: bool) {
     refresh(&ui);
 }
 
-// ---------- file choosers ----------
-
 /// The desktop portal's file chooser needs a session bus; without one the paths are typed.
-fn portal_possible() -> bool {
+pub(crate) fn portal_possible() -> bool {
     std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
         || std::env::var_os("XDG_RUNTIME_DIR")
             .is_some_and(|dir| Path::new(&dir).join("bus").exists())
 }
 
-fn browse(
+/// Opens the desktop's file chooser at the nearest existing folder of `current` and passes on the pick.
+pub(crate) fn browse(
     ui: &FormWindow,
     folder: bool,
-    start_dir: String,
+    current: &str,
     apply: impl FnOnce(&FormWindow, String) + Send + 'static,
 ) {
+    let start = if current.trim().is_empty() {
+        with_state(|st| st.ctx.home.clone()).unwrap_or_default()
+    } else {
+        location::existing_ancestor(Path::new(current.trim()))
+            .to_string_lossy()
+            .to_string()
+    };
     let weak = ui.as_weak();
     thread::spawn(move || {
         let mut dialog = rfd::FileDialog::new().set_title(if folder {
@@ -694,8 +660,8 @@ fn browse(
         } else {
             "Choose a file"
         });
-        if Path::new(&start_dir).is_dir() {
-            dialog = dialog.set_directory(&start_dir);
+        if Path::new(&start).is_dir() {
+            dialog = dialog.set_directory(&start);
         }
         let picked = if folder {
             dialog.pick_folder()
@@ -714,24 +680,7 @@ fn browse(
     });
 }
 
-/// The nearest existing folder of a path, to open a file chooser in.
-fn existing_parent(path: &str, home: &str) -> String {
-    let mut candidate = PathBuf::from(if path.trim().is_empty() {
-        home
-    } else {
-        path.trim()
-    });
-    while !candidate.is_dir() {
-        if !candidate.pop() {
-            return home.to_string();
-        }
-    }
-    candidate.to_string_lossy().to_string()
-}
-
-// ---------- the window ----------
-
-/// Whether a CI screenshot state such as 'dark' or 'progress' was asked for.
+/// Whether a CI preview state such as 'dark' or 'progress' was asked for.
 pub fn preview(name: &str) -> bool {
     with_state(|st| st.ctx.preview.iter().any(|p| p == name)).unwrap_or(false)
 }
@@ -748,8 +697,7 @@ pub fn chosen_args(ui: &FormWindow) -> Option<Vec<String>> {
     })
 }
 
-/// Sizes the window to fit 1024x768 screens; wrapped text would otherwise make it as wide as its longest paragraph.
-/// A 'tall' preview shows the whole page in one screenshot.
+/// Fits 1024x768 screens; a 'tall' preview shows the whole page.
 pub fn set_size(ui: &FormWindow) {
     ui.window().set_size(slint::LogicalSize::new(
         960.0,
@@ -757,7 +705,7 @@ pub fn set_size(ui: &FormWindow) {
     ));
 }
 
-/// The form with its data, checks and version lists; the caller decides what Install, Cancel and closing do.
+/// The form, filled in; the caller decides what Install, Cancel and closing do.
 pub fn build(ctx: Context) -> Result<FormWindow, slint::PlatformError> {
     let ui = FormWindow::new()?;
     let form = Form::new(&ctx);
@@ -862,58 +810,31 @@ pub fn build(ctx: Context) -> Result<FormWindow, slint::PlatformError> {
     let max_minor = state.ctx.python_max_tested_minor;
     STATE.with(|cell| *cell.borrow_mut() = Some(state));
 
-    {
-        let weak = ui.as_weak();
-        ui.on_changed(move || {
-            if let Some(ui) = weak.upgrade() {
-                refresh(&ui);
+    ui.on_changed(with_ui!(&ui, |ui| refresh(&ui)));
+    ui.on_user_toggled(with_ui!(&ui, |ui, index, checked| {
+        with_state(|st| {
+            if let Some(mut row) = st.users.row_data(index as usize) {
+                row.checked = checked;
+                st.users.set_row_data(index as usize, row);
             }
         });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_user_toggled(move |index, checked| {
-            let Some(ui) = weak.upgrade() else { return };
-            with_state(|st| {
-                if let Some(mut row) = st.users.row_data(index as usize) {
-                    row.checked = checked;
-                    st.users.set_row_data(index as usize, row);
-                }
-            });
-            refresh(&ui);
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_browse_install_dir(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let home = with_state(|st| st.ctx.home.clone()).unwrap_or_default();
-            let start = existing_parent(&ui.get_install_dir(), &home);
-            browse(&ui, true, start, |ui, path| ui.set_install_dir(path.into()));
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_browse_requirements(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let home = with_state(|st| st.ctx.home.clone()).unwrap_or_default();
-            let start = existing_parent(&ui.get_requirements_file(), &home);
-            browse(&ui, false, start, |ui, path| {
-                ui.set_requirements_file(path.into())
-            });
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_browse_wx_index(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let home = with_state(|st| st.ctx.home.clone()).unwrap_or_default();
-            let start = existing_parent(&ui.get_wxindex_custom(), &home);
-            browse(&ui, true, start, |ui, path| {
-                ui.set_wxindex_custom(path.into())
-            });
-        });
-    }
+        refresh(&ui);
+    }));
+    ui.on_browse_install_dir(with_ui!(&ui, |ui| {
+        browse(&ui, true, &ui.get_install_dir(), |ui, path| {
+            ui.set_install_dir(path.into())
+        })
+    }));
+    ui.on_browse_requirements(with_ui!(&ui, |ui| {
+        browse(&ui, false, &ui.get_requirements_file(), |ui, path| {
+            ui.set_requirements_file(path.into())
+        })
+    }));
+    ui.on_browse_wx_index(with_ui!(&ui, |ui| {
+        browse(&ui, true, &ui.get_wxindex_custom(), |ui, path| {
+            ui.set_wxindex_custom(path.into())
+        })
+    }));
     refresh(&ui);
     for job in [
         Job::Pypi("psychopy"),
