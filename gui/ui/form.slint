@@ -190,7 +190,7 @@ export component FormWindow inherits Window {
 
                     Card {
                         title: "Versions";
-                        subtitle: root.studio ? "" : "'latest' is the newest release on PyPI. Choose 'Other…' to type any version.";
+                        subtitle: root.studio ? "Choose 'Other…' to enter any version; it is checked right away." : "'latest' is the newest release. Choose 'Other…' to enter any version, for Python also a patch release such as 3.10.12; it is checked right away.";
                         if !root.studio: GridLayout {
                             spacing-horizontal: 12px;
                             spacing-vertical: 10px;

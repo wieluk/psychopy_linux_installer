@@ -421,6 +421,8 @@ gui_input="$(tr '\0' '\n' <"${FAKE_INPUT}")"
 assert_contains "the form gets the installer version" "${gui_input}" "version=${SCRIPT_VERSION}"
 assert_contains "the form gets the defaults" "${gui_input}" "default.INSTALL_DIR=${DEFAULT_OPTS[INSTALL_DIR]}"
 assert_contains "the form gets the protocol's other keys" "${gui_input}" "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}"
+assert_contains "the form gets the system's name" "${gui_input}" "os_version="
+assert_contains "the form gets this release's wheel pages" "${gui_input}" "wheel_page=${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/"
 
 # prompt_user in GUI mode; reads the terminal answer from stdin when no window can ask.
 prompt_case() {

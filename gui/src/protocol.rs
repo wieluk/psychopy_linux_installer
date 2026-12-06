@@ -19,6 +19,15 @@ pub struct Context {
     pub wx_legacy_version: String,
     pub python_max_tested_minor: u64,
     pub wx_extras_url: String,
+    /// The machine, as wheels name it: x86_64 or aarch64.
+    pub arch: String,
+    /// This system as detect_os_version names it: os_version (ubuntu-24) keys the local wheel cache,
+    /// os_name (ubuntu-24.04) is for messages, extras_folder is its extras.wxpython.org folder.
+    pub os_version: String,
+    pub os_name: String,
+    pub extras_folder: String,
+    /// This release's wxPython wheel pages for this system and the systems it is based on.
+    pub wheel_pages: Vec<String>,
     /// Screenshot states for CI: 'advanced' (expanded), 'dark' (dark theme), 'tall' (the whole page).
     pub preview: Vec<String>,
 }
@@ -31,6 +40,7 @@ impl Context {
     pub fn parse(input: &[u8]) -> Context {
         let mut ctx = Context {
             python_max_tested_minor: 11,
+            arch: std::env::consts::ARCH.to_string(),
             ..Context::default()
         };
         for entry in input.split(|&b| b == 0) {
@@ -55,6 +65,11 @@ impl Context {
                         value.parse().unwrap_or(ctx.python_max_tested_minor)
                 }
                 "wx_extras_url" => ctx.wx_extras_url = value.trim_end_matches('/').to_string(),
+                "arch" => ctx.arch = value,
+                "os_version" if value != "unknown" => ctx.os_version = value,
+                "os_name" if value != "unknown" => ctx.os_name = value,
+                "extras_folder" if value != "unknown" => ctx.extras_folder = value,
+                "wheel_page" if !value.is_empty() => ctx.wheel_pages.push(value),
                 "preview" => ctx.preview = value.split(',').map(|v| v.trim().to_string()).collect(),
                 _ => {}
             }
@@ -121,6 +136,19 @@ mod tests {
         assert_eq!(ctx.home, "/home/bob");
         assert_eq!(ctx.python_max_tested_minor, 12);
         assert_eq!(ctx.wx_extras_url, "https://x/y");
+    }
+
+    #[test]
+    fn parses_system_keys() {
+        let ctx = Context::parse(
+            b"arch=aarch64\0os_version=ubuntu-24\0os_name=ubuntu-24.04\0extras_folder=ubuntu-24.04\0wheel_page=https://a/ubuntu24/\0wheel_page=https://a/debian12/\0",
+        );
+        assert_eq!(ctx.arch, "aarch64");
+        assert_eq!(ctx.os_name, "ubuntu-24.04");
+        assert_eq!(ctx.wheel_pages.len(), 2);
+        let unknown = Context::parse(b"os_version=unknown\0");
+        assert!(unknown.os_version.is_empty());
+        assert_eq!(unknown.arch, std::env::consts::ARCH);
     }
 
     #[test]

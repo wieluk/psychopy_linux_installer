@@ -245,7 +245,8 @@ option_given() {
 installer_file() {
     local path
     path=$(readlink -f "${0}")
-    [[ "${path}" != /dev/fd/* && "${path}" != /proc/*/fd/* && "${path}" != *pipe:* ]] && printf '%s' "${path}"
+    # Under 'bash -c' ${0} is just 'bash'.
+    [[ "${path}" != /dev/fd/* && "${path}" != /proc/*/fd/* && "${path}" != *pipe:* ]] && [ -f "${path}" ] && printf '%s' "${path}"
 }
 
 # Python 3.8 and 3.9 need the original attrdict and get WXPYTHON_LEGACY_VERSION, the newest wxPython with prebuilt wheels for them.
@@ -818,10 +819,17 @@ setup_gui() {
 }
 
 # The form's input: NUL-separated KEY=VALUE pairs, read by gui/src/protocol.rs.
+# The system's names and wheel pages let the form tell whether wxPython will be built, as install_prebuilt_wxpython decides.
 gui_inputs() {
-    local key user
+    local key user os_tag
+    # Its warnings go to stdout, which is the form's input here.
+    detect_os_version >/dev/null
     printf '%s\0' "version=${SCRIPT_VERSION}" "current_user=${CURRENT_USER}" "home=${HOME}" "installer=$(installer_file)" \
-        "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}" "python_max_tested_minor=${PYTHON_MAX_TESTED_MINOR}" "wx_extras_url=${WX_EXTRAS_URL}"
+        "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}" "python_max_tested_minor=${PYTHON_MAX_TESTED_MINOR}" "wx_extras_url=${WX_EXTRAS_URL}" \
+        "arch=$(uname -m)" "os_version=${OS_VERSION}" "os_name=${OS_VERSION_FULL}" "extras_folder=${OS_VERSION_LINK}"
+    for os_tag in $(github_wheel_os_tags); do
+        printf 'wheel_page=%s\0' "${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/$(wheel_page_name "${os_tag}")/"
+    done
     for key in "${!DEFAULT_OPTS[@]}"; do
         printf 'default.%s=%s\0' "${key}" "${DEFAULT_OPTS[${key}]}"
     done

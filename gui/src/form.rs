@@ -9,7 +9,7 @@ use std::thread;
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 
 use crate::fetch::{self, PypiInfo};
-use crate::model::{self, Facts, Form, Level, Note, Section, WxSource};
+use crate::model::{self, Facts, Form, Level, Note, Prebuilt, Section, WxSource};
 use crate::protocol::{self, Context};
 use crate::versions;
 use crate::{FormWindow, NoteItem, Outcome, UserItem, snapshot};
@@ -28,6 +28,8 @@ enum Field {
     WxIndex,
 }
 
+type PrebuiltKey = (String, String, String, bool);
+
 struct State {
     ctx: Context,
     cwd: PathBuf,
@@ -35,7 +37,6 @@ struct State {
     psychopy: Option<PypiInfo>,
     app: Option<PypiInfo>,
     wx: Option<PypiInfo>,
-    python_patches: Vec<String>,
     studio_versions: Vec<String>,
     extras_folders: Vec<String>,
     studio_requested: bool,
@@ -47,6 +48,8 @@ struct State {
     last_wx: String,
     /// The wheel index, wxPython and Python the last wheel check was for.
     wheel_checked: Option<(String, String, String)>,
+    /// The wxPython, Python, wheel cache folder and PyPI state the last prebuilt-wheel check was for.
+    prebuilt_checked: Option<PrebuiltKey>,
     pending: usize,
     problems: Vec<String>,
     last_preview: String,
@@ -174,10 +177,15 @@ fn set_choice(ui: &FormWindow, field: Field, items: &[String], value: &str) {
     );
 }
 
+/// How many release series the dropdowns list; any other version goes under "Other…".
+const PSYCHOPY_SERIES: usize = 5;
+const OTHER_SERIES: usize = 3;
+
+/// 'latest', the newest release of the last few series, and git.
 fn psychopy_entries(st: &State) -> Vec<String> {
     let mut entries = vec!["latest".to_string()];
     if let Some(info) = &st.psychopy {
-        entries.extend(info.versions.iter().cloned());
+        entries.extend(versions::recent_series(&info.versions, PSYCHOPY_SERIES));
     }
     entries.push("git".to_string());
     entries
@@ -186,12 +194,12 @@ fn psychopy_entries(st: &State) -> Vec<String> {
 fn app_entries(st: &State) -> Vec<String> {
     let mut entries = vec!["latest".to_string()];
     if let Some(info) = &st.app {
-        entries.extend(info.versions.iter().cloned());
+        entries.extend(versions::recent_series(&info.versions, OTHER_SERIES));
     }
     entries
 }
 
-/// The default first, the other tested minors next, then every patch release.
+/// The default first, then the other tested minors; a patch release goes under "Other…".
 fn python_entries(st: &State) -> Vec<String> {
     let default = st.ctx.default_of("PYTHON_VERSION").to_string();
     let mut entries = vec![default.clone()];
@@ -201,7 +209,6 @@ fn python_entries(st: &State) -> Vec<String> {
             entries.push(version);
         }
     }
-    entries.extend(st.python_patches.iter().cloned());
     entries
 }
 
@@ -211,22 +218,22 @@ fn wx_entries(st: &State, python: &str) -> Vec<String> {
     let mut entries = vec![default.clone()];
     if let Some(info) = &st.wx {
         let legacy = versions::is_legacy_python(python);
-        entries.extend(
-            info.versions
-                .iter()
-                .filter(|v| {
-                    **v != default
-                        && (!legacy || !versions::is_greater(v, &st.ctx.wx_legacy_version))
-                })
-                .cloned(),
-        );
+        let usable: Vec<String> = info
+            .versions
+            .iter()
+            .filter(|v| {
+                **v != default && (!legacy || !versions::is_greater(v, &st.ctx.wx_legacy_version))
+            })
+            .cloned()
+            .collect();
+        entries.extend(versions::recent_series(&usable, OTHER_SERIES));
     }
     entries
 }
 
 fn studio_entries(st: &State) -> Vec<String> {
     let mut entries = vec!["latest".to_string()];
-    entries.extend(st.studio_versions.iter().cloned());
+    entries.extend(versions::recent_series(&st.studio_versions, OTHER_SERIES));
     entries
 }
 
@@ -407,6 +414,68 @@ fn refresh(ui: &FormWindow) {
             st.studio_requested = true;
             jobs.push(Job::Studio);
         }
+        // A typed PsychoPy version that isn't on PyPI may still be a GitHub tag.
+        let psychopy = form.psychopy_version.as_str();
+        if !form.studio
+            && !matches!(psychopy, "latest" | "git" | "")
+            && st
+                .facts
+                .psychopy_versions
+                .as_ref()
+                .is_some_and(|known| !known.contains(psychopy))
+            && !st.facts.psychopy_tags.contains_key(psychopy)
+        {
+            st.facts.psychopy_tags.insert(psychopy.to_string(), None);
+            jobs.push(Job::Tag(psychopy.to_string()));
+        }
+        // Where wxPython would come from, so the form can say whether it gets built.
+        let wx_known = st
+            .facts
+            .wx_versions
+            .as_ref()
+            .is_none_or(|known| known.contains(&form.wx_version));
+        if !form.studio
+            && form.wx_source == WxSource::Auto
+            && form.wx_version != "git"
+            && wx_known
+            && versions::python_minor(&form.python_version).is_some()
+        {
+            let base = model::resolve_install_dir(&form.install_dir, &st.ctx.home, &st.cwd);
+            let local_dir = if st.ctx.os_version.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{}/.uv/wxpython-wheels/{}",
+                    base.trim_end_matches('/'),
+                    st.ctx.os_version
+                )
+            };
+            let key: PrebuiltKey = (
+                form.wx_version.clone(),
+                form.python_version.clone(),
+                local_dir.clone(),
+                st.wx.is_some(),
+            );
+            if st.prebuilt_checked.as_ref() != Some(&key) {
+                st.prebuilt_checked = Some(key.clone());
+                st.facts.wx_prebuilt = Prebuilt::Checking;
+                let sources = fetch::WheelSources {
+                    local_dir,
+                    pypi_wheels: st
+                        .wx
+                        .as_ref()
+                        .and_then(|info| info.linux_wheels.get(&form.wx_version).cloned())
+                        .unwrap_or_default(),
+                    extras_page: if st.ctx.extras_folder.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/{}/", st.ctx.wx_extras_url, st.ctx.extras_folder)
+                    },
+                    release_pages: st.ctx.wheel_pages.clone(),
+                };
+                jobs.push(Job::Prebuilt(key, sources, st.ctx.arch.clone()));
+            }
+        }
         if !form.studio && form.wx_source == WxSource::Index {
             if !st.extras_requested {
                 st.extras_requested = true;
@@ -420,15 +489,19 @@ fn refresh(ui: &FormWindow) {
             if !form.wx_index.is_empty() && st.wheel_checked.as_ref() != Some(&key) {
                 st.wheel_checked = Some(key.clone());
                 st.facts.wx_index_has_wheel = None;
-                jobs.push(Job::Wheel(key));
+                jobs.push(Job::Wheel(key, st.ctx.arch.clone()));
             }
         }
         (jobs, review.args)
     });
-    if let Some((jobs, _)) = follow_up {
+    if let Some((jobs, _)) = follow_up
+        && !jobs.is_empty()
+    {
         for job in jobs {
             start(ui, job);
         }
+        // Shows "checking…" at once; the jobs just started aren't started again.
+        refresh(ui);
     }
 }
 
@@ -439,7 +512,9 @@ enum Job {
     Python(u64),
     Studio,
     Extras(String),
-    Wheel((String, String, String)),
+    Wheel((String, String, String), String),
+    Tag(String),
+    Prebuilt(PrebuiltKey, fetch::WheelSources, String),
 }
 
 enum Answer {
@@ -448,10 +523,16 @@ enum Answer {
     Studio(Result<Vec<String>, String>),
     Extras(Result<Vec<String>, String>),
     Wheel((String, String, String), Option<bool>),
+    Tag(String, Option<bool>),
+    Prebuilt(PrebuiltKey, Option<String>),
 }
 
 fn start(ui: &FormWindow, job: Job) {
-    let counts = !matches!(job, Job::Wheel(_));
+    // Only the version lists count as "loading"; the checks show their own notes.
+    let counts = matches!(
+        job,
+        Job::Pypi(_) | Job::Python(_) | Job::Studio | Job::Extras(_)
+    );
     if counts {
         with_state(|st| st.pending += 1);
         ui.set_status_text("Loading version lists…".into());
@@ -463,9 +544,17 @@ fn start(ui: &FormWindow, job: Job) {
             Job::Python(max_minor) => Answer::Python(fetch::python_versions(max_minor)),
             Job::Studio => Answer::Studio(fetch::studio_versions()),
             Job::Extras(url) => Answer::Extras(fetch::extras_folders(&url)),
-            Job::Wheel(key) => {
-                let has = fetch::index_has_wheel(&key.0, &key.1, &key.2);
+            Job::Wheel(key, arch) => {
+                let has = fetch::index_has_wheel(&key.0, &key.1, &key.2, &arch);
                 Answer::Wheel(key, has)
+            }
+            Job::Tag(version) => {
+                let exists = fetch::psychopy_tag_exists(&version);
+                Answer::Tag(version, exists)
+            }
+            Job::Prebuilt(key, sources, arch) => {
+                let found = fetch::find_prebuilt_wx(&sources, &key.0, &key.1, &arch);
+                Answer::Prebuilt(key, found)
             }
         };
         let _ = slint::invoke_from_event_loop(move || apply(weak, answer, counts));
@@ -484,6 +573,7 @@ fn apply(weak: Weak<FormWindow>, answer: Answer, counted: bool) {
                 let current = choice_value(&ui, Field::Psychopy);
                 st.facts.psychopy_latest = Some(info.latest.clone()).filter(|v| !v.is_empty());
                 st.facts.psychopy_requires = info.requires_python.clone();
+                st.facts.psychopy_versions = Some(info.versions.iter().cloned().collect());
                 st.psychopy = Some(info);
                 set_choice(&ui, Field::Psychopy, &psychopy_entries(st), &current);
             }
@@ -491,25 +581,26 @@ fn apply(weak: Weak<FormWindow>, answer: Answer, counted: bool) {
                 let current = choice_value(&ui, Field::App);
                 st.facts.app_latest = Some(info.latest.clone()).filter(|v| !v.is_empty());
                 st.facts.app_requires = info.requires_python.clone();
+                st.facts.app_versions = Some(info.versions.iter().cloned().collect());
                 st.app = Some(info);
                 set_choice(&ui, Field::App, &app_entries(st), &current);
             }
             Answer::Pypi(_, Ok(info)) => {
                 let current = choice_value(&ui, Field::Wx);
+                st.facts.wx_versions = Some(info.versions.iter().cloned().collect());
                 st.wx = Some(info);
                 let python = choice_value(&ui, Field::Python);
                 set_choice(&ui, Field::Wx, &wx_entries(st, &python), &current);
             }
             Answer::Pypi(package, Err(e)) => problem(&format!("PyPI {package}"), e),
             Answer::Python(Ok(patches)) => {
-                let current = choice_value(&ui, Field::Python);
-                st.python_patches = patches;
-                set_choice(&ui, Field::Python, &python_entries(st), &current);
+                st.facts.python_patches = Some(patches.into_iter().collect());
             }
             Answer::Python(Err(e)) => problem("python.org", e),
             Answer::Studio(Ok(found)) => {
                 let current = choice_value(&ui, Field::Studio);
                 st.facts.studio_latest = found.first().cloned();
+                st.facts.studio_versions = Some(found.iter().cloned().collect());
                 st.studio_versions = found;
                 set_choice(&ui, Field::Studio, &studio_entries(st), &current);
             }
@@ -538,6 +629,18 @@ fn apply(weak: Weak<FormWindow>, answer: Answer, counted: bool) {
             Answer::Wheel(key, has) => {
                 if st.wheel_checked.as_ref() == Some(&key) {
                     st.facts.wx_index_has_wheel = has;
+                }
+            }
+            Answer::Tag(version, exists) => {
+                st.facts.psychopy_tags.insert(version, exists);
+            }
+            Answer::Prebuilt(key, found) => {
+                // Only the answer for the current choice counts; an older one may arrive late.
+                if st.prebuilt_checked.as_ref() == Some(&key) {
+                    st.facts.wx_prebuilt = match found {
+                        Some(source) => Prebuilt::From(source),
+                        None => Prebuilt::Missing,
+                    };
                 }
             }
         }
@@ -624,11 +727,13 @@ pub fn run(
 
     let state = State {
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-        facts: Facts::default(),
+        facts: Facts {
+            os_name: ctx.os_name.clone(),
+            ..Facts::default()
+        },
         psychopy: None,
         app: None,
         wx: None,
-        python_patches: Vec::new(),
         studio_versions: Vec::new(),
         extras_folders: Vec::new(),
         studio_requested: false,
@@ -638,6 +743,7 @@ pub fn run(
         last_python: form.python_version.clone(),
         last_wx: form.wx_version.clone(),
         wheel_checked: None,
+        prebuilt_checked: None,
         pending: 0,
         problems: Vec::new(),
         last_preview: String::new(),

@@ -72,6 +72,32 @@ pub fn sort_desc(versions: &mut [String]) {
     });
 }
 
+/// A final release such as 4.2.1, not 4.2.1rc1 or 4.2.1.dev3.
+pub fn is_final(version: &str) -> bool {
+    !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// The newest final release of each of the newest `limit` series, a series being the first two numbers
+/// (2026.2.x, 4.3.x). `versions` must be sorted newest first.
+pub fn recent_series(versions: &[String], limit: usize) -> Vec<String> {
+    let mut picked: Vec<String> = Vec::new();
+    let mut series: Vec<Vec<u64>> = Vec::new();
+    for version in versions.iter().filter(|v| is_final(v)) {
+        let Some(numbers) = release(version) else {
+            continue;
+        };
+        let key: Vec<u64> = numbers.iter().take(2).copied().collect();
+        if !series.contains(&key) {
+            series.push(key);
+            picked.push(version.clone());
+            if picked.len() == limit {
+                break;
+            }
+        }
+    }
+    picked
+}
+
 /// Python 3.8 and 3.9 get the legacy wxPython, as in is_legacy_python.
 pub fn is_legacy_python(python: &str) -> bool {
     matches!(
@@ -207,6 +233,27 @@ mod tests {
                 "4.2.9"
             ]
         );
+    }
+
+    #[test]
+    fn recent_series_keeps_the_newest_of_each() {
+        let v: Vec<String> = [
+            "2026.2.5",
+            "2026.2.4",
+            "2026.2.0rc1",
+            "2026.1.3",
+            "2025.2.4",
+            "2025.2.3",
+            "2025.1.1",
+            "2024.2.4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(recent_series(&v, 3), ["2026.2.5", "2026.1.3", "2025.2.4"]);
+        assert_eq!(recent_series(&v, 10).len(), 5);
+        let rc_only: Vec<String> = vec!["4.4.0rc1".into(), "4.3.2".into()];
+        assert_eq!(recent_series(&rc_only, 2), ["4.3.2"]);
     }
 
     #[test]

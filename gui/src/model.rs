@@ -1,6 +1,6 @@
 //! The form's choices, the arguments they become, and the checks the installer would otherwise fail on later.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::protocol::Context;
@@ -53,6 +53,34 @@ pub struct Facts {
     pub studio_latest: Option<String>,
     /// Whether the chosen wheel index has a matching wheel: None while unknown.
     pub wx_index_has_wheel: Option<bool>,
+    /// Every release of each, to check a typed version right away; None until loaded.
+    pub psychopy_versions: Option<HashSet<String>>,
+    pub app_versions: Option<HashSet<String>>,
+    pub wx_versions: Option<HashSet<String>>,
+    pub studio_versions: Option<HashSet<String>>,
+    /// Python patch releases (3.x.y) on python.org for the tested minors.
+    pub python_patches: Option<HashSet<String>>,
+    /// PsychoPy versions not on PyPI looked up as GitHub tags: None while asking or when GitHub can't be asked.
+    pub psychopy_tags: HashMap<String, Option<bool>>,
+    /// Where a prebuilt wxPython for the chosen versions would come from.
+    pub wx_prebuilt: Prebuilt,
+    /// This system as the installer names it, e.g. ubuntu-24.04.
+    pub os_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Prebuilt {
+    #[default]
+    Unknown,
+    Checking,
+    From(String),
+    Missing,
+}
+
+/// Why a typed version isn't one of the known releases; nothing while the list isn't loaded.
+fn unknown_release(known: &Option<HashSet<String>>, version: &str, what: &str) -> Option<String> {
+    let known = known.as_ref()?;
+    (!known.contains(version)).then(|| format!("{what} {version} doesn't exist."))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,14 +279,53 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
         let studio = form.studio_version.trim();
         if let Some(problem) = version_problem("PsychoPy Studio", studio) {
             note(Section::Versions, Level::Error, problem);
-        } else if studio != ctx.default_of("STUDIO_VERSION") {
-            args.push(format!("--studio-version={studio}"));
+        } else {
+            if studio != ctx.default_of("STUDIO_VERSION") {
+                args.push(format!("--studio-version={studio}"));
+            }
+            if studio != "latest"
+                && let Some(problem) =
+                    unknown_release(&facts.studio_versions, studio, "PsychoPy Studio")
+            {
+                note(Section::Versions, Level::Error, problem);
+            }
         }
     } else {
         if let Some(problem) = version_problem("PsychoPy", psychopy) {
             note(Section::Versions, Level::Error, problem);
-        } else if psychopy != ctx.default_of("PSYCHOPY_VERSION") {
-            args.push(format!("--psychopy-version={psychopy}"));
+        } else {
+            if psychopy != ctx.default_of("PSYCHOPY_VERSION") {
+                args.push(format!("--psychopy-version={psychopy}"));
+            }
+            // The installer also takes a tag of PsychoPy's GitHub repository (check_pypi_for_version).
+            if psychopy != "latest"
+                && psychopy != "git"
+                && unknown_release(&facts.psychopy_versions, psychopy, "").is_some()
+            {
+                match facts.psychopy_tags.get(psychopy) {
+                    Some(Some(true)) => note(
+                        Section::Versions,
+                        Level::Info,
+                        format!(
+                            "PsychoPy {psychopy} isn't on PyPI; it will be installed from its GitHub tag."
+                        ),
+                    ),
+                    Some(Some(false)) => note(
+                        Section::Versions,
+                        Level::Error,
+                        format!(
+                            "PsychoPy {psychopy} doesn't exist, neither on PyPI nor as a GitHub tag."
+                        ),
+                    ),
+                    _ => note(
+                        Section::Versions,
+                        Level::Info,
+                        format!(
+                            "PsychoPy {psychopy} isn't on PyPI; checking GitHub for a tag of that name…"
+                        ),
+                    ),
+                }
+            }
         }
 
         if let Some(version) = &resolved_psychopy
@@ -280,8 +347,15 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
         if shows_app_version {
             if let Some(problem) = version_problem("PsychoPy App", app) {
                 note(Section::Versions, Level::Error, problem);
-            } else if app != ctx.default_of("PSYCHOPY_APP_VERSION") {
-                args.push(format!("--psychopy-app-version={app}"));
+            } else {
+                if app != ctx.default_of("PSYCHOPY_APP_VERSION") {
+                    args.push(format!("--psychopy-app-version={app}"));
+                }
+                if app != "latest"
+                    && let Some(problem) = unknown_release(&facts.app_versions, app, "PsychoPy App")
+                {
+                    note(Section::Versions, Level::Error, problem);
+                }
             }
         }
 
@@ -297,6 +371,13 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
                 "PsychoPy needs Python 3.8 or newer.".into(),
             ),
             Some(minor) => {
+                // A full version must exist on python.org; uv picks the patch release of a minor itself.
+                if python.split('.').count() == 3
+                    && minor <= ctx.python_max_tested_minor
+                    && let Some(problem) = unknown_release(&facts.python_patches, python, "Python")
+                {
+                    note(Section::Versions, Level::Error, problem);
+                }
                 if minor > ctx.python_max_tested_minor {
                     note(
                         Section::Versions,
@@ -353,6 +434,49 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
         } else {
             if wx != default_wx(ctx, python) {
                 args.push(format!("--wxpython-version={wx}"));
+            }
+            let known_wx = wx == "git" || unknown_release(&facts.wx_versions, wx, "").is_none();
+            if !known_wx {
+                note(
+                    Section::Versions,
+                    Level::Error,
+                    format!("wxPython {wx} doesn't exist."),
+                );
+            }
+            if known_wx && form.wx_source == WxSource::Auto {
+                let system = if facts.os_name.is_empty() {
+                    "this system".to_string()
+                } else {
+                    facts.os_name.clone()
+                };
+                match &facts.wx_prebuilt {
+                    _ if wx == "git" => note(
+                        Section::Versions,
+                        Level::Warning,
+                        "wxPython from git is built from source, which takes 30 minutes or more."
+                            .into(),
+                    ),
+                    Prebuilt::From(source) => note(
+                        Section::Versions,
+                        Level::Info,
+                        format!(
+                            "A prebuilt wxPython {wx} for Python {python} on {system} comes from {source}; no build needed."
+                        ),
+                    ),
+                    Prebuilt::Missing => note(
+                        Section::Versions,
+                        Level::Warning,
+                        format!(
+                            "There is no prebuilt wxPython {wx} for Python {python} on {system}, so it will be built from source, which takes 30 minutes or more."
+                        ),
+                    ),
+                    Prebuilt::Checking => note(
+                        Section::Versions,
+                        Level::Info,
+                        format!("Checking for a prebuilt wxPython {wx} for Python {python}…"),
+                    ),
+                    Prebuilt::Unknown => {}
+                }
             }
             if versions::is_legacy_python(python) {
                 if versions::is_greater(wx, &ctx.wx_legacy_version) {
@@ -790,6 +914,74 @@ mod tests {
         assert!(r.first_error().unwrap().text.contains("3.9 or newer"));
         f.psychopy_version = "git".into();
         assert!(!review(&f, &facts, &ctx, Path::new("/")).shows_app_version);
+    }
+
+    fn set(items: &[&str]) -> Option<HashSet<String>> {
+        Some(items.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn typed_versions_are_checked_against_the_releases() {
+        let ctx = ctx();
+        let mut f = Form::new(&ctx);
+        let mut facts = Facts {
+            psychopy_versions: set(&["2024.2.4"]),
+            wx_versions: set(&["4.3.2", "4.2.1"]),
+            python_patches: set(&["3.10.12"]),
+            ..Facts::default()
+        };
+        let errors = |f: &Form, facts: &Facts| {
+            review(f, facts, &ctx, Path::new("/"))
+                .notes
+                .into_iter()
+                .filter(|n| n.level == Level::Error)
+                .map(|n| n.text)
+                .collect::<Vec<_>>()
+        };
+        f.psychopy_version = "2024.2.4".into();
+        f.python_version = "3.10.12".into();
+        assert!(errors(&f, &facts).is_empty());
+        f.python_version = "3.10.99".into();
+        assert_eq!(errors(&f, &facts), ["Python 3.10.99 doesn't exist."]);
+        f.python_version = "3.10".into();
+        f.wx_version = "9.9".into();
+        assert_eq!(errors(&f, &facts), ["wxPython 9.9 doesn't exist."]);
+        f.wx_version = "4.3.2".into();
+        f.psychopy_version = "2099.1.0".into();
+        assert!(
+            errors(&f, &facts).is_empty(),
+            "unknown until GitHub answers"
+        );
+        facts.psychopy_tags.insert("2099.1.0".into(), Some(false));
+        assert_eq!(errors(&f, &facts).len(), 1);
+        facts.psychopy_tags.insert("2099.1.0".into(), Some(true));
+        assert!(errors(&f, &facts).is_empty());
+        // Nothing is checked before the lists are loaded.
+        f.python_version = "3.10.99".into();
+        assert!(errors(&f, &Facts::default()).is_empty());
+    }
+
+    #[test]
+    fn says_whether_wxpython_is_built() {
+        let ctx = ctx();
+        let f = Form::new(&ctx);
+        let mut facts = Facts {
+            os_name: "ubuntu-24.04".into(),
+            wx_prebuilt: Prebuilt::Missing,
+            ..Facts::default()
+        };
+        let note = |facts: &Facts| review(&f, facts, &ctx, Path::new("/")).notes;
+        assert!(
+            note(&facts)
+                .iter()
+                .any(|n| n.level == Level::Warning && n.text.contains("built from source"))
+        );
+        facts.wx_prebuilt = Prebuilt::From("this installer's release".into());
+        assert!(
+            note(&facts)
+                .iter()
+                .any(|n| n.level == Level::Info && n.text.contains("no build needed"))
+        );
     }
 
     #[test]

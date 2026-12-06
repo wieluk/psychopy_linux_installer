@@ -11,12 +11,13 @@ use ureq::{Agent, Proxy};
 
 use crate::versions;
 
-/// A package's versions on PyPI, newest first, with each one's requires_python.
+/// A package's versions on PyPI, newest first, with each one's requires_python and Linux wheel files.
 #[derive(Debug, Clone, Default)]
 pub struct PypiInfo {
     pub latest: String,
     pub versions: Vec<String>,
     pub requires_python: HashMap<String, String>,
+    pub linux_wheels: HashMap<String, Vec<String>>,
 }
 
 /// One agent with the system's CA certificates (proxies that inspect TLS install theirs there),
@@ -101,6 +102,15 @@ pub fn parse_pypi(json: &str) -> Result<PypiInfo, String> {
             if let Some(spec) = files.iter().find_map(|f| f["requires_python"].as_str()) {
                 info.requires_python
                     .insert(version.clone(), spec.to_string());
+            }
+            let wheels: Vec<String> = files
+                .iter()
+                .filter_map(|f| f["filename"].as_str())
+                .filter(|name| name.ends_with(".whl") && name.contains("linux"))
+                .map(str::to_string)
+                .collect();
+            if !wheels.is_empty() {
+                info.linux_wheels.insert(version.clone(), wheels);
             }
             info.versions.push(version.clone());
         }
@@ -192,22 +202,31 @@ pub fn extras_folders(extras_url: &str) -> Result<Vec<String>, String> {
     Ok(folders)
 }
 
-/// Whether a wheel index page lists a wxPython wheel for this version and Python, as select_wxpython_wheel_index checks.
-pub fn page_has_wheel(html: &str, wx: &str, abi: &str) -> bool {
-    let wanted = format!("wxpython-{}-", wx.to_lowercase());
-    html.lines().any(|line| {
-        let line = line.to_lowercase();
-        line.find(&wanted).is_some_and(|start| {
-            let rest = &line[start..];
-            rest.find(abi).is_some_and(|i| rest[i..].contains(".whl"))
-        })
-    })
+/// Whether a wheel file name is wxPython `wx` for this Python ABI and machine, as uv would pick it.
+pub fn is_wx_wheel(name: &str, wx: &str, abi: &str, arch: &str) -> bool {
+    let name = name.to_lowercase();
+    name.starts_with(&format!("wxpython-{}-", wx.to_lowercase()))
+        && name.ends_with(".whl")
+        && name.contains(&format!("-{abi}-"))
+        && name.contains(arch)
 }
 
-/// None for indexes that can't be checked (local folders, unreachable pages).
-pub fn index_has_wheel(index: &str, wx: &str, python: &str) -> Option<bool> {
+/// Whether a wheel index page lists a wxPython wheel for this version, Python and machine,
+/// as select_wxpython_wheel_index checks it.
+pub fn page_has_wheel(html: &str, wx: &str, abi: &str, arch: &str) -> bool {
+    html.split(['"', '>', '<', '/', '#'])
+        .any(|part| is_wx_wheel(part, wx, abi, arch))
+}
+
+/// Whether a wheel index (a URL or a local folder) has a matching wheel; None when it can't be read.
+pub fn index_has_wheel(index: &str, wx: &str, python: &str, arch: &str) -> Option<bool> {
+    let abi = versions::python_abi(python);
     if !(index.starts_with("https://") || index.starts_with("http://")) {
-        return None;
+        let dir = std::fs::read_dir(index).ok()?;
+        return Some(
+            dir.flatten()
+                .any(|e| is_wx_wheel(&e.file_name().to_string_lossy(), wx, &abi, arch)),
+        );
     }
     let url = if index.ends_with('/') {
         index.to_string()
@@ -215,7 +234,68 @@ pub fn index_has_wheel(index: &str, wx: &str, python: &str) -> Option<bool> {
         format!("{index}/")
     };
     let html = get(&url).ok()?;
-    Some(page_has_wheel(&html, wx, &versions::python_abi(python)))
+    Some(page_has_wheel(&html, wx, &abi, arch))
+}
+
+/// Whether a PsychoPy version that isn't on PyPI is a tag of its GitHub repository, which the
+/// installer also takes (check_pypi_for_version); None when GitHub can't be asked.
+pub fn psychopy_tag_exists(version: &str) -> Option<bool> {
+    match get(&format!(
+        "https://api.github.com/repos/psychopy/psychopy/git/refs/tags/{version}"
+    )) {
+        // A prefix matches several tags and gives an array; only an exact tag is an object.
+        Ok(body) => Some(body.trim_start().starts_with('{') && body.contains("\"ref\"")),
+        Err(e) if e.starts_with("HTTP 404") => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Where the installer looks for a prebuilt wxPython, in its order (install_prebuilt_wxpython).
+#[derive(Debug, Clone, Default)]
+pub struct WheelSources {
+    /// Wheels an earlier run built for this system.
+    pub local_dir: String,
+    /// PyPI's Linux wheels of the chosen version.
+    pub pypi_wheels: Vec<String>,
+    /// extras.wxpython.org's folder for this system.
+    pub extras_page: String,
+    /// This installer release's wheel pages for this system and the ones it is based on.
+    pub release_pages: Vec<String>,
+}
+
+/// The first source with a matching wheel, or None when the installer would build wxPython.
+pub fn find_prebuilt_wx(
+    sources: &WheelSources,
+    wx: &str,
+    python: &str,
+    arch: &str,
+) -> Option<String> {
+    let abi = versions::python_abi(python);
+    if let Ok(dir) = std::fs::read_dir(&sources.local_dir)
+        && dir
+            .flatten()
+            .any(|e| is_wx_wheel(&e.file_name().to_string_lossy(), wx, &abi, arch))
+    {
+        return Some("a wheel built by an earlier installation".into());
+    }
+    if sources
+        .pypi_wheels
+        .iter()
+        .any(|name| is_wx_wheel(name, wx, &abi, arch))
+    {
+        return Some("PyPI".into());
+    }
+    if !sources.extras_page.is_empty()
+        && let Ok(html) = get(&sources.extras_page)
+        && page_has_wheel(&html, wx, &abi, arch)
+    {
+        return Some("extras.wxpython.org".into());
+    }
+    sources
+        .release_pages
+        .iter()
+        .any(|page| get(page).is_ok_and(|html| page_has_wheel(&html, wx, &abi, arch)))
+        .then(|| "this installer's release".into())
 }
 
 #[cfg(test)]
@@ -263,10 +343,60 @@ mod tests {
     #[test]
     fn finds_matching_wheels() {
         let html = r#"<a href="wxPython-4.2.1-cp310-cp310-linux_x86_64.whl">x</a>
+<a href="https://github.com/x/releases/download/v3.5.0/wxpython-4.3.2-1ubuntu24-cp310-cp310-linux_x86_64.whl#sha256=ab">w</a>
 <a href="wxPython-4.2.0-cp39-cp39-linux_x86_64.whl">y</a>"#;
-        assert!(page_has_wheel(html, "4.2.1", "cp310"));
-        assert!(!page_has_wheel(html, "4.2.1", "cp39"));
-        assert!(page_has_wheel(html, "4.2.0", "cp39"));
-        assert!(!page_has_wheel(html, "4.3.2", "cp310"));
+        assert!(page_has_wheel(html, "4.2.1", "cp310", "x86_64"));
+        assert!(!page_has_wheel(html, "4.2.1", "cp310", "aarch64"));
+        assert!(!page_has_wheel(html, "4.2.1", "cp39", "x86_64"));
+        assert!(page_has_wheel(html, "4.2.0", "cp39", "x86_64"));
+        assert!(page_has_wheel(html, "4.3.2", "cp310", "x86_64"));
+        assert!(!page_has_wheel(html, "4.3.3", "cp310", "x86_64"));
+        assert!(is_wx_wheel(
+            "wxpython-4.3.2-cp311-cp311-manylinux_2_28_aarch64.whl",
+            "4.3.2",
+            "cp311",
+            "aarch64"
+        ));
+        assert!(!is_wx_wheel(
+            "wxpython-4.3.2-cp311-cp311-win_amd64.whl",
+            "4.3.2",
+            "cp311",
+            "x86_64"
+        ));
+    }
+
+    #[test]
+    fn keeps_pypi_linux_wheels() {
+        let json = r#"{"info":{"version":"1.0"},"releases":{"1.0":[
+            {"filename":"x-1.0-cp310-cp310-win_amd64.whl"},
+            {"filename":"x-1.0-cp310-cp310-manylinux_2_28_x86_64.whl"},{"filename":"x-1.0.tar.gz"}]}}"#;
+        let info = parse_pypi(json).unwrap();
+        assert_eq!(
+            info.linux_wheels["1.0"],
+            ["x-1.0-cp310-cp310-manylinux_2_28_x86_64.whl"]
+        );
+    }
+
+    #[test]
+    fn local_wheel_folders_count_as_indexes() {
+        let dir = std::env::temp_dir().join(format!("wxtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wxPython-4.2.1-cp39-cp39-linux_x86_64.whl"), b"").unwrap();
+        let path = dir.to_string_lossy().to_string();
+        assert_eq!(index_has_wheel(&path, "4.2.1", "3.9", "x86_64"), Some(true));
+        assert_eq!(
+            index_has_wheel(&path, "4.2.1", "3.10", "x86_64"),
+            Some(false)
+        );
+        let sources = WheelSources {
+            local_dir: path,
+            ..WheelSources::default()
+        };
+        assert_eq!(
+            find_prebuilt_wx(&sources, "4.2.1", "3.9.2", "x86_64").as_deref(),
+            Some("a wheel built by an earlier installation")
+        );
+        assert_eq!(find_prebuilt_wx(&sources, "4.2.1", "3.10", "x86_64"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
