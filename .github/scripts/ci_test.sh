@@ -20,8 +20,9 @@ INSTALL="/tmp_dir/psychopy"
 SUDO=""
 [ "$(id -u)" != "0" ] && SUDO="sudo"
 
+# GitHub's Ubuntu images set XDG_CONFIG_HOME to the runner's folder in /etc/environment, which su's login applies too.
 as_test_user() {
-    ${SUDO} su - "${TEST_USER}" -c "$1"
+    ${SUDO} su - "${TEST_USER}" -c "unset XDG_CONFIG_HOME; $1"
 }
 
 package_manager() {
@@ -132,8 +133,9 @@ verify() {
         # Studio is a GUI app; "-v" launches it instead of printing a version, so only check that the wrapper and AppImage are executable.
         as_test_user "[ -x ${INSTALL}/start_psychopy ] && find ${INSTALL} -maxdepth 1 -name 'PsychoPy_Studio_*.AppImage' -executable | grep -q ." ||
             { echo "PsychoPy Studio installation verification failed: wrapper or AppImage missing/not executable."; exit 1; }
-        return 0
     fi
+    as_test_user "[ -e ~/Desktop/psychopy.desktop ]" || { echo "No Desktop shortcut at ~/Desktop/psychopy.desktop"; exit 1; }
+    [ "${kind}" = "studio" ] && return 0
     [ "${version}" = "latest" ] && version=$(curl -s "https://pypi.org/pypi/psychopy/json" | jq -r .info.version)
     [ -n "${version}" ] && pattern+=" ${version}"
     as_test_user "${INSTALL}/start_psychopy -v" | grep -qE "${pattern}" ||
