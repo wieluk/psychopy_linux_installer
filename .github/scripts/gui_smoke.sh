@@ -24,7 +24,7 @@ bin="$(mktemp -d)/psychopy_linux_installer_gui"
 gzip -dc "${gz}" >"${bin}"
 chmod 700 "${bin}"
 
-# Without a display the GUI must say so with exit code 2, which makes the installer fall back to zenity.
+# Without a display the GUI must say so with exit code 2, which the installer reports instead of hanging.
 status=0
 env -u DISPLAY -u WAYLAND_DISPLAY "${bin}" choose --text=x -- a 2>/dev/null || status=$?
 [ "${status}" -eq 2 ] || { echo "ERROR: without a display the GUI exited with ${status}, not 2." >&2; exit 1; }

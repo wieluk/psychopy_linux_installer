@@ -723,10 +723,6 @@ fetch_text() {
     fi
 }
 
-zenity_available() {
-    command -v zenity >/dev/null 2>&1
-}
-
 # The machine name the GUI binaries are built for; fails where none is.
 gui_arch() {
     case "$(uname -m)" in
@@ -801,18 +797,13 @@ prepare_gui_binary() {
     return 1
 }
 
-# Picks what shows --gui: the installer's own GUI, else zenity; sets GUI_BACKEND to rust, zenity or none.
-# PSYCHOPY_INSTALLER_GUI=/path/to/binary uses a local build instead of the release's, =zenity forces zenity.
-setup_gui_backend() {
+# Gets the --gui binary ready: this release's, or a local build named by PSYCHOPY_INSTALLER_GUI=/path/to/binary.
+# Sets GUI_BIN, or leaves it empty and says why in GUI_PROBLEM.
+setup_gui() {
     local override="${PSYCHOPY_INSTALLER_GUI:-}"
-    GUI_BACKEND=none GUI_BIN="" GUI_PROBLEM=""
+    GUI_BIN="" GUI_PROBLEM=""
     if [ -z "${DISPLAY}${WAYLAND_DISPLAY}${WAYLAND_SOCKET}" ]; then
         GUI_PROBLEM="no graphical display (neither DISPLAY nor WAYLAND_DISPLAY is set)"
-        return 0
-    fi
-
-    if [ "${override}" = zenity ]; then
-        :
     elif [ -n "${override}" ]; then
         if [ -x "${override}" ] && gui_binary_works "${override}"; then
             GUI_BIN="${override}"
@@ -823,16 +814,7 @@ setup_gui_backend() {
         log_message "INFO: Downloading the installer GUI ..."
         prepare_gui_binary
     fi
-    if [ -n "${GUI_BIN}" ]; then
-        GUI_BACKEND=rust
-        log log_message "INFO: Using the installer GUI '${GUI_BIN}'."
-        return 0
-    fi
-
-    if zenity_available; then
-        [ -n "${GUI_PROBLEM}" ] && log_message "NOTE: Using zenity instead of the installer GUI: ${GUI_PROBLEM}."
-        GUI_BACKEND=zenity
-    fi
+    [ -n "${GUI_BIN}" ] && log log_message "INFO: Using the installer GUI '${GUI_BIN}'."
 }
 
 # The form's input: NUL-separated KEY=VALUE pairs, read by gui/src/protocol.rs.
@@ -848,9 +830,9 @@ gui_inputs() {
     done < <(get_real_users)
 }
 
-# Shows the installer GUI's form and takes its answer as command-line options; fails when the window can't open.
+# Shows the form and takes its answer as command-line options; closing it ends the installer.
 # The App choice in the form replaces the Studio offer, which therefore counts as decided.
-show_rust_gui() {
+show_gui() {
     local answer_file="${GUI_DIRS[0]:-${WORK_DIR}}/form_answer" status
     local -a chosen_args=()
     gui_inputs | "${GUI_BIN}" form >"${answer_file}" 2>>"${LOG_FILE}"
@@ -858,10 +840,7 @@ show_rust_gui() {
     case "${status}" in
     0) ;;
     1) exit 0 ;;
-    *)
-        log_message "WARNING: The installer GUI could not be shown (exit code ${status}); see '${LOG_FILE}'."
-        return 1
-        ;;
+    *) log_message "ERROR: The installer GUI could not be shown (exit code ${status}). Run the installer without --gui instead (see --help for its options)." ;;
     esac
     mapfile -d '' chosen_args <"${answer_file}"
     rm -f "${answer_file}"
@@ -870,180 +849,28 @@ show_rust_gui() {
     STUDIO_OFFER_DECIDED=true
 }
 
-# Collects the options with the best GUI available; closing it ends the installer.
-show_gui() {
-    if [ "${GUI_BACKEND}" = rust ]; then
-        show_rust_gui && return 0
-        GUI_BACKEND=none
-        zenity_available && GUI_BACKEND=zenity
-    fi
-    [ "${GUI_BACKEND}" = zenity ] || log_message "ERROR: No graphical interface could be shown. Run the installer without --gui instead; see --help for its options." nolog
-    show_zenity_gui
-}
-
-# Asks a question through the GUI and prints the answer: 'choose MESSAGE OPTION...' or 'entry TITLE MESSAGE DEFAULT'.
-# Closing the window ends the installer; fails when no GUI can ask, so the caller asks in the terminal.
+# Asks a question in a window and prints the answer: 'choose MESSAGE OPTION...' or 'entry TITLE MESSAGE DEFAULT'.
+# Closing the window ends the installer; fails when the window can't open, so the caller asks in the terminal.
 gui_prompt() {
     local mode="${1}" answer status
     shift
-    if [ "${GUI_BACKEND}" = rust ]; then
-        if [ "${mode}" = choose ]; then
-            answer=$("${GUI_BIN}" choose --text="${1}" -- "${@:2}" 2>>"${LOG_FILE}")
-        else
-            answer=$("${GUI_BIN}" entry --title="${1}" --text="${2}" --default="${3}" 2>>"${LOG_FILE}")
-        fi
-        status=$?
-        case "${status}" in
-        0)
-            printf '%s' "${answer}"
-            return 0
-            ;;
-        1) exit 0 ;;
-        esac
-        # To stderr: stdout is the answer. The fallback lasts for this prompt only, as prompts run in subshells.
-        log_message "WARNING: The installer GUI failed (exit code ${status}); asking with zenity or in the terminal instead." >&2
-    fi
-    zenity_available || return 1
+    [ -n "${GUI_BIN}" ] || return 1
     if [ "${mode}" = choose ]; then
-        answer=$(gui_choose "" "${1}" "${@:2}") && [ -n "${answer}" ] || exit 0
+        answer=$("${GUI_BIN}" choose --text="${1}" -- "${@:2}" 2>>"${LOG_FILE}")
     else
-        answer=$(gui_dialog --entry --title="${1}" --text="${2}" --entry-text="${3}") && [ -n "${answer}" ] || exit 0
+        answer=$("${GUI_BIN}" entry --title="${1}" --text="${2}" --default="${3}" 2>>"${LOG_FILE}")
     fi
-    printf '%s' "${answer}"
-}
-
-# Shows a zenity dialog and prints the answer without surrounding blanks; fails when it is closed or cancelled.
-gui_dialog() {
-    local answer
-    answer=$(zenity --width=800 --height=500 "${@}") || return 1
-    answer="${answer#"${answer%%[![:space:]]*}"}"
-    printf '%s' "${answer%"${answer##*[![:space:]]}"}"
-}
-
-# Shows a radio list of values with the first one selected, and prints the one picked.
-gui_choose() {
-    local title="${1}" text="${2}" value selected=TRUE
-    local -a rows=()
-    shift 2
-    for value in "${@}"; do
-        rows+=("${selected}" "${value}")
-        selected=FALSE
-    done
-    gui_dialog --list --radiolist --title="${title}" --text="${text}" --column="Select" --column="Value" "${rows[@]}"
-}
-
-# Collects the options with zenity dialogs, where the installer GUI can't run; closing any dialog ends the installer.
-show_zenity_gui() {
-    local chosen options value wx_default
-    local -a rows=() versions=()
-
-    chosen=$(gui_dialog --list --checklist --title="Customize Installation" \
-        --text="Select which options you want to customize. Unchecked options will use defaults." \
-        --column="Select" --column="Option" --column="Default" \
-        FALSE "Install directory" "${DEFAULT_OPTS[INSTALL_DIR]}" \
-        FALSE "Virtual environment name" "PsychoPy-{PSYCHOPY_VERSION}-Python{PYTHON_VERSION}" \
-        FALSE "PsychoPy version" "${DEFAULT_OPTS[PSYCHOPY_VERSION]}" \
-        FALSE "Python version" "${DEFAULT_OPTS[PYTHON_VERSION]}" \
-        FALSE "wxpython version" "${DEFAULT_OPTS[WXPYTHON_VERSION]}" \
-        FALSE "Custom wxPython wheel index" "None" \
-        FALSE "Additional pip packages" "None" \
-        FALSE "Use requirements.txt" "False" \
-        FALSE "Users to install for" "${DEFAULT_OPTS[TARGET_USERS]}" \
-        FALSE "Desktop shortcuts" "${DEFAULT_OPTS[DESKTOP_SHORTCUTS]}" \
-        FALSE "Log level" "${DEFAULT_OPTS[LOG_LEVEL]}") || exit 0
-
-    if [[ "${chosen}" == *"Install directory"* ]]; then
-        INSTALL_DIR=$(gui_dialog --file-selection --directory --title="Select Installation Directory" --filename="${DEFAULT_OPTS[INSTALL_DIR]}/") || exit 0
-    fi
-    if [[ "${chosen}" == *"Virtual environment name"* ]]; then
-        VENV_NAME=$(gui_dialog --entry --title="Virtual Environment Name" --entry-text="psychopy" \
-            --text="Enter a name for the virtual environment folder.\n\n\nNotes:\nSpaces in the name will be replaced with underscores.\nThe name cannot be 'python' or any existing system command, as it will be used in your PATH.\n\n") || exit 0
-        VENV_NAME=${VENV_NAME//[[:space:]]/_}
-    fi
-    if [[ "${chosen}" == *"PsychoPy version"* ]]; then
-        mapfile -t versions < <(fetch_versions_from_pypi psychopy)
-        PSYCHOPY_VERSION=$(gui_choose "PsychoPy Version" "Select the PsychoPy version:" "${DEFAULT_OPTS[PSYCHOPY_VERSION]}" "${versions[@]}" git) || exit 0
-    fi
-
-    # Resolved now to know whether Studio applies; without curl and jq (installed later) main offers Studio instead.
-    if [ "${PSYCHOPY_VERSION:-latest}" = "latest" ] && command -v curl >/dev/null && command -v jq >/dev/null; then
-        get_latest_pypi_version "psychopy" PSYCHOPY_VERSION
-    fi
-    maybe_offer_studio
-
-    if [ "${STUDIO}" = false ]; then
-        if [[ "${chosen}" == *"Python version"* ]]; then
-            mapfile -t versions < <(curl -s "${CURL_RETRY_OPTS[@]}" "https://www.python.org/ftp/python/" |
-                grep -oP '(?<=href=")[^/]+(?=/")' | grep -E '^(3\.(8|9|10|11)\.)' | sort -Vr)
-            PYTHON_VERSION=$(gui_choose "Select Python Version" "Choose the Python version for this installation." 3.10 3.11 3.9 3.8 "${versions[@]}") || exit 0
-        fi
-        if [[ "${chosen}" == *"wxpython version"* ]]; then
-            wx_default=$(default_wxpython_version "${PYTHON_VERSION}")
-            mapfile -t versions < <(fetch_versions_from_pypi wxPython | grep -vxF "${wx_default}")
-            if is_legacy_python "${PYTHON_VERSION}"; then
-                log_message "INFO: Python ${PYTHON_VERSION} selected. Only wxPython versions up to ${WXPYTHON_LEGACY_VERSION} are compatible (4.2.5+ requires Python >=3.10)."
-                mapfile -t versions < <(printf '%s\n' "${versions[@]}" | awk -v max="${WXPYTHON_LEGACY_VERSION}" '$1 <= max')
-            fi
-            WXPYTHON_VERSION=$(gui_choose "Select wxPython Version" "Choose the wxPython version for this installation." "${wx_default}" "${versions[@]}") || exit 0
-        fi
-        if [[ "${chosen}" == *"Custom wxPython wheel index"* ]]; then
-            WXPYTHON_WHEEL_INDEX=$(select_wxpython_wheel_index) || exit 0
-            [ -z "${WXPYTHON_WHEEL_INDEX}" ] && BUILD_WXPYTHON=true
-        fi
-        if [[ "${chosen}" == *"Additional pip packages"* ]]; then
-            ADDITIONAL_PACKAGES=$(gui_dialog --entry --title="Additional Packages" --entry-text="" \
-                --text="Specify additional pip packages to install (comma-separated).\n\nExample:\npsychopy-bids,another-package==1.2.3,package3\n\n") || exit 0
-        fi
-        if [[ "${chosen}" == *"Use requirements.txt"* ]]; then
-            REQUIREMENTS_FILE=$(gui_dialog --file-selection --title="Select requirements.txt" --file-filter="requirements.txt | *.txt") || exit 0
-        fi
-    fi
-
-    if [[ "${chosen}" == *"Users to install for"* ]]; then
-        rows=()
-        while read -r value; do
-            rows+=("$([ "${value}" = "${DEFAULT_OPTS[TARGET_USERS]}" ] && echo TRUE || echo FALSE)" "${value}")
-        done < <(get_real_users)
-        value=$(gui_dialog --list --checklist --title="Select Users for Installation" --text="Select one or more users to install PsychoPy for:" \
-            --column="Select" --column="User" "${rows[@]}") && [ -n "${value}" ] || exit 0
-        IFS='|' read -ra TARGET_USERS <<<"${value}"
-    fi
-    if [[ "${chosen}" == *"Desktop shortcuts"* ]]; then
-        value=$(gui_dialog --list --checklist --title="Select Desktop Shortcuts to Create" --text="Select which PsychoPy shortcuts to create:" \
-            --column="Select" --column="Shortcut" TRUE psychopy FALSE builder FALSE coder) || exit 0
-        value="${value:-none}"
-        DESKTOP_SHORTCUTS="${value//|/,}"
-    fi
-
-    rows=(TRUE "Add PsychoPy to system PATH" FALSE "Run in non-interactive mode" FALSE "Force overwrite of existing directory")
-    if [ "${STUDIO}" = false ]; then
-        rows+=(FALSE "Remove PsychoPy user settings (${HOME}/.psychopy3)" TRUE "Install font packages" FALSE "Remove build packages and uv cache after installation")
-        [ -z "${WXPYTHON_WHEEL_INDEX}" ] && [ "${BUILD_WXPYTHON}" != true ] && rows+=(FALSE "Build wxPython from source")
-    fi
-    options=$(gui_dialog --list --checklist --title="Additional Options" --text="Select additional options:" \
-        --column="Select" --column="Option" "${rows[@]}") || exit 0
-    [[ ${options} != *"Add PsychoPy to system PATH"* ]] && DISABLE_PATH=true
-    NON_INTERACTIVE=false
-    [[ ${options} == *"Run in non-interactive mode"* ]] && NON_INTERACTIVE=true SUDO_MODE=auto
-    [[ ${options} == *"Force overwrite of existing directory"* ]] && FORCE_OVERWRITE=true
-    [[ ${options} == *"Remove PsychoPy user settings"* ]] && REMOVE_PSYCHOPY_SETTINGS=true
-    # Studio has no fonts checkbox, so its absence mustn't mean --no-fonts.
-    [ "${STUDIO}" = false ] && [[ ${options} != *"Install font packages"* ]] && NO_FONTS=true
-    [[ ${options} == *"Remove build packages and uv cache after installation"* ]] && CLEANUP=true
-    [[ ${options} == *"Build wxPython from source"* ]] && BUILD_WXPYTHON=true
-
-    if [[ "${chosen}" == *"Log level"* ]]; then
-        LOG_LEVEL=$(gui_choose "Log Level" "Select the desired log level:" info debug warning error) || exit 0
-    fi
-    if [ "${NON_INTERACTIVE}" = false ]; then
-        SUDO_MODE=$(gui_choose "Sudo Mode" "Select the desired sudo mode:\n\n \
-                    ask: Prompt each time sudo is needed.\n \
-                    auto: Automatically use sudo when required.\n \
-                    error: Exit immediately if a command requires sudo.\n \
-                    continue: Attempt to run commands without sudo. If they fail due to missing permissions, proceed without stopping.\n \
-                    force: Always use sudo for commands that typically require it, without checking necessity.\n\n" \
-            ask auto error continue force) || exit 0
-    fi
+    status=$?
+    case "${status}" in
+    0)
+        printf '%s' "${answer}"
+        return 0
+        ;;
+    1) exit 0 ;;
+    esac
+    # To stderr: stdout is the answer.
+    log_message "WARNING: The installer GUI failed (exit code ${status}); asking in the terminal instead." >&2
+    return 1
 }
 
 # Values are shell-quoted, so the printed command can be pasted as is.
@@ -1637,10 +1464,6 @@ verify_github_asset() {
         return 0
     fi
     sha256_matches "${file}" "${expected}" "${asset}"
-}
-
-fetch_versions_from_pypi() {
-    pypi_json "${1}" | jq -r '.releases // {} | keys[]' | sort -Vr
 }
 
 get_latest_pypi_version() {
@@ -2949,7 +2772,7 @@ main() {
     # Other users run what this creates, so no group-writable umask such as Ubuntu's 002.
     umask 022
     PKG_MANAGER_PERMISSION=false PSYCHOPY_GIT_TAG=false SUDO_KEEPALIVE_PID="" SUDO_CAN_PRESERVE_ENV="" USE_GUI=false
-    GUI_BACKEND=none GUI_BIN="" GUI_PROBLEM="" GUI_DIRS=()
+    GUI_BIN="" GUI_PROBLEM="" GUI_DIRS=()
     STUDIO=false STUDIO_OFFER_DECIDED=false PKG_MANAGER_UPDATED=false BUILD_DEPS_READY=false SCRIPT_UPDATED=false WXPYTHON_BUILT=false
 
     # Answered before anything is created or checked, so they work offline and leave nothing behind in /tmp.
@@ -2974,12 +2797,8 @@ main() {
     if ${USE_GUI}; then
         [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog
         check_connection
-        setup_gui_backend
-        if [ "${GUI_BACKEND}" = none ]; then
-            # zenity only helps where there is a display.
-            [ -n "${DISPLAY}${WAYLAND_DISPLAY}${WAYLAND_SOCKET}" ] && ! zenity_available && GUI_PROBLEM="${GUI_PROBLEM:-the installer GUI could not be used}, and zenity is not installed"
-            log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
-        fi
+        setup_gui
+        [ -n "${GUI_BIN}" ] || log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
         check_script_update
         show_gui
     else

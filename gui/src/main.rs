@@ -4,7 +4,7 @@
 //! `form` turns the user's choices into installer arguments, `choose` and `entry` answer the installer's questions.
 //!
 //! Exit codes: 0 answered, 1 cancelled, 2 no window could be opened, 3 wrong usage.
-//! Anything else (a crash) counts as "no GUI" to the installer, which then falls back to zenity or the terminal.
+//! Anything else (a crash) counts as "no GUI" to the installer, which then stops (form) or asks in the terminal (prompts).
 
 mod dialog;
 mod fetch;

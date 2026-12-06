@@ -75,7 +75,7 @@ pub fn read_stdin() -> io::Result<Vec<u8>> {
     Ok(input)
 }
 
-/// Turns the `\n`, `\t` and `\\` the installer writes in its messages into real characters, as zenity does.
+/// Turns the `\n`, `\t` and `\\` the installer writes in its messages (meant for `echo -e`) into real characters.
 pub fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -136,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn unescapes_like_zenity() {
+    fn unescapes_like_echo_e() {
         assert_eq!(unescape(r"a\nb\tc\\d\q"), "a\nb\tc\\d\\q");
         assert_eq!(unescape("trailing\\"), "trailing\\");
     }

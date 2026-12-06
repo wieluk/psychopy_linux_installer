@@ -371,22 +371,6 @@ assert_eq "pre-2026.2 classic launches the psychopy script" "StartupWMClass=psyc
 assert_eq "2026.2+ classic launches -m psychopy_app.psychopyApp" "StartupWMClass=psychopyApp.py" "$(desktop_wm_class false 2026.2.4)"
 assert_eq "Studio keeps its own class" "StartupWMClass=psychopy" "$(desktop_wm_class true 2026.2.4)"
 
-print_header "show_zenity_gui"
-
-# NO_FONTS after every dialog is answered with nothing checked.
-gui_no_fonts() {
-    (
-        STUDIO="$1" PSYCHOPY_VERSION=2024.2.4 NO_FONTS=false
-        gui_dialog() { :; }
-        gui_choose() { echo ask; }
-        maybe_offer_studio() { :; }
-        show_zenity_gui >/dev/null 2>&1
-        echo "${NO_FONTS}"
-    )
-}
-assert_eq "unchecking 'Install font packages' means --no-fonts" "true" "$(gui_no_fonts false)"
-assert_eq "Studio has no fonts box, so it never gets --no-fonts" "false" "$(gui_no_fonts true)"
-
 print_header "installer GUI"
 
 GUI_TEST_DIR="${TMPDIR}/gui-test"
@@ -415,10 +399,11 @@ rust_form_case() {
         unset REQUIREMENTS_FILE
         LOG_FILE="${GUI_TEST_DIR}/log" WORK_DIR="${GUI_TEST_DIR}" GUI_BIN="${FAKE_GUI}" GUI_DIRS=() STUDIO=false STUDIO_OFFER_DECIDED=false
         validate_user_list() { :; }
-        # On fd 3, since show_rust_gui's own output is discarded.
+        # On fd 3, since show_gui's own output is discarded.
         exec 3>&1
         trap 'echo "EXIT $?" >&3' EXIT
-        if show_rust_gui >/dev/null 2>&1; then
+        log_message() { case "$1" in ERROR:*) echo "ERROR" >&3; exit 1 ;; esac; }
+        if show_gui >/dev/null 2>&1; then
             echo "python=${PYTHON_VERSION} fonts_off=${NO_FONTS} users=${TARGET_USERS[*]} offer_decided=${STUDIO_OFFER_DECIDED}"
         else
             echo "FAILED"
@@ -429,27 +414,13 @@ rust_form_case() {
 assert_eq "the form's answer becomes the options" "python=3.11 fonts_off=true users=alice bob offer_decided=true" \
     "$(FAKE_ARGS="--python-version=3.11 --no-fonts --target-users=alice,bob" FAKE_STATUS=0 rust_form_case)"
 assert_eq "closing the form ends the installer without an error" "EXIT 0" "$(FAKE_STATUS=1 rust_form_case)"
-assert_eq "a form that can't open falls back" "FAILED" "$(FAKE_STATUS=2 rust_form_case)"
-assert_eq "a crashed form falls back" "FAILED" "$(FAKE_STATUS=134 rust_form_case)"
+assert_eq "a form that can't open is an error" $'ERROR\nEXIT 1' "$(FAKE_STATUS=2 rust_form_case)"
+assert_eq "a crashed form is an error" $'ERROR\nEXIT 1' "$(FAKE_STATUS=134 rust_form_case)"
 FAKE_STATUS=0 FAKE_ARGS="" rust_form_case >/dev/null
 gui_input="$(tr '\0' '\n' <"${FAKE_INPUT}")"
 assert_contains "the form gets the installer version" "${gui_input}" "version=${SCRIPT_VERSION}"
 assert_contains "the form gets the defaults" "${gui_input}" "default.INSTALL_DIR=${DEFAULT_OPTS[INSTALL_DIR]}"
 assert_contains "the form gets the protocol's other keys" "${gui_input}" "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}"
-
-# show_gui with the installer GUI failing: zenity if there is one, else an error.
-show_gui_case() {
-    (
-        GUI_BACKEND=rust
-        show_rust_gui() { return 1; }
-        show_zenity_gui() { echo "zenity"; }
-        zenity_available() { [ "${HAVE_ZENITY}" = true ]; }
-        log_message() { case "$1" in ERROR:*) echo "ERROR"; exit 1 ;; esac; }
-        show_gui
-    )
-}
-assert_eq "a failing installer GUI falls back to zenity" "zenity" "$(HAVE_ZENITY=true show_gui_case)"
-assert_eq "without zenity a failing installer GUI is an error" "ERROR" "$(HAVE_ZENITY=false show_gui_case)"
 
 # prompt_user in GUI mode; reads the terminal answer from stdin when no window can ask.
 prompt_case() {
@@ -457,8 +428,7 @@ prompt_case() {
         # An earlier test removed prompt_user.
         # shellcheck source=/dev/null
         source "${INSTALLER}"
-        USE_GUI=true GUI_BACKEND=rust GUI_BIN="${FAKE_GUI}" LOG_FILE="${GUI_TEST_DIR}/log"
-        zenity_available() { false; }
+        USE_GUI=true GUI_BIN="${FAKE_GUI}" LOG_FILE="${GUI_TEST_DIR}/log"
         log_message() { :; }
         answer=$(prompt_user "Directory exists.\\n\\nWhat now?" "Overwrite directory" "Cancel installation" 2>/dev/null <<<"2")
         echo "status=$? answer=${answer}"
@@ -466,29 +436,26 @@ prompt_case() {
 }
 assert_eq "the GUI answers prompts" "status=0 answer=Overwrite directory" "$(FAKE_ANSWER="Overwrite directory" FAKE_STATUS=0 prompt_case)"
 assert_eq "the message and options reach the GUI" $'--text=Directory exists.\\n\\nWhat now?\n--\nOverwrite directory\nCancel installation' "$(cat "${FAKE_INPUT}")"
-assert_eq "closing a prompt gives no answer, as with zenity" "status=0 answer=" "$(FAKE_STATUS=1 prompt_case)"
+assert_eq "closing a prompt gives no answer, which ends the installer" "status=0 answer=" "$(FAKE_STATUS=1 prompt_case)"
 assert_eq "a GUI that fails asks in the terminal instead" "status=0 answer=Cancel installation" "$(FAKE_STATUS=2 prompt_case)"
 
-# setup_gui_backend: which GUI --gui uses.
-backend_case() {
+# setup_gui: which binary --gui uses, or why there is none.
+setup_case() {
     (
         LOG_FILE="${GUI_TEST_DIR}/log" WORK_DIR="${GUI_TEST_DIR}" GUI_DIRS=()
-        zenity_available() { [ "${HAVE_ZENITY}" = true ]; }
         prepare_gui_binary() { GUI_PROBLEM="offline"; return 1; }
         log_message() { :; }
         log() { :; }
-        setup_gui_backend
-        echo "${GUI_BACKEND}${GUI_BIN:+ ${GUI_BIN##*/}}${GUI_PROBLEM:+ (${GUI_PROBLEM})}"
+        setup_gui
+        echo "${GUI_BIN:+${GUI_BIN##*/}}${GUI_PROBLEM}"
     )
 }
-assert_eq "no display, no GUI" "none (no graphical display (neither DISPLAY nor WAYLAND_DISPLAY is set))" \
-    "$(env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET HAVE_ZENITY=true bash -c "$(declare -f); $(declare -p DEFAULT_OPTS); backend_case")"
-assert_eq "a local binary from PSYCHOPY_INSTALLER_GUI" "rust fake_gui" "$(DISPLAY=:9 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" backend_case)"
-assert_eq "a binary for another protocol is not used" "zenity ('${FAKE_GUI}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary for protocol ${GUI_PROTOCOL})" \
-    "$(DISPLAY=:9 FAKE_PROTOCOL=2 HAVE_ZENITY=true PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" backend_case)"
-assert_eq "PSYCHOPY_INSTALLER_GUI=zenity forces zenity" "zenity" "$(DISPLAY=:9 HAVE_ZENITY=true PSYCHOPY_INSTALLER_GUI=zenity backend_case)"
-assert_eq "without the release binary zenity is used" "zenity (offline)" "$(DISPLAY=:9 HAVE_ZENITY=true backend_case)"
-assert_eq "without either there is no GUI" "none (offline)" "$(DISPLAY=:9 HAVE_ZENITY=false backend_case)"
+assert_eq "no display, no GUI" "no graphical display (neither DISPLAY nor WAYLAND_DISPLAY is set)" \
+    "$(env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET bash -c "$(declare -f); $(declare -p DEFAULT_OPTS); setup_case")"
+assert_eq "a local binary from PSYCHOPY_INSTALLER_GUI" "fake_gui" "$(DISPLAY=:9 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
+assert_eq "a binary for another protocol is not used" "'${FAKE_GUI}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary for protocol ${GUI_PROTOCOL}" \
+    "$(DISPLAY=:9 FAKE_PROTOCOL=2 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
+assert_eq "without the release binary there is no GUI" "offline" "$(DISPLAY=:9 setup_case)"
 
 # prepare_gui_binary with the "download" being a gzip of the fake binary.
 gzip -c "${FAKE_GUI}" >"${GUI_TEST_DIR}/fake_gui.gz"
