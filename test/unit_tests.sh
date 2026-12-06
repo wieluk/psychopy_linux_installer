@@ -529,7 +529,8 @@ password_case() {
             return 1
         }
         log_message() { case "$1" in ERROR:*) echo "${1}"; exit 1 ;; esac; }
-        if gui_sudo_password apt-get install -y x; then echo "ok"; else echo "terminal"; fi
+        has_terminal() { [ -z "${NO_TTY}" ]; }
+        if gui_sudo_password apt-get install -y x; then echo "ok${GUI_ASKPASS:+ ${GUI_ASKPASS} ${SUDO_ASKPASS##*/}}"; else echo "terminal"; fi
     )
 }
 assert_eq "the right password primes sudo" "ok" "$(FAKE_ANSWER=secret password_case)"
@@ -538,6 +539,7 @@ assert_eq "three wrong passwords end the installer" "ERROR: sudo did not accept 
 assert_contains "a retry says the last password was wrong" "$(cat "${FAKE_INPUT}")" "attempt 2 of 3"
 assert_eq "no password ends the installer" "ERROR: Installation cancelled by user: no password was given for sudo." "$(FAKE_STATUS=1 password_case)"
 assert_eq "without the window the terminal asks" "terminal" "$(SOCKET="" password_case)"
+assert_eq "without a terminal later sudo calls ask the window's binary (askpass)" "ok -A fake_gui" "$(NO_TTY=1 FAKE_ANSWER=secret password_case)"
 
 # setup_gui: which binary --gui uses, or why there is none.
 setup_case() {

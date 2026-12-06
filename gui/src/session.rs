@@ -309,6 +309,8 @@ struct State {
     start_command: String,
     log_path: String,
     can_open: bool,
+    /// The last sudo password typed in, for sudo's askpass helper when the installer has no terminal.
+    sudo_password: Option<String>,
 }
 
 thread_local! {
@@ -540,6 +542,10 @@ fn handle(ui: &FormWindow, fields: Vec<String>, stream: UnixStream) {
     let arg = |i: usize| fields.get(i).cloned().unwrap_or_default();
     match kind {
         "ping" => reply(stream, ANSWERED, b""),
+        "askpass" => match with_state(|st| st.sudo_password.clone()).flatten() {
+            Some(password) => reply(stream, ANSWERED, format!("{password}\n").as_bytes()),
+            None => reply(stream, CANCELLED, b""),
+        },
         "form" => with_state(|st| match st.form_answer.take() {
             Some(answer) => answer_form(stream, answer),
             None => st.form_waiter = Some(stream),
@@ -674,6 +680,9 @@ fn ask(ui: &FormWindow, fields: &[String], stream: UnixStream) {
 fn answer_question(ui: &FormWindow, answer: Option<String>) {
     with_state(|st| {
         if let Some(q) = st.question.take() {
+            if q.kind == Kind::Password {
+                st.sudo_password = answer.clone();
+            }
             match answer {
                 Some(text) => reply(q.stream, ANSWERED, text.as_bytes()),
                 None => reply(q.stream, CANCELLED, b""),
@@ -1066,6 +1075,7 @@ pub fn run(
             start_command: String::new(),
             log_path: String::new(),
             can_open: in_path("xdg-open"),
+            sudo_password: None,
         })
     });
     connect_callbacks(&ui);

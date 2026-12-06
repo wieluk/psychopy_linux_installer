@@ -328,7 +328,11 @@ command_needs_root() {
 # A NOPASSWD rule doesn't stop 'sudo -v' from asking for a password when another rule needs one, so try without a prompt first.
 # In GUI mode the installer window asks for the password; the arguments are the command it is needed for.
 sudo_prime() {
-    { sudo -n true 2>/dev/null || gui_sudo_password "${@}" || sudo -v; } && start_sudo_keepalive
+    { [ -n "${GUI_ASKPASS}" ] || sudo -n true 2>/dev/null || gui_sudo_password "${@}" || sudo -v; } && start_sudo_keepalive
+}
+
+has_terminal() {
+    { : </dev/tty; } 2>/dev/null
 }
 
 # Asks for the sudo password in the installer window and hands it to 'sudo -S', which sudo and sudo-rs both read.
@@ -349,6 +353,12 @@ gui_sudo_password() {
         # printf is a builtin, so the password never shows in the process list.
         if errors=$(printf '%s\n' "${password}" | sudo -S -v 2>&1 >/dev/null); then
             unset password
+            # Without a terminal sudo keeps the login only for the process that checked it, so every later sudo call
+            # gets the password from the window through its askpass helper, the installer window's binary.
+            if ! has_terminal; then
+                export SUDO_ASKPASS="${GUI_BIN}" PSYCHOPY_INSTALLER_GUI_ASKPASS="${GUI_SOCKET}"
+                GUI_ASKPASS="-A"
+            fi
             return 0
         fi
         if grep -qiE 'sudoers|not allowed' <<<"${errors}"; then
@@ -389,12 +399,12 @@ run_as_root() {
     # sudoers that allow only specific commands refuse to keep any environment; plain sudo still works there.
     if [ -z "${SUDO_CAN_PRESERVE_ENV}" ]; then
         SUDO_CAN_PRESERVE_ENV=false
-        sudo -n --preserve-env="${SUDO_PRESERVED_ENV}" true 2>/dev/null && SUDO_CAN_PRESERVE_ENV=true
+        sudo "${GUI_ASKPASS:--n}" --preserve-env="${SUDO_PRESERVED_ENV}" true 2>/dev/null && SUDO_CAN_PRESERVE_ENV=true
     fi
     if [ "${SUDO_CAN_PRESERVE_ENV}" = true ]; then
-        log sudo --preserve-env="${SUDO_PRESERVED_ENV}" "${@}"
+        log sudo ${GUI_ASKPASS:+-A} --preserve-env="${SUDO_PRESERVED_ENV}" "${@}"
     else
-        log sudo "${@}"
+        log sudo ${GUI_ASKPASS:+-A} "${@}"
     fi
 }
 
@@ -2385,7 +2395,7 @@ create_desktop_shortcut() {
             log_message "ERROR: Creating the Desktop shortcut for '${user}' needs sudo, but sudo mode is 'error'."
         else
             sudo_prime
-            desktop_dir="$(sudo runuser -l "${user}" -c 'xdg-user-dir DESKTOP' 2>/dev/null)"
+            desktop_dir="$(sudo ${GUI_ASKPASS:+-A} runuser -l "${user}" -c 'xdg-user-dir DESKTOP' 2>/dev/null)"
         fi
         # Without xdg-user-dirs (minimal systems) its default; set to the home folder, the user deleted their Desktop.
         desktop_dir="${desktop_dir:-${home}/Desktop}"
@@ -2916,7 +2926,7 @@ main() {
     # Other users run what this creates, so no group-writable umask such as Ubuntu's 002.
     umask 022
     PKG_MANAGER_PERMISSION=false PSYCHOPY_GIT_TAG=false SUDO_KEEPALIVE_PID="" SUDO_CAN_PRESERVE_ENV="" USE_GUI=false
-    GUI_BIN="" GUI_PROBLEM="" GUI_DIRS=() GUI_SOCKET="" GUI_SOCKET_DIR="" GUI_RESULT="" GUI_RESULT_MESSAGE="" GUI_START_COMMAND=""
+    GUI_BIN="" GUI_PROBLEM="" GUI_ASKPASS="" GUI_DIRS=() GUI_SOCKET="" GUI_SOCKET_DIR="" GUI_RESULT="" GUI_RESULT_MESSAGE="" GUI_START_COMMAND=""
     STUDIO=false STUDIO_OFFER_DECIDED=false PKG_MANAGER_UPDATED=false BUILD_DEPS_READY=false SCRIPT_UPDATED=false WXPYTHON_BUILT=false
 
     # Answered before anything is created or checked, so they work offline and leave nothing behind in /tmp.

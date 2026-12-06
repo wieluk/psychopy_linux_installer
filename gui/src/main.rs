@@ -28,6 +28,9 @@ use protocol::{Context, PROTOCOL};
 
 const EXIT_NO_UI: u8 = 2;
 const EXIT_USAGE: u8 = 3;
+/// Set by the installer when it has no terminal: sudo then runs this binary as its askpass helper (with the
+/// prompt as the only argument), which prints the password last typed into the window at this socket.
+const ASKPASS_ENV: &str = "PSYCHOPY_INSTALLER_GUI_ASKPASS";
 /// Set on the re-run that skips Wayland, so it is tried only once.
 const X11_RETRY_ENV: &str = "PSYCHOPY_INSTALLER_GUI_X11_RETRY";
 
@@ -129,6 +132,11 @@ fn retry_on_x11(input: &[u8]) -> Option<ExitCode> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(socket) = env::var_os(ASKPASS_ENV)
+        && !matches!(args.first().map(String::as_str), Some("send" | "session"))
+    {
+        return session::send(&PathBuf::from(socket), &["askpass".to_string()]);
+    }
     match args.first().map(String::as_str) {
         Some("--protocol") => {
             println!("{PROTOCOL}");
