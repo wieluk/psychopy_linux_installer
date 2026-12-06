@@ -54,6 +54,31 @@ form_input() {
 form_input | "${bin}" form --smoke-test="${shots}/form.png"
 form_input "preview=advanced,dark,tall" | "${bin}" form --smoke-test="${shots}/form-advanced-dark.png"
 form_input "default.STUDIO=true" | "${bin}" form --smoke-test="${shots}/form-studio.png"
+form_input "preview=progress" | "${bin}" form --smoke-test="${shots}/progress.png"
+form_input "preview=success" | "${bin}" form --smoke-test="${shots}/success.png"
+form_input "preview=progress,password,dark" | "${bin}" form --smoke-test="${shots}/password-dark.png"
+
+# The installation window answers the installer over its socket until the screenshot ends it.
+sock_dir="$(mktemp -d)"
+form_input | "${bin}" session --socket="${sock_dir}/socket" --installer-pid=$$ --smoke-test="${shots}/session.png" &
+session_pid=$!
+for _ in $(seq 1 50); do
+    [ -e "${sock_dir}/socket" ] && break
+    sleep 0.1
+done
+send() { "${bin}" send --socket="${sock_dir}/socket" -- "$@"; }
+send ping || { echo "ERROR: the installation window doesn't answer." >&2; exit 1; }
+send steps "check=Check versions and options" "packages=Install system packages" "python=Set up Python"
+send step packages
+send "done" failed "Smoke test: the window reports a failed installation." ""
+status=0
+send unknown-request || status=$?
+[ "${status}" -eq 2 ] || { echo "ERROR: an unknown request gave ${status}, not 2." >&2; exit 1; }
+wait "${session_pid}"
+status=0
+send ping 2>/dev/null || status=$?
+[ "${status}" -eq 2 ] || { echo "ERROR: with the window gone, send gave ${status}, not 2." >&2; exit 1; }
+rm -rf "${sock_dir}"
 "${bin}" choose --text='Directory /opt/psychopy/PsychoPy already exists.\n\nWhat would you like to do?' \
     --smoke-test="${shots}/choose.png" -- "Overwrite directory" "Cancel installation"
 "${bin}" choose --text='Select the folder matching your Linux distribution.' --smoke-test="${shots}/choose-list.png" -- \
@@ -61,7 +86,7 @@ form_input "default.STUDIO=true" | "${bin}" form --smoke-test="${shots}/form-stu
 "${bin}" entry --title="Custom wxPython Wheel Index" --text='Enter the URL for a custom wxPython wheel index.' \
     --default="https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/" --smoke-test="${shots}/entry.png"
 
-for shot in form form-advanced-dark form-studio choose choose-list entry; do
+for shot in form form-advanced-dark form-studio progress success password-dark session choose choose-list entry; do
     [ -s "${shots}/${shot}.png" ] || { echo "ERROR: no screenshot of '${shot}'." >&2; exit 1; }
 done
 echo "All GUI windows opened; screenshots in ${shots}."

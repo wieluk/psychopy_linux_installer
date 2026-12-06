@@ -732,10 +732,34 @@ fn existing_parent(path: &str, home: &str) -> String {
 
 // ---------- the window ----------
 
-pub fn run(
-    ctx: Context,
-    smoke: Option<PathBuf>,
-) -> Result<Outcome<Vec<String>>, slint::PlatformError> {
+/// Whether a CI screenshot state such as 'dark' or 'progress' was asked for.
+pub fn preview(name: &str) -> bool {
+    with_state(|st| st.ctx.preview.iter().any(|p| p == name)).unwrap_or(false)
+}
+
+/// The arguments the form stands for, or None while it has errors.
+pub fn chosen_args(ui: &FormWindow) -> Option<Vec<String>> {
+    refresh(ui);
+    if !ui.get_can_install() {
+        return None;
+    }
+    with_state(|st| {
+        let form = read_form(ui, st);
+        model::review(&form, &st.facts, &st.ctx, &st.cwd).args
+    })
+}
+
+/// Sizes the window to fit 1024x768 screens; wrapped text would otherwise make it as wide as its longest paragraph.
+/// A 'tall' preview shows the whole page in one screenshot.
+pub fn set_size(ui: &FormWindow) {
+    ui.window().set_size(slint::LogicalSize::new(
+        960.0,
+        if preview("tall") { 1900.0 } else { 720.0 },
+    ));
+}
+
+/// The form with its data, checks and version lists; the caller decides what Install, Cancel and closing do.
+pub fn build(ctx: Context) -> Result<FormWindow, slint::PlatformError> {
     let ui = FormWindow::new()?;
     let form = Form::new(&ctx);
 
@@ -892,30 +916,6 @@ pub fn run(
             });
         });
     }
-    {
-        let weak = ui.as_weak();
-        ui.on_install(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            refresh(&ui);
-            if !ui.get_can_install() {
-                return;
-            }
-            let args = with_state(|st| {
-                let form = read_form(&ui, st);
-                model::review(&form, &st.facts, &st.ctx, &st.cwd).args
-            });
-            with_state(|st| st.result = args);
-            let _ = slint::quit_event_loop();
-        });
-    }
-    ui.on_cancel(|| {
-        let _ = slint::quit_event_loop();
-    });
-    ui.window().on_close_requested(|| {
-        let _ = slint::quit_event_loop();
-        CloseRequestResponse::HideWindow
-    });
-
     refresh(&ui);
     for job in [
         Job::Pypi("psychopy"),
@@ -925,6 +925,33 @@ pub fn run(
     ] {
         start(&ui, job);
     }
+    Ok(ui)
+}
+
+/// The form alone: prints the chosen arguments, for the installer of protocol 1 and for trying the window out.
+pub fn run(
+    ctx: Context,
+    smoke: Option<PathBuf>,
+) -> Result<Outcome<Vec<String>>, slint::PlatformError> {
+    let ui = build(ctx)?;
+    {
+        let weak = ui.as_weak();
+        ui.on_install(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(args) = chosen_args(&ui) {
+                with_state(|st| st.result = Some(args));
+                let _ = slint::quit_event_loop();
+            }
+        });
+    }
+    ui.on_cancel(|| {
+        let _ = slint::quit_event_loop();
+    });
+    ui.window().on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        CloseRequestResponse::HideWindow
+    });
+    crate::session::show_preview(&ui);
 
     let smoked = Rc::new(RefCell::new(false));
     if let Some(path) = smoke {
@@ -935,13 +962,7 @@ pub fn run(
         });
     }
 
-    // Wrapped text would otherwise make the window as wide as its longest paragraph; this fits 1024x768 screens.
-    // A 'tall' preview shows the whole page in one screenshot.
-    let tall = with_state(|st| st.ctx.preview.iter().any(|p| p == "tall")).unwrap_or(false);
-    ui.window().set_size(slint::LogicalSize::new(
-        960.0,
-        if tall { 1900.0 } else { 720.0 },
-    ));
+    set_size(&ui);
     ui.show()?;
     slint::run_event_loop_until_quit()?;
     let _ = ui.hide();

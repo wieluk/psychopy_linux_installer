@@ -13,7 +13,7 @@ use crate::{ChooseWindow, EntryWindow, Outcome, snapshot};
 const APP_TITLE: &str = "PsychoPy Linux Installer";
 
 /// A short first paragraph becomes the heading, as in "Directory 'x' already exists.\n\nWhat would you like to do?".
-fn split_heading(title: &str, text: &str) -> (String, String) {
+pub fn split_heading(title: &str, text: &str) -> (String, String) {
     if !title.trim().is_empty() {
         return (title.trim().to_string(), text.trim().to_string());
     }
@@ -31,7 +31,7 @@ fn split_heading(title: &str, text: &str) -> (String, String) {
 }
 
 /// 0: a row of buttons, 1: a column of buttons, 2: a filterable list.
-fn layout_kind(options: &[String]) -> i32 {
+pub fn layout_kind(options: &[String]) -> i32 {
     let total: usize = options.iter().map(|o| o.chars().count()).sum();
     let longest = options.iter().map(|o| o.chars().count()).max().unwrap_or(0);
     if options.len() <= 3 && total <= 60 && longest <= 30 {

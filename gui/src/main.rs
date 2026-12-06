@@ -12,6 +12,7 @@ mod form;
 mod location;
 mod model;
 mod protocol;
+mod session;
 mod snapshot;
 mod versions;
 
@@ -33,6 +34,8 @@ const X11_RETRY_ENV: &str = "PSYCHOPY_INSTALLER_GUI_X11_RETRY";
 const USAGE: &str = "\
 Usage:
   psychopy_linux_installer_gui form                                  < KEY=VALUE pairs, NUL-separated
+  psychopy_linux_installer_gui session --socket=PATH [--installer-pid=PID] < KEY=VALUE pairs
+  psychopy_linux_installer_gui send --socket=PATH -- REQUEST [ARG...]
   psychopy_linux_installer_gui choose --title=T --text=MSG -- OPTION...
   psychopy_linux_installer_gui entry --title=T --text=MSG [--default=VALUE]
   psychopy_linux_installer_gui --protocol | --version | --help
@@ -55,6 +58,8 @@ struct Request {
     default: String,
     options: Vec<String>,
     smoke: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    installer_pid: Option<i32>,
 }
 
 fn parse_request(args: &[String]) -> Result<Request, String> {
@@ -65,6 +70,8 @@ fn parse_request(args: &[String]) -> Result<Request, String> {
         default: String::new(),
         options: Vec::new(),
         smoke: None,
+        socket: None,
+        installer_pid: None,
     };
     let mut rest = args.iter().skip(1);
     while let Some(arg) = rest.next() {
@@ -80,11 +87,25 @@ fn parse_request(args: &[String]) -> Result<Request, String> {
             "--text" => request.text = protocol::unescape(value),
             "--default" => request.default = value.to_string(),
             "--smoke-test" => request.smoke = Some(PathBuf::from(value)),
+            "--socket" => request.socket = Some(PathBuf::from(value)),
+            "--installer-pid" => {
+                request.installer_pid = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("'{value}' is not a process ID"))?,
+                )
+            }
             _ => return Err(format!("unknown option '{key}'")),
         }
     }
     if request.mode == "choose" && request.options.is_empty() {
         return Err("choose needs at least one option after --".into());
+    }
+    if matches!(request.mode.as_str(), "session" | "send") && request.socket.is_none() {
+        return Err(format!("{} needs --socket=PATH", request.mode));
+    }
+    if request.mode == "send" && request.options.is_empty() {
+        return Err("send needs a request after --".into());
     }
     Ok(request)
 }
@@ -115,6 +136,15 @@ fn run_window(request: &Request, input: &[u8]) -> Result<Vec<u8>, (u8, String)> 
             Outcome::Cancelled => Outcome::Cancelled,
             Outcome::Smoke => Outcome::Smoke,
         },
+        "session" => {
+            let socket = request.socket.clone().unwrap_or_default();
+            match session::run(Context::parse(input), socket, request.installer_pid, smoke)
+                .map_err(no_ui)?
+            {
+                Outcome::Answered(()) | Outcome::Smoke => Outcome::Smoke,
+                Outcome::Cancelled => Outcome::Cancelled,
+            }
+        }
         "choose" => map_text(
             dialog::choose(&request.title, &request.text, &request.options, smoke)
                 .map_err(no_ui)?,
@@ -187,7 +217,17 @@ fn main() -> ExitCode {
     }
 
     let request = match parse_request(&args) {
-        Ok(request) if matches!(request.mode.as_str(), "form" | "choose" | "entry") => request,
+        Ok(request) if request.mode == "send" => {
+            return session::send(&request.socket.unwrap_or_default(), &request.options);
+        }
+        Ok(request)
+            if matches!(
+                request.mode.as_str(),
+                "form" | "choose" | "entry" | "session"
+            ) =>
+        {
+            request
+        }
         Ok(_) => {
             eprintln!("{USAGE}");
             return ExitCode::from(EXIT_USAGE);
@@ -199,7 +239,15 @@ fn main() -> ExitCode {
     };
 
     // Read before any window exists, so a retry on X11 can hand the same input on.
-    let input = if request.mode == "form" {
+    // Its own session, so Ctrl-C in the installer's terminal, or stopping the installation, leaves the window open.
+    if request.mode == "session" {
+        // SAFETY: setsid has no preconditions; failing (already a group leader) changes nothing.
+        unsafe {
+            libc::setsid();
+        }
+    }
+
+    let input = if matches!(request.mode.as_str(), "form" | "session") {
         match protocol::read_stdin() {
             Ok(input) => input,
             Err(e) => {

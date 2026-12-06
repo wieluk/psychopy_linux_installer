@@ -93,7 +93,7 @@ chmod +x psychopy_linux_installer
 | `--studio` | Install PsychoPy Studio (an AppImage) instead of the classic app. | *false* |
 | `--studio-version=VERSION` | PsychoPy Studio version, with `--studio`. | `latest` |
 | `--remove-studio-settings` | Delete the PsychoPy Studio settings in `~/.config/psychopy4`, with `--studio`. | *false* |
-| `--gui` | Choose the options in a window; takes no other options. | *false* |
+| `--gui` | Install through a window: choose the options, then follow the steps and the log, and answer questions (including the sudo password) there; takes no other options. | *false* |
 | `-f`, `--force-overwrite` | Replace an existing installation folder. | *false* |
 | `--log-level=[debug\|info\|warning\|error]` | Terminal output; `debug` shows every command's output. | `info` |
 | `--version` | Print the installer version. | |

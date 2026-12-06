@@ -375,20 +375,39 @@ print_header "installer GUI"
 
 GUI_TEST_DIR="${TMPDIR}/gui-test"
 mkdir -p "${GUI_TEST_DIR}"
-# A stand-in for the GUI binary: answers --protocol, records its input, and replies as FAKE_* say.
+# A stand-in for the GUI binary: answers --protocol, records what the window gets, and replies as FAKE_* say.
 FAKE_GUI="${GUI_TEST_DIR}/fake_gui"
 cat >"${FAKE_GUI}" <<'FAKE'
 #!/bin/bash
 case "$1" in
---protocol) echo "${FAKE_PROTOCOL:-1}"; exit 0 ;;
-form) cat >"${FAKE_INPUT:-/dev/null}"; printf '%s\0' ${FAKE_ARGS}; exit "${FAKE_STATUS:-0}" ;;
-choose) shift; printf '%s\n' "$@" >"${FAKE_INPUT:-/dev/null}"; [ "${FAKE_STATUS:-0}" = 0 ] && echo "${FAKE_ANSWER}"; exit "${FAKE_STATUS:-0}" ;;
-entry) echo "${FAKE_ANSWER}"; exit "${FAKE_STATUS:-0}" ;;
+--protocol) echo "${FAKE_PROTOCOL:-2}"; exit 0 ;;
+session)
+    # session --socket=PATH --installer-pid=PID: the socket appears once the window is up.
+    cat >"${FAKE_INPUT:-/dev/null}"
+    [ "${FAKE_SESSION_STATUS:-0}" = 0 ] && : >"${2#--socket=}"
+    exit "${FAKE_SESSION_STATUS:-0}"
+    ;;
+send)
+    # send --socket=PATH -- REQUEST ARG...
+    shift 3
+    request="$1"
+    shift
+    case "${request}" in
+    ping) exit "${FAKE_PING:-0}" ;;
+    form) printf '%s\0' ${FAKE_ARGS}; exit "${FAKE_STATUS:-0}" ;;
+    choose | entry | password)
+        printf '%s\n' "$@" >"${FAKE_INPUT:-/dev/null}"
+        [ "${FAKE_STATUS:-0}" = 0 ] && printf '%s' "${FAKE_ANSWER}"
+        exit "${FAKE_STATUS:-0}"
+        ;;
+    *) printf '%s|' "${request}" "$@" >>"${FAKE_SENT:-/dev/null}"; echo >>"${FAKE_SENT:-/dev/null}"; exit 0 ;;
+    esac
+    ;;
 esac
 exit 3
 FAKE
 chmod +x "${FAKE_GUI}"
-export FAKE_INPUT="${GUI_TEST_DIR}/input"
+export FAKE_INPUT="${GUI_TEST_DIR}/input" FAKE_SENT="${GUI_TEST_DIR}/sent"
 
 # Runs the GUI form with the fake binary and prints the options it set, or how it ended.
 rust_form_case() {
@@ -397,7 +416,8 @@ rust_form_case() {
             unset "${key}"
         done
         unset REQUIREMENTS_FILE
-        LOG_FILE="${GUI_TEST_DIR}/log" WORK_DIR="${GUI_TEST_DIR}" GUI_BIN="${FAKE_GUI}" GUI_DIRS=() STUDIO=false STUDIO_OFFER_DECIDED=false
+        LOG_FILE="${GUI_TEST_DIR}/log" GUI_SOCKET_DIR="${GUI_TEST_DIR}" GUI_SOCKET="${GUI_TEST_DIR}/socket" GUI_BIN="${FAKE_GUI}"
+        STUDIO=false STUDIO_OFFER_DECIDED=false
         validate_user_list() { :; }
         # On fd 3, since show_gui's own output is discarded.
         exec 3>&1
@@ -413,16 +433,49 @@ rust_form_case() {
 }
 assert_eq "the form's answer becomes the options" "python=3.11 fonts_off=true users=alice bob offer_decided=true" \
     "$(FAKE_ARGS="--python-version=3.11 --no-fonts --target-users=alice,bob" FAKE_STATUS=0 rust_form_case)"
-assert_eq "closing the form ends the installer without an error" "EXIT 0" "$(FAKE_STATUS=1 rust_form_case)"
-assert_eq "a form that can't open is an error" $'ERROR\nEXIT 1' "$(FAKE_STATUS=2 rust_form_case)"
-assert_eq "a crashed form is an error" $'ERROR\nEXIT 1' "$(FAKE_STATUS=134 rust_form_case)"
-FAKE_STATUS=0 FAKE_ARGS="" rust_form_case >/dev/null
+assert_eq "cancelling the form ends the installer without an error" "EXIT 0" "$(FAKE_STATUS=1 rust_form_case)"
+assert_eq "a window that is gone is an error" $'ERROR\nEXIT 1' "$(FAKE_STATUS=2 rust_form_case)"
+
+# start_gui_session: the window starts in the background with the installer's input, or says why not.
+session_case() {
+    (
+        LOG_FILE="${GUI_TEST_DIR}/log" GUI_BIN="${FAKE_GUI}" GUI_SOCKET="" GUI_SOCKET_DIR="" GUI_PROBLEM=""
+        if start_gui_session; then
+            echo "socket=${GUI_SOCKET##*/}"
+        else
+            echo "failed: ${GUI_PROBLEM}"
+        fi
+        [ -n "${GUI_SOCKET_DIR}" ] && rm -rf "${GUI_SOCKET_DIR}"
+    )
+}
+: >"${FAKE_SENT}"
+assert_eq "the window starts and answers" "socket=socket" "$(FAKE_PING=0 session_case)"
+assert_eq "it then follows the log" "log|${GUI_TEST_DIR}/log|" "$(cat "${FAKE_SENT}")"
 gui_input="$(tr '\0' '\n' <"${FAKE_INPUT}")"
-assert_contains "the form gets the installer version" "${gui_input}" "version=${SCRIPT_VERSION}"
-assert_contains "the form gets the defaults" "${gui_input}" "default.INSTALL_DIR=${DEFAULT_OPTS[INSTALL_DIR]}"
-assert_contains "the form gets the protocol's other keys" "${gui_input}" "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}"
-assert_contains "the form gets the system's name" "${gui_input}" "os_version="
-assert_contains "the form gets this release's wheel pages" "${gui_input}" "wheel_page=${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/"
+assert_contains "the window gets the installer version" "${gui_input}" "version=${SCRIPT_VERSION}"
+assert_contains "the window gets the defaults" "${gui_input}" "default.INSTALL_DIR=${DEFAULT_OPTS[INSTALL_DIR]}"
+assert_contains "the window gets the protocol's other keys" "${gui_input}" "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}"
+assert_contains "the window gets the system's name" "${gui_input}" "os_version="
+assert_contains "the window gets this release's wheel pages" "${gui_input}" "wheel_page=${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/"
+assert_eq "a window that can't open says so" "failed: the installer window could not be opened (exit code 2)" \
+    "$(FAKE_PING=2 FAKE_SESSION_STATUS=2 session_case)"
+
+# gui_finish: how the installation ended, as the window hears it.
+finish_case() {
+    (
+        LOG_FILE="${GUI_TEST_DIR}/log" GUI_BIN="${FAKE_GUI}" GUI_SOCKET="${SOCKET-${GUI_TEST_DIR}/socket}"
+        GUI_RESULT="${RESULT}" GUI_RESULT_MESSAGE="${RESULT:+Installed.}" GUI_START_COMMAND="${RESULT:+/opt/p/start_psychopy}"
+        : >"${FAKE_SENT}"
+        gui_finish "${1}"
+        gui_finish "${1}"
+        cat "${FAKE_SENT}"
+    )
+}
+assert_eq "success says what to start, once" "done|success|Installed.|/opt/p/start_psychopy|" "$(RESULT=success finish_case 0)"
+assert_eq "an error is a failure" "done|failed|||" "$(finish_case 1)"
+assert_eq "ending without a result is a cancel" "done|cancelled|||" "$(finish_case 0)"
+assert_eq "Ctrl-C or Stop is a cancel" "done|cancelled|||" "$(finish_case 130)"
+assert_eq "without a window nothing is sent" "" "$(SOCKET="" finish_case 1)"
 
 # prompt_user in GUI mode; reads the terminal answer from stdin when no window can ask.
 prompt_case() {
@@ -430,16 +483,39 @@ prompt_case() {
         # An earlier test removed prompt_user.
         # shellcheck source=/dev/null
         source "${INSTALLER}"
-        USE_GUI=true GUI_BIN="${FAKE_GUI}" LOG_FILE="${GUI_TEST_DIR}/log"
+        USE_GUI=true GUI_BIN="${FAKE_GUI}" GUI_SOCKET="${GUI_TEST_DIR}/socket" LOG_FILE="${GUI_TEST_DIR}/log"
         log_message() { :; }
         answer=$(prompt_user "Directory exists.\\n\\nWhat now?" "Overwrite directory" "Cancel installation" 2>/dev/null <<<"2")
         echo "status=$? answer=${answer}"
     )
 }
-assert_eq "the GUI answers prompts" "status=0 answer=Overwrite directory" "$(FAKE_ANSWER="Overwrite directory" FAKE_STATUS=0 prompt_case)"
-assert_eq "the message and options reach the GUI" $'--text=Directory exists.\\n\\nWhat now?\n--\nOverwrite directory\nCancel installation' "$(cat "${FAKE_INPUT}")"
-assert_eq "closing a prompt gives no answer, which ends the installer" "status=0 answer=" "$(FAKE_STATUS=1 prompt_case)"
-assert_eq "a GUI that fails asks in the terminal instead" "status=0 answer=Cancel installation" "$(FAKE_STATUS=2 prompt_case)"
+assert_eq "the window answers prompts" "status=0 answer=Overwrite directory" "$(FAKE_ANSWER="Overwrite directory" FAKE_STATUS=0 prompt_case)"
+assert_eq "the message and options reach the window" $'Directory exists.\\n\\nWhat now?\nOverwrite directory\nCancel installation' "$(cat "${FAKE_INPUT}")"
+assert_eq "cancelling a prompt gives no answer, which ends the installer" "status=0 answer=" "$(FAKE_STATUS=1 prompt_case)"
+assert_eq "without the window the terminal asks" "status=0 answer=Cancel installation" "$(FAKE_STATUS=2 prompt_case)"
+
+# gui_sudo_password: the window asks, 'sudo -S' checks; the stub accepts 'secret'.
+password_case() {
+    (
+        GUI_BIN="${FAKE_GUI}" GUI_SOCKET="${SOCKET-${GUI_TEST_DIR}/socket}" LOG_FILE="${GUI_TEST_DIR}/log" CURRENT_USER=alice
+        sudo() {
+            local password
+            [ "$1" = -S ] || return 1
+            read -r password
+            [ "${password}" = secret ] && return 0
+            echo "Sorry, try again." >&2
+            return 1
+        }
+        log_message() { case "$1" in ERROR:*) echo "${1}"; exit 1 ;; esac; }
+        if gui_sudo_password apt-get install -y x; then echo "ok"; else echo "terminal"; fi
+    )
+}
+assert_eq "the right password primes sudo" "ok" "$(FAKE_ANSWER=secret password_case)"
+assert_contains "the window says what sudo is for" "$(cat "${FAKE_INPUT}")" "to run 'apt-get install -y x'"
+assert_eq "three wrong passwords end the installer" "ERROR: sudo did not accept the password three times." "$(FAKE_ANSWER=wrong password_case)"
+assert_contains "a retry says the last password was wrong" "$(cat "${FAKE_INPUT}")" "attempt 2 of 3"
+assert_eq "no password ends the installer" "ERROR: Installation cancelled: no password was given for sudo." "$(FAKE_STATUS=1 password_case)"
+assert_eq "without the window the terminal asks" "terminal" "$(SOCKET="" password_case)"
 
 # setup_gui: which binary --gui uses, or why there is none.
 setup_case() {
@@ -456,7 +532,7 @@ assert_eq "no display, no GUI" "no graphical display (neither DISPLAY nor WAYLAN
     "$(env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET bash -c "$(declare -f); $(declare -p DEFAULT_OPTS); setup_case")"
 assert_eq "a local binary from PSYCHOPY_INSTALLER_GUI" "fake_gui" "$(DISPLAY=:9 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
 assert_eq "a binary for another protocol is not used" "'${FAKE_GUI}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary for protocol ${GUI_PROTOCOL}" \
-    "$(DISPLAY=:9 FAKE_PROTOCOL=2 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
+    "$(DISPLAY=:9 FAKE_PROTOCOL=1 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
 assert_eq "without the release binary there is no GUI" "offline" "$(DISPLAY=:9 setup_case)"
 
 # prepare_gui_binary with the "download" being a gzip of the fake binary.

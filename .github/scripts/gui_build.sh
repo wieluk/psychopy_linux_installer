@@ -22,7 +22,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
-bin="target/release/psychopy_linux_installer_gui"
+bin="${CARGO_TARGET_DIR:-target}/release/psychopy_linux_installer_gui"
 
 # The display server's libraries are loaded at runtime; linking any of them would tie the binary to one distribution.
 unexpected=$(readelf -d "${bin}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' |

@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 
-/// Bumped whenever the input keys or the output change meaning; the installer refuses a binary with another one.
-pub const PROTOCOL: u32 = 1;
+/// Bumped whenever the input keys, the output or the session's requests change meaning; the installer refuses
+/// a binary with another one. 2: the session mode.
+pub const PROTOCOL: u32 = 2;
 
 /// The installer's view of things: defaults, users and paths.
 #[derive(Debug, Clone, Default)]

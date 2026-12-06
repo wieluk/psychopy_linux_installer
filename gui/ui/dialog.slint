@@ -1,4 +1,5 @@
-// The questions the installer asks while it runs: pick one option, or enter a text.
+// The questions the installer asks while it runs: pick one option, or enter a text or a password.
+// The panels are shown in a window of their own, or over the installation window.
 
 import { Button, LineEdit, ScrollView, StandardListView } from "std-widgets.slint";
 import { Theme } from "common.slint";
@@ -29,7 +30,7 @@ component Message inherits VerticalLayout {
     }
 
     // Long messages, such as release notes, scroll instead of growing the window off screen.
-    sv := ScrollView {
+    if root.message != "": sv := ScrollView {
         min-height: min(body.preferred-height, 80px);
         preferred-height: min(body.preferred-height, 420px);
         vertical-stretch: 1;
@@ -45,6 +46,160 @@ component Message inherits VerticalLayout {
     }
 }
 
+export component ChoosePanel inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> message;
+    in property <[string]> options;
+    // 0 a row of buttons, 1 a column of buttons, 2 a filterable list
+    in property <int> layout-kind;
+    // The option drawn as the default button; -1 for none.
+    in property <int> primary-index: 0;
+    // The list's Cancel button; it may stand for one of the options, such as "Cancel installation".
+    in property <string> cancel-text: "Cancel";
+    in property <[StandardListViewItem]> filtered;
+    in-out property <int> list-current: 0;
+    callback chosen(string);
+    callback chosen-filtered(int);
+    callback filter(string);
+    callback cancel();
+    padding: 22px;
+    spacing: 16px;
+
+    Message {
+        heading: root.heading;
+        message: root.message;
+    }
+
+    if root.layout-kind == 0: HorizontalLayout {
+        spacing: 10px;
+        alignment: end;
+        for option[i] in root.options: Button {
+            text: option;
+            primary: i == root.primary-index;
+            clicked => {
+                root.chosen(option);
+            }
+        }
+    }
+
+    if root.layout-kind == 1: VerticalLayout {
+        spacing: 8px;
+        for option[i] in root.options: Button {
+            text: option;
+            primary: i == root.primary-index;
+            clicked => {
+                root.chosen(option);
+            }
+        }
+    }
+
+    if root.layout-kind == 2: VerticalLayout {
+        spacing: 10px;
+        LineEdit {
+            placeholder-text: "Filter";
+            accessible-label: "Filter the options";
+            edited(text) => {
+                root.filter(text);
+            }
+            accepted => {
+                root.chosen-filtered(root.list-current);
+            }
+        }
+
+        StandardListView {
+            min-height: 180px;
+            preferred-height: 280px;
+            model: root.filtered;
+            current-item <=> root.list-current;
+            item-pointer-event(index, event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left && event.modifiers.control == false {
+                    root.list-current = index;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            Button {
+                text: root.cancel-text;
+                clicked => {
+                    root.cancel();
+                }
+            }
+
+            Button {
+                text: "OK";
+                primary: true;
+                enabled: root.list-current >= 0 && root.list-current < root.filtered.length;
+                clicked => {
+                    root.chosen-filtered(root.list-current);
+                }
+            }
+        }
+    }
+}
+
+export component EntryPanel inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> message;
+    in-out property <string> value;
+    in property <bool> password;
+    // Shown under the field, e.g. after a wrong password.
+    in property <string> problem;
+    in property <string> ok-text: "OK";
+    callback submit(string);
+    callback cancel();
+    padding: 22px;
+    spacing: 16px;
+
+    public function focus-input() {
+        input.focus();
+    }
+
+    Message {
+        heading: root.heading;
+        message: root.message;
+    }
+
+    VerticalLayout {
+        spacing: 6px;
+        input := LineEdit {
+            text <=> root.value;
+            input-type: root.password ? InputType.password : InputType.text;
+            accessible-label: root.heading;
+            accepted(text) => {
+                root.submit(text);
+            }
+        }
+
+        if root.problem != "": Text {
+            text: root.problem;
+            color: Theme.error;
+            wrap: word-wrap;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: end;
+        Button {
+            text: "Cancel";
+            clicked => {
+                root.cancel();
+            }
+        }
+
+        Button {
+            text: root.ok-text;
+            primary: true;
+            clicked => {
+                root.submit(root.value);
+            }
+        }
+    }
+}
+
 export component ChooseWindow inherits Window {
     title: "PsychoPy Linux Installer";
     icon: @image-url("images/psychopy.png");
@@ -56,11 +211,8 @@ export component ChooseWindow inherits Window {
     in property <string> heading;
     in property <string> message;
     in property <[string]> options;
-    // 0 a row of buttons, 1 a column of buttons, 2 a filterable list
     in property <int> layout-kind;
-    // The option drawn as the default button; -1 for none.
     in property <int> primary-index: 0;
-    // The list's Cancel button; it may stand for one of the options, such as "Cancel installation".
     in property <string> cancel-text: "Cancel";
     in property <[StandardListViewItem]> filtered;
     in-out property <int> list-current: 0;
@@ -78,82 +230,26 @@ export component ChooseWindow inherits Window {
             reject
         }
 
-        VerticalLayout {
-            padding: 22px;
-            spacing: 16px;
-
-            Message {
-                heading: root.heading;
-                message: root.message;
+        ChoosePanel {
+            heading: root.heading;
+            message: root.message;
+            options: root.options;
+            layout-kind: root.layout-kind;
+            primary-index: root.primary-index;
+            cancel-text: root.cancel-text;
+            filtered: root.filtered;
+            list-current <=> root.list-current;
+            chosen(option) => {
+                root.chosen(option);
             }
-
-            if root.layout-kind == 0: HorizontalLayout {
-                spacing: 10px;
-                alignment: end;
-                for option[i] in root.options: Button {
-                    text: option;
-                    primary: i == root.primary-index;
-                    clicked => {
-                        root.chosen(option);
-                    }
-                }
+            chosen-filtered(row) => {
+                root.chosen-filtered(row);
             }
-
-            if root.layout-kind == 1: VerticalLayout {
-                spacing: 8px;
-                for option[i] in root.options: Button {
-                    text: option;
-                    primary: i == root.primary-index;
-                    clicked => {
-                        root.chosen(option);
-                    }
-                }
+            filter(text) => {
+                root.filter(text);
             }
-
-            if root.layout-kind == 2: VerticalLayout {
-                spacing: 10px;
-                LineEdit {
-                    placeholder-text: "Filter";
-                    accessible-label: "Filter the options";
-                    edited(text) => {
-                        root.filter(text);
-                    }
-                    accepted => {
-                        root.chosen-filtered(root.list-current);
-                    }
-                }
-
-                StandardListView {
-                    min-height: 180px;
-                    preferred-height: 280px;
-                    model: root.filtered;
-                    current-item <=> root.list-current;
-                    item-pointer-event(index, event) => {
-                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left && event.modifiers.control == false {
-                            root.list-current = index;
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: end;
-                    Button {
-                        text: root.cancel-text;
-                        clicked => {
-                            root.cancel();
-                        }
-                    }
-
-                    Button {
-                        text: "OK";
-                        primary: true;
-                        enabled: root.list-current >= 0 && root.list-current < root.filtered.length;
-                        clicked => {
-                            root.chosen-filtered(root.list-current);
-                        }
-                    }
-                }
+            cancel => {
+                root.cancel();
             }
         }
     }
@@ -174,7 +270,7 @@ export component EntryWindow inherits Window {
     callback cancel();
 
     init => {
-        input.focus();
+        panel.focus-input();
     }
 
     FocusScope {
@@ -186,40 +282,15 @@ export component EntryWindow inherits Window {
             reject
         }
 
-        VerticalLayout {
-            padding: 22px;
-            spacing: 16px;
-
-            Message {
-                heading: root.heading;
-                message: root.message;
+        panel := EntryPanel {
+            heading: root.heading;
+            message: root.message;
+            value <=> root.value;
+            submit(text) => {
+                root.submit(text);
             }
-
-            input := LineEdit {
-                text <=> root.value;
-                accessible-label: root.heading;
-                accepted(text) => {
-                    root.submit(text);
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: end;
-                Button {
-                    text: "Cancel";
-                    clicked => {
-                        root.cancel();
-                    }
-                }
-
-                Button {
-                    text: "OK";
-                    primary: true;
-                    clicked => {
-                        root.submit(root.value);
-                    }
-                }
+            cancel => {
+                root.cancel();
             }
         }
     }
