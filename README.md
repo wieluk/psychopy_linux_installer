@@ -48,15 +48,17 @@ Other distributions with apt, dnf, yum, pacman or zypper usually work as well.
 Install `curl` with your package manager if it is not already installed, then run one of:
 
 ```bash
-# Command line
+# In a window; without a graphical display, in the terminal with the default options
 bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer)
 
-# Graphical installer (needs zenity)
-bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --gui
+# Command line, with any of the options below
+bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --install-dir=/opt/psychopy
 
 # PsychoPy Studio
 bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --studio
 ```
+
+Started without options, the installer opens its window. It shows every option on one page with the matching command line, which you can copy to repeat the installation without the window. After Install it shows the steps, the progress and the log, asks its questions there, including the sudo password, and ends with the result. It needs no extra packages: the installer downloads the window program of its release into its temporary folder, checks its sha256 checksum and deletes it afterwards. Where no window can open (no graphical display, an architecture other than x86_64 or aarch64, no download), the installer says why and installs with the default options in the terminal; `--gui` makes the window required instead.
 
 To keep the installer for later use:
 
@@ -91,7 +93,7 @@ chmod +x psychopy_linux_installer
 | `--studio` | Install PsychoPy Studio (an AppImage) instead of the classic app. | *false* |
 | `--studio-version=VERSION` | PsychoPy Studio version, with `--studio`. | `latest` |
 | `--remove-studio-settings` | Delete the PsychoPy Studio settings in `~/.config/psychopy4`, with `--studio`. | *false* |
-| `--gui` | Start the graphical installer; takes no other options. | *false* |
+| `--gui` | Require the window, which opens by default without options; fails instead of falling back to the terminal. Takes no other options. | *false* |
 | `-f`, `--force-overwrite` | Replace an existing installation folder. | *false* |
 | `--log-level=[debug\|info\|warning\|error]` | Terminal output; `debug` shows every command's output. | `info` |
 | `--version` | Print the installer version. | |
@@ -130,6 +132,7 @@ This removes the installation with its shortcuts and command, and asks before re
 - Make sure your package manager works and isn't locked by another process.
 - If the prebuilt wxPython doesn't work, retry with `--build-wxpython`. Building takes 30 minutes or more and needs about 4 GB free in `/tmp`.
 - On RHEL, Rocky or Alma Linux, enable EPEL (`sudo dnf install epel-release && sudo crb enable`) and re-run the installer: some packages, and from version 10 on WebKitGTK, are only there.
+- If the window can't open (e.g. over SSH without X forwarding), the installer says why, and installs with the default options in the terminal (with `--gui`, it stops instead). `PSYCHOPY_INSTALLER_GUI=/path/to/psychopy_linux_installer_gui` uses a GUI you built from `gui/` with `cargo build --release`.
 - Check the log file; its path is shown in the terminal.
 - Search the [existing issues](https://github.com/wieluk/psychopy_linux_installer/issues?q=is%3Aissue) before opening a new one.
 

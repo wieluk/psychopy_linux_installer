@@ -9,7 +9,7 @@
 #  License:       GNU General Public License v3.0
 # ===============================================================================
 
-SCRIPT_VERSION="3.4.1"
+SCRIPT_VERSION="3.5.0"
 
 CURRENT_USER="$(id -un)"
 # Under 'sudo ./psychopy_linux_installer' install for the user who ran sudo; nobody uses root's desktop.
@@ -49,6 +49,11 @@ PYTHON_MAX_TESTED_MINOR=11
 # Pinned so every install resolves the same way.
 UV_VERSION="0.13.13"
 
+# The --gui window: a binary of each release (built from gui/), downloaded per run and deleted afterwards.
+GUI_ASSET="psychopy_linux_installer_gui"
+# Must match PROTOCOL in gui/src/protocol.rs; a binary speaking another one is not used.
+GUI_PROTOCOL=1
+
 CLASSIC_ONLY_OPTS=(PSYCHOPY_VERSION PSYCHOPY_APP_VERSION PYTHON_VERSION WXPYTHON_VERSION WXPYTHON_WHEEL_INDEX BUILD_WXPYTHON ADDITIONAL_PACKAGES NO_FONTS REMOVE_PSYCHOPY_SETTINGS)
 STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
 
@@ -79,11 +84,8 @@ PROCESSOR_STRUCTURE="$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)"
 # ==================== CORE UTILITIES ====================
 
 cleanup() {
-    local path
-    if [ -n "${WORK_DIR}" ] && [ -e "${WORK_DIR}" ]; then
-        log_message "INFO: Cleaning up temporary paths..."
-        sudo_wrapper rm -rf "${WORK_DIR}"
-    fi
+    # First, before any command replaces it: how the installer ends, for the installer window.
+    local status=$? path
 
     if [ "${CLEANUP}" = true ]; then
         if [ ${#CLEANUP_PACKAGES[@]} -gt 0 ]; then
@@ -98,6 +100,18 @@ cleanup() {
             fi
         done
     fi
+
+    # Before the GUI binary is deleted; the window stays open until the user closes it.
+    gui_finish "${status}"
+    # Copies of the GUI binary made outside WORK_DIR where /tmp is noexec.
+    for path in "${GUI_DIRS[@]}"; do
+        [ -n "${path}" ] && [ -d "${path}" ] && rm -rf "${path}"
+    done
+    if [ -n "${WORK_DIR}" ] && [ -e "${WORK_DIR}" ]; then
+        log_message "INFO: Cleaning up temporary paths..."
+        sudo_wrapper rm -rf "${WORK_DIR}"
+    fi
+    [ -n "${GUI_SOCKET_DIR}" ] && rm -rf "${GUI_SOCKET_DIR}"
 
     [ -n "${SUDO_KEEPALIVE_PID}" ] && kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null
 }
@@ -236,7 +250,8 @@ option_given() {
 installer_file() {
     local path
     path=$(readlink -f "${0}")
-    [[ "${path}" != /dev/fd/* && "${path}" != /proc/*/fd/* && "${path}" != *pipe:* ]] && printf '%s' "${path}"
+    # Under 'bash -c' ${0} is just 'bash'.
+    [[ "${path}" != /dev/fd/* && "${path}" != /proc/*/fd/* && "${path}" != *pipe:* ]] && [ -f "${path}" ] && printf '%s' "${path}"
 }
 
 # Python 3.8 and 3.9 need the original attrdict and get WXPYTHON_LEGACY_VERSION, the newest wxPython with prebuilt wheels for them.
@@ -311,8 +326,39 @@ command_needs_root() {
 }
 
 # A NOPASSWD rule doesn't stop 'sudo -v' from asking for a password when another rule needs one, so try without a prompt first.
+# In GUI mode the installer window asks for the password; the arguments are the command it is needed for.
 sudo_prime() {
-    { sudo -n true 2>/dev/null || sudo -v; } && start_sudo_keepalive
+    { sudo -n true 2>/dev/null || gui_sudo_password "${@}" || sudo -v; } && start_sudo_keepalive
+}
+
+# Asks for the sudo password in the installer window and hands it to 'sudo -S', which sudo and sudo-rs both read.
+# Fails without a window (or sudo), so the terminal asks instead; giving no password ends the installer.
+gui_sudo_password() {
+    local password problem="" errors attempt message
+    [ -n "${GUI_SOCKET}" ] && command -v sudo >/dev/null 2>&1 || return 1
+    message="The installer needs administrator rights (sudo)."
+    [ "${#}" -gt 0 ] && message="The installer needs administrator rights (sudo) to run '${*}'."
+    message+="\n\nEnter the password of '${CURRENT_USER}'."
+    for attempt in 1 2 3; do
+        password=$(gui_send password "${message}" "${problem}")
+        case $? in
+        0) ;;
+        1) log_message "ERROR: Installation cancelled: no password was given for sudo." nolog ;;
+        *) return 1 ;;
+        esac
+        # printf is a builtin, so the password never shows in the process list.
+        if errors=$(printf '%s\n' "${password}" | sudo -S -v 2>&1 >/dev/null); then
+            unset password
+            return 0
+        fi
+        if grep -qiE 'sudoers|not allowed' <<<"${errors}"; then
+            unset password
+            log_message "ERROR: sudo refused '${CURRENT_USER}': $(grep -iE 'sudoers|not allowed' <<<"${errors}" | head -n1)"
+        fi
+        problem="That password was not accepted (attempt ${attempt} of 3). Try again."
+    done
+    unset password
+    log_message "ERROR: sudo did not accept the password three times."
 }
 
 # Renews the sudo session every minute, so a long wxPython build never asks for the password again.
@@ -339,7 +385,7 @@ run_as_root() {
         log "${@}"
         return
     fi
-    sudo_prime
+    sudo_prime "${@}"
     # sudoers that allow only specific commands refuse to keep any environment; plain sudo still works there.
     if [ -z "${SUDO_CAN_PRESERVE_ENV}" ]; then
         SUDO_CAN_PRESERVE_ENV=false
@@ -439,7 +485,7 @@ set_shared_workspace_permissions() {
     sudo_wrapper chmod 3775 "${workspace}"
     # The kernel silently drops setgid for a user not yet in the group (until next login); root can still set it.
     if [ ! -g "${workspace}" ] && [[ "${SUDO_MODE}" == "auto" || "${SUDO_MODE}" == "force" ]]; then
-        sudo_prime
+        sudo_prime chmod 3775 "${workspace}"
         log sudo chmod 3775 "${workspace}" || log log_message "WARNING: Could not make '${workspace}' keep new files in the 'psychopy' group."
     fi
 }
@@ -451,6 +497,7 @@ show_help() {
     help_text=$(
         printf "%s\n" \
             "Usage: ./psychopy_linux_installer [options]" \
+            "Without options the installer opens its window; where none can open, it installs with the defaults below." \
             "Options:" \
             "  --psychopy-version=VERSION                   Set PsychoPy version (default: ${DEFAULT_OPTS[PSYCHOPY_VERSION]})" \
             "  --psychopy-app-version=VERSION               Set PsychoPy App (GUI) version, used from 2026.2.0 onward (default: ${DEFAULT_OPTS[PSYCHOPY_APP_VERSION]})" \
@@ -473,7 +520,7 @@ show_help() {
             "  --studio                                     Install PsychoPy Studio (AppImage) instead of the classic Python app" \
             "  --studio-version=VERSION                     Set PsychoPy Studio version (default: ${DEFAULT_OPTS[STUDIO_VERSION]})" \
             "  --remove-studio-settings                     Remove ${HOME}/.config/psychopy4" \
-            "  --gui                                        Launch GUI mode (ignores CLI args)" \
+            "  --gui                                        Require the window (options, progress, log and questions); takes no other options" \
             "  -f, --force-overwrite                        Overwrite install dir" \
             "  --log-level=debug|info|warning|error         Log level (default: ${DEFAULT_OPTS[LOG_LEVEL]})" \
             "  --version                                    Show installer version" \
@@ -692,138 +739,275 @@ maybe_offer_studio() {
     fi
 }
 
-# Shows a zenity dialog and prints the answer without surrounding blanks; fails when it is closed or cancelled.
-gui_dialog() {
+# Downloads a file with curl, or with wget where curl isn't installed yet (--gui runs before the script's dependencies).
+fetch_file() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${2}" "${1}"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --tries=3 --timeout=30 -O "${2}" "${1}"
+    else
+        return 1
+    fi
+}
+
+# Prints a small text file, such as a .sha256, with curl or wget.
+fetch_text() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -LsSf "${CURL_RETRY_OPTS[@]}" "${1}"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --tries=3 --timeout=30 -O - "${1}"
+    else
+        return 1
+    fi
+}
+
+# The machine name the GUI binaries are built for; fails where none is.
+gui_arch() {
+    case "$(uname -m)" in
+    x86_64 | amd64) echo "x86_64" ;;
+    aarch64 | arm64) echo "aarch64" ;;
+    *) return 1 ;;
+    esac
+}
+
+# The published sha256 of a GUI asset: GitHub's digest when jq can read it, else the .sha256 file next to the asset.
+gui_asset_sha256() {
+    local asset="${1}" url="${2}" expected=""
+    command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 &&
+        expected=$(github_asset_sha256 wieluk/psychopy_linux_installer "v${SCRIPT_VERSION}" "${asset}")
+    [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] || expected=$(fetch_text "${url}.sha256" 2>/dev/null | awk '{print $1}')
+    [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] && echo "${expected}"
+}
+
+# True when the binary runs here and speaks this installer's protocol; a noexec /tmp fails with 126.
+gui_binary_works() {
     local answer
-    answer=$(zenity --width=800 --height=500 "${@}") || return 1
-    answer="${answer#"${answer%%[![:space:]]*}"}"
-    printf '%s' "${answer%"${answer##*[![:space:]]}"}"
+    answer=$("${1}" --protocol 2>/dev/null) || return 1
+    [ "${answer}" = "${GUI_PROTOCOL}" ]
 }
 
-# Shows a radio list of values with the first one selected, and prints the one picked.
-gui_choose() {
-    local title="${1}" text="${2}" value selected=TRUE
-    local -a rows=()
-    shift 2
-    for value in "${@}"; do
-        rows+=("${selected}" "${value}")
-        selected=FALSE
-    done
-    gui_dialog --list --radiolist --title="${title}" --text="${text}" --column="Select" --column="Value" "${rows[@]}"
-}
+# Downloads this release's GUI binary, checks its sha256 and that it runs; sets GUI_BIN, or GUI_PROBLEM and fails.
+# The binary goes to the installer's temp dir, or where files may be executed when /tmp is mounted noexec.
+prepare_gui_binary() {
+    local arch asset url expected dir candidate download
+    arch=$(gui_arch) || { GUI_PROBLEM="no installer GUI is built for $(uname -m)"; return 1; }
+    # Gzipped, which halves the download; tar needs gzip for uv anyway.
+    asset="${GUI_ASSET}-${arch}.gz"
+    url="https://github.com/wieluk/psychopy_linux_installer/releases/download/v${SCRIPT_VERSION}/${asset}"
 
-# Collects the options interactively with zenity dialogs; closing any dialog ends the installer.
-show_gui() {
-    local chosen options value wx_default
-    local -a rows=() versions=()
-
-    chosen=$(gui_dialog --list --checklist --title="Customize Installation" \
-        --text="Select which options you want to customize. Unchecked options will use defaults." \
-        --column="Select" --column="Option" --column="Default" \
-        FALSE "Install directory" "${DEFAULT_OPTS[INSTALL_DIR]}" \
-        FALSE "Virtual environment name" "PsychoPy-{PSYCHOPY_VERSION}-Python{PYTHON_VERSION}" \
-        FALSE "PsychoPy version" "${DEFAULT_OPTS[PSYCHOPY_VERSION]}" \
-        FALSE "Python version" "${DEFAULT_OPTS[PYTHON_VERSION]}" \
-        FALSE "wxpython version" "${DEFAULT_OPTS[WXPYTHON_VERSION]}" \
-        FALSE "Custom wxPython wheel index" "None" \
-        FALSE "Additional pip packages" "None" \
-        FALSE "Use requirements.txt" "False" \
-        FALSE "Users to install for" "${DEFAULT_OPTS[TARGET_USERS]}" \
-        FALSE "Desktop shortcuts" "${DEFAULT_OPTS[DESKTOP_SHORTCUTS]}" \
-        FALSE "Log level" "${DEFAULT_OPTS[LOG_LEVEL]}") || exit 0
-
-    if [[ "${chosen}" == *"Install directory"* ]]; then
-        INSTALL_DIR=$(gui_dialog --file-selection --directory --title="Select Installation Directory" --filename="${DEFAULT_OPTS[INSTALL_DIR]}/") || exit 0
+    dir=$(mktemp -d "${WORK_DIR}/gui.XXXXXX") || { GUI_PROBLEM="could not create a folder in '${WORK_DIR}'"; return 1; }
+    GUI_DIRS+=("${dir}")
+    download="${dir}/${GUI_ASSET}"
+    if ! fetch_file "${url}" "${download}.gz"; then
+        GUI_PROBLEM="could not download '${url}'"
+        command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || GUI_PROBLEM="neither curl nor wget is installed"
+        return 1
     fi
-    if [[ "${chosen}" == *"Virtual environment name"* ]]; then
-        VENV_NAME=$(gui_dialog --entry --title="Virtual Environment Name" --entry-text="psychopy" \
-            --text="Enter a name for the virtual environment folder.\n\n\nNotes:\nSpaces in the name will be replaced with underscores.\nThe name cannot be 'python' or any existing system command, as it will be used in your PATH.\n\n") || exit 0
-        VENV_NAME=${VENV_NAME//[[:space:]]/_}
+    # A binary without a known checksum never runs.
+    expected=$(gui_asset_sha256 "${asset}" "${url}")
+    if [ -z "${expected}" ]; then
+        GUI_PROBLEM="no published checksum for '${asset}', so it can't be verified"
+        return 1
     fi
-    if [[ "${chosen}" == *"PsychoPy version"* ]]; then
-        mapfile -t versions < <(fetch_versions_from_pypi psychopy)
-        PSYCHOPY_VERSION=$(gui_choose "PsychoPy Version" "Select the PsychoPy version:" "${DEFAULT_OPTS[PSYCHOPY_VERSION]}" "${versions[@]}" git) || exit 0
-    fi
+    sha256_matches "${download}.gz" "${expected}" "${asset}" >/dev/null || { GUI_PROBLEM="checksum mismatch for '${asset}'"; return 1; }
+    gzip -dc "${download}.gz" >"${download}" || { GUI_PROBLEM="could not unpack '${asset}'"; return 1; }
+    rm -f "${download}.gz"
+    chmod 700 "${download}"
 
-    # Resolved now to know whether Studio applies; without curl and jq (installed later) main offers Studio instead.
-    if [ "${PSYCHOPY_VERSION:-latest}" = "latest" ] && command -v curl >/dev/null && command -v jq >/dev/null; then
-        get_latest_pypi_version "psychopy" PSYCHOPY_VERSION
-    fi
-    maybe_offer_studio
-
-    if [ "${STUDIO}" = false ]; then
-        if [[ "${chosen}" == *"Python version"* ]]; then
-            mapfile -t versions < <(curl -s "${CURL_RETRY_OPTS[@]}" "https://www.python.org/ftp/python/" |
-                grep -oP '(?<=href=")[^/]+(?=/")' | grep -E '^(3\.(8|9|10|11)\.)' | sort -Vr)
-            PYTHON_VERSION=$(gui_choose "Select Python Version" "Choose the Python version for this installation." 3.10 3.11 3.9 3.8 "${versions[@]}") || exit 0
-        fi
-        if [[ "${chosen}" == *"wxpython version"* ]]; then
-            wx_default=$(default_wxpython_version "${PYTHON_VERSION}")
-            mapfile -t versions < <(fetch_versions_from_pypi wxPython | grep -vxF "${wx_default}")
-            if is_legacy_python "${PYTHON_VERSION}"; then
-                log_message "INFO: Python ${PYTHON_VERSION} selected. Only wxPython versions up to ${WXPYTHON_LEGACY_VERSION} are compatible (4.2.5+ requires Python >=3.10)."
-                mapfile -t versions < <(printf '%s\n' "${versions[@]}" | awk -v max="${WXPYTHON_LEGACY_VERSION}" '$1 <= max')
+    for dir in "" "${XDG_RUNTIME_DIR}" "${HOME}/.cache"; do
+        if [ -z "${dir}" ]; then
+            candidate="${download}"
+        else
+            if [ ! -d "${dir}" ] || [ ! -w "${dir}" ]; then
+                continue
             fi
-            WXPYTHON_VERSION=$(gui_choose "Select wxPython Version" "Choose the wxPython version for this installation." "${wx_default}" "${versions[@]}") || exit 0
+            dir=$(mktemp -d "${dir}/psychopy_linux_installer_gui.XXXXXX") || continue
+            GUI_DIRS+=("${dir}")
+            candidate="${dir}/${GUI_ASSET}"
+            cp "${download}" "${candidate}" || continue
         fi
-        if [[ "${chosen}" == *"Custom wxPython wheel index"* ]]; then
-            WXPYTHON_WHEEL_INDEX=$(select_wxpython_wheel_index) || exit 0
-            [ -z "${WXPYTHON_WHEEL_INDEX}" ] && BUILD_WXPYTHON=true
+        if gui_binary_works "${candidate}"; then
+            GUI_BIN="${candidate}"
+            return 0
         fi
-        if [[ "${chosen}" == *"Additional pip packages"* ]]; then
-            ADDITIONAL_PACKAGES=$(gui_dialog --entry --title="Additional Packages" --entry-text="" \
-                --text="Specify additional pip packages to install (comma-separated).\n\nExample:\npsychopy-bids,another-package==1.2.3,package3\n\n") || exit 0
-        fi
-        if [[ "${chosen}" == *"Use requirements.txt"* ]]; then
-            REQUIREMENTS_FILE=$(gui_dialog --file-selection --title="Select requirements.txt" --file-filter="requirements.txt | *.txt") || exit 0
-        fi
-    fi
+    done
+    GUI_PROBLEM="the downloaded GUI does not run on this system (is /tmp mounted noexec?)"
+    return 1
+}
 
-    if [[ "${chosen}" == *"Users to install for"* ]]; then
-        rows=()
-        while read -r value; do
-            rows+=("$([ "${value}" = "${DEFAULT_OPTS[TARGET_USERS]}" ] && echo TRUE || echo FALSE)" "${value}")
-        done < <(get_real_users)
-        value=$(gui_dialog --list --checklist --title="Select Users for Installation" --text="Select one or more users to install PsychoPy for:" \
-            --column="Select" --column="User" "${rows[@]}") && [ -n "${value}" ] || exit 0
-        IFS='|' read -ra TARGET_USERS <<<"${value}"
+# Gets the --gui binary ready: this release's, or a local build named by PSYCHOPY_INSTALLER_GUI=/path/to/binary.
+# Sets GUI_BIN, or leaves it empty and says why in GUI_PROBLEM.
+setup_gui() {
+    local override="${PSYCHOPY_INSTALLER_GUI:-}"
+    GUI_BIN="" GUI_PROBLEM=""
+    if [ -z "${DISPLAY}${WAYLAND_DISPLAY}${WAYLAND_SOCKET}" ]; then
+        GUI_PROBLEM="no graphical display (neither DISPLAY nor WAYLAND_DISPLAY is set)"
+    elif [ -n "${override}" ]; then
+        if [ -x "${override}" ] && gui_binary_works "${override}"; then
+            GUI_BIN="${override}"
+        else
+            GUI_PROBLEM="'${override}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary for protocol ${GUI_PROTOCOL}"
+        fi
+    else
+        log_message "INFO: Downloading the installer GUI ..."
+        prepare_gui_binary
     fi
-    if [[ "${chosen}" == *"Desktop shortcuts"* ]]; then
-        value=$(gui_dialog --list --checklist --title="Select Desktop Shortcuts to Create" --text="Select which PsychoPy shortcuts to create:" \
-            --column="Select" --column="Shortcut" TRUE psychopy FALSE builder FALSE coder) || exit 0
-        value="${value:-none}"
-        DESKTOP_SHORTCUTS="${value//|/,}"
-    fi
+    [ -n "${GUI_BIN}" ] && log log_message "INFO: Using the installer GUI '${GUI_BIN}'."
+}
 
-    rows=(TRUE "Add PsychoPy to system PATH" FALSE "Run in non-interactive mode" FALSE "Force overwrite of existing directory")
-    if [ "${STUDIO}" = false ]; then
-        rows+=(FALSE "Remove PsychoPy user settings (${HOME}/.psychopy3)" TRUE "Install font packages" FALSE "Remove build packages and uv cache after installation")
-        [ -z "${WXPYTHON_WHEEL_INDEX}" ] && [ "${BUILD_WXPYTHON}" != true ] && rows+=(FALSE "Build wxPython from source")
-    fi
-    options=$(gui_dialog --list --checklist --title="Additional Options" --text="Select additional options:" \
-        --column="Select" --column="Option" "${rows[@]}") || exit 0
-    [[ ${options} != *"Add PsychoPy to system PATH"* ]] && DISABLE_PATH=true
-    NON_INTERACTIVE=false
-    [[ ${options} == *"Run in non-interactive mode"* ]] && NON_INTERACTIVE=true SUDO_MODE=auto
-    [[ ${options} == *"Force overwrite of existing directory"* ]] && FORCE_OVERWRITE=true
-    [[ ${options} == *"Remove PsychoPy user settings"* ]] && REMOVE_PSYCHOPY_SETTINGS=true
-    # Studio has no fonts checkbox, so its absence mustn't mean --no-fonts.
-    [ "${STUDIO}" = false ] && [[ ${options} != *"Install font packages"* ]] && NO_FONTS=true
-    [[ ${options} == *"Remove build packages and uv cache after installation"* ]] && CLEANUP=true
-    [[ ${options} == *"Build wxPython from source"* ]] && BUILD_WXPYTHON=true
+# The form's input: NUL-separated KEY=VALUE pairs, read by gui/src/protocol.rs.
+# The system's names and wheel pages let the form tell whether wxPython will be built, as install_prebuilt_wxpython decides.
+gui_inputs() {
+    local key user os_tag
+    # Its warnings go to stdout, which is the form's input here.
+    detect_os_version >/dev/null
+    printf '%s\0' "version=${SCRIPT_VERSION}" "current_user=${CURRENT_USER}" "home=${HOME}" "installer=$(installer_file)" \
+        "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}" "python_max_tested_minor=${PYTHON_MAX_TESTED_MINOR}" "wx_extras_url=${WX_EXTRAS_URL}" \
+        "arch=$(uname -m)" "os_version=${OS_VERSION}" "os_name=${OS_VERSION_FULL}" "extras_folder=${OS_VERSION_LINK}"
+    for os_tag in $(github_wheel_os_tags); do
+        printf 'wheel_page=%s\0' "${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/$(wheel_page_name "${os_tag}")/"
+    done
+    for key in "${!DEFAULT_OPTS[@]}"; do
+        printf 'default.%s=%s\0' "${key}" "${DEFAULT_OPTS[${key}]}"
+    done
+    while read -r user; do
+        printf 'user=%s\0' "${user}"
+    done < <(get_real_users)
+}
 
-    if [[ "${chosen}" == *"Log level"* ]]; then
-        LOG_LEVEL=$(gui_choose "Log Level" "Select the desired log level:" info debug warning error) || exit 0
+# Opens the installer window, which stays for the whole installation: the form, then the steps, the log,
+# the questions, the sudo password and the result. It runs in the background; GUI_SOCKET is how to reach it.
+start_gui_session() {
+    local dir status pause_fd
+    dir=$(mktemp -d /tmp/psychopy_linux_installer_gui.XXXXXX) || { GUI_PROBLEM="could not create a folder in /tmp"; return 1; }
+    GUI_SOCKET_DIR="${dir}"
+    gui_inputs >"${dir}/inputs"
+    "${GUI_BIN}" session --socket="${dir}/socket" --installer-pid="$$" <"${dir}/inputs" >>"${LOG_FILE}" 2>&1 &
+    GUI_SESSION_PID=$!
+    GUI_SOCKET="${dir}/socket"
+    # read instead of sleep, as in start_sudo_keepalive.
+    exec {pause_fd}<> <(:)
+    for _ in {1..150}; do
+        if [ -e "${GUI_SOCKET}" ] && gui_send ping; then
+            exec {pause_fd}>&-
+            gui_send log "${LOG_FILE}"
+            return 0
+        fi
+        if ! kill -0 "${GUI_SESSION_PID}" 2>/dev/null; then
+            wait "${GUI_SESSION_PID}"
+            status=$?
+            GUI_PROBLEM="the installer window could not be opened (exit code ${status})"
+            break
+        fi
+        read -rt 0.2 -u "${pause_fd}" || true
+    done
+    exec {pause_fd}>&-
+    [ -n "${GUI_PROBLEM}" ] || GUI_PROBLEM="the installer window did not start within 30 seconds"
+    kill "${GUI_SESSION_PID}" 2>/dev/null
+    GUI_SOCKET=""
+    return 1
+}
+
+# One request to the installer window (see gui/src/session.rs); prints its answer.
+# Status 0 answered, 1 cancelled, 2 no window.
+gui_send() {
+    [ -n "${GUI_SOCKET}" ] || return 2
+    "${GUI_BIN}" send --socket="${GUI_SOCKET}" -- "${@}" 2>>"${LOG_FILE}"
+}
+
+# Tells the window the steps it shows; does nothing without one.
+gui_plan() {
+    if [ "${STUDIO}" = true ]; then
+        gui_send steps "check=Check versions and options" "folder=Prepare the installation folder" "packages=Install system packages" \
+            "download=Download PsychoPy Studio" "shortcuts=Create shortcuts and commands" "verify=Check the installation"
+    else
+        gui_send steps "check=Check versions and options" "folder=Prepare the installation folder" "packages=Install system packages" \
+            "python=Set up Python ${PYTHON_VERSION}" "wxpython=Install wxPython" "psychopy=Install PsychoPy and packages" \
+            "shortcuts=Create shortcuts and commands" "verify=Check the installation"
     fi
-    if [ "${NON_INTERACTIVE}" = false ]; then
-        SUDO_MODE=$(gui_choose "Sudo Mode" "Select the desired sudo mode:\n\n \
-                    ask: Prompt each time sudo is needed.\n \
-                    auto: Automatically use sudo when required.\n \
-                    error: Exit immediately if a command requires sudo.\n \
-                    continue: Attempt to run commands without sudo. If they fail due to missing permissions, proceed without stopping.\n \
-                    force: Always use sudo for commands that typically require it, without checking necessity.\n\n" \
-            ask auto error continue force) || exit 0
+    return 0
+}
+
+# Marks a step of gui_plan as running, with an optional detail; the ones before it count as done.
+gui_step() {
+    gui_send step "${@}"
+    return 0
+}
+
+# Tells the window how the installation ended (GUI_RESULT, else from the exit status); called by cleanup.
+gui_finish() {
+    local status="${1}" kind="${GUI_RESULT}"
+    [ -n "${GUI_SOCKET}" ] || return 0
+    if [ -z "${kind}" ]; then
+        # 0 without a result is a cancel; 128+ a signal, such as Ctrl-C or Stop in the window.
+        if [ "${status}" -eq 0 ] || [ "${status}" -ge 128 ]; then
+            kind=cancelled
+        else
+            kind=failed
+        fi
     fi
+    gui_send "done" "${kind}" "${GUI_RESULT_MESSAGE}" "${GUI_START_COMMAND}"
+    GUI_SOCKET=""
+}
+
+# Installs through the window: its form gives the options. Without a window, --gui (the argument is true) is an
+# error, while running without options installs with the defaults in the terminal, as before the window existed.
+run_gui() {
+    local required="${1}"
+    setup_gui
+    if [ -n "${GUI_BIN}" ] && start_gui_session; then
+        USE_GUI=true
+        check_script_update
+        show_gui
+        return 0
+    fi
+    [ "${required}" = true ] && log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
+    log_message "NOTE: No installer window (${GUI_PROBLEM}); installing with the default options in the terminal. See --help for the options."
+    USE_GUI=false
+    process_arguments
+}
+
+# Takes the form's answer as command-line options; closing the form ends the installer.
+# The App choice in the form replaces the Studio offer, which therefore counts as decided.
+show_gui() {
+    local answer_file="${GUI_SOCKET_DIR}/form_answer" status
+    local -a chosen_args=()
+    gui_send form >"${answer_file}"
+    status=$?
+    case "${status}" in
+    0) ;;
+    1) exit 0 ;;
+    *) log_message "ERROR: The installer window closed (exit code ${status}). Run the installer without --gui instead (see --help for its options)." ;;
+    esac
+    mapfile -d '' chosen_args <"${answer_file}"
+    rm -f "${answer_file}"
+    log log_message "INFO: Options chosen in the GUI: ${chosen_args[*]:-(defaults)}"
+    process_arguments "${chosen_args[@]}"
+    STUDIO_OFFER_DECIDED=true
+}
+
+# Asks a question in the installer window and prints the answer: 'choose MESSAGE OPTION...' or 'entry TITLE MESSAGE DEFAULT'.
+# Cancelling ends the installer; fails when the window is gone, so the caller asks in the terminal.
+gui_prompt() {
+    local mode="${1}" answer status
+    shift
+    [ -n "${GUI_SOCKET}" ] || return 1
+    if [ "${mode}" = choose ]; then
+        answer=$(gui_send choose "${@}")
+    else
+        answer=$(gui_send entry "${1}" "${2}" "${3}")
+    fi
+    status=$?
+    case "${status}" in
+    0)
+        printf '%s' "${answer}"
+        return 0
+        ;;
+    1) exit 0 ;;
+    esac
+    # To stderr: stdout is the answer.
+    log_message "WARNING: The installer window is gone (exit code ${status}); asking in the terminal instead." >&2
+    return 1
 }
 
 # Values are shell-quoted, so the printed command can be pasted as is.
@@ -855,15 +1039,15 @@ create_rerun_command() {
     echo "${file}${args}"
 }
 
-# Prints the option the user picks, with zenity in GUI mode.
+# Prints the option the user picks, in a window in GUI mode; an empty answer means the window was closed.
 prompt_user() {
     local message="$1" choice input i
     shift
     local -a opts=("$@")
     local count=${#opts[@]}
 
-    if [[ "${USE_GUI}" == true ]] && command -v zenity &>/dev/null; then
-        choice=$(gui_choose "" "${message}" "${opts[@]}") && [ -n "${choice}" ] || exit 0
+    if [[ "${USE_GUI}" == true ]] && choice=$(gui_prompt choose "${message}" "${opts[@]}"); then
+        [ -n "${choice}" ] || exit 0
     else
         while true; do
             echo -e "\n${message}" >&2
@@ -890,8 +1074,8 @@ prompt_user() {
 # Asks for a wheel index URL, offering a default, and prints the answer.
 prompt_text_input() {
     local prompt="$1" default="$2" input
-    if [[ "${USE_GUI}" == true ]] && command -v zenity &>/dev/null; then
-        input=$(gui_dialog --entry --title="Custom wxPython Wheel Index" --text="${prompt}" --entry-text="${default}") && [ -n "${input}" ] || exit 0
+    if [[ "${USE_GUI}" == true ]] && input=$(gui_prompt entry "Custom wxPython Wheel Index" "${prompt}" "${default}"); then
+        [ -n "${input}" ] || exit 0
     else
         # To stderr: stdout is the answer.
         echo -e "\n${prompt}" >&2
@@ -951,6 +1135,7 @@ check_script_update() {
         chmod --reference="${script_path}" "${update_file}" && mv -f "${update_file}" "${script_path}"; then
         log_message "INFO: Update completed successfully."
         log_message "NOTE: To re-run the installer with the current settings, use: '$(create_rerun_command)'"
+        GUI_RESULT=updated GUI_RESULT_MESSAGE="The installer was updated to version ${latest_version}. Start it again to install with the new version."
         exit 0
     fi
     rm -f "${update_file}"
@@ -1419,10 +1604,6 @@ verify_github_asset() {
     sha256_matches "${file}" "${expected}" "${asset}"
 }
 
-fetch_versions_from_pypi() {
-    pypi_json "${1}" | jq -r '.releases // {} | keys[]' | sort -Vr
-}
-
 get_latest_pypi_version() {
     local version
     version=$(pypi_json "${1}" | jq -r '.info.version // empty')
@@ -1879,6 +2060,7 @@ build_wxpython() {
     local src_dir="${build_dir}/src" wheel_out="${build_dir}/wheel" typing_extensions_dir="${build_dir}/typing_extensions"
     local build_constraints="${build_dir}/constraints.txt"
 
+    gui_step wxpython "Building from source, which takes 30 minutes or more"
     install_wxpython_build_deps
     check_tmp_space
 
@@ -2644,9 +2826,11 @@ create_venv() {
 
 install_psychopy_classic() {
     local extra_packages psychopy_spec installed_psychopy
+    gui_step packages
     log_message "INFO: Installing PsychoPy dependencies. This might take a while ..."
     install_dependencies psychopy_deps
     note_missing_epel
+    gui_step python
     setup_uv
     create_venv
     write_pip_constraints
@@ -2659,7 +2843,9 @@ install_psychopy_classic() {
     else
         uv_pip_install -U attrdict3
     fi
+    gui_step wxpython
     install_wxpython
+    gui_step psychopy
 
     extra_packages="${ADDITIONAL_PACKAGES}${ADDITIONAL_PACKAGES:+,}${REQUIREMENTSFILE_PACKAGES}"
     [ -n "${extra_packages}" ] && install_pip_packages_with_fallback "${extra_packages}"
@@ -2729,6 +2915,7 @@ main() {
     # Other users run what this creates, so no group-writable umask such as Ubuntu's 002.
     umask 022
     PKG_MANAGER_PERMISSION=false PSYCHOPY_GIT_TAG=false SUDO_KEEPALIVE_PID="" SUDO_CAN_PRESERVE_ENV="" USE_GUI=false
+    GUI_BIN="" GUI_PROBLEM="" GUI_DIRS=() GUI_SOCKET="" GUI_SOCKET_DIR="" GUI_RESULT="" GUI_RESULT_MESSAGE="" GUI_START_COMMAND=""
     STUDIO=false STUDIO_OFFER_DECIDED=false PKG_MANAGER_UPDATED=false BUILD_DEPS_READY=false SCRIPT_UPDATED=false WXPYTHON_BUILT=false
 
     # Answered before anything is created or checked, so they work offline and leave nothing behind in /tmp.
@@ -2750,12 +2937,11 @@ main() {
     LOG_FILE="${tmp_log_file}"
     trap cleanup EXIT
 
-    if ${USE_GUI}; then
-        [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog
-        command -v zenity &>/dev/null || log_message "ERROR: zenity is not installed or not available in PATH. Cannot use GUI mode." nolog
+    # No options at all means the window too, where one can open.
+    if ${USE_GUI} || [ "${#}" -eq 0 ]; then
+        ${USE_GUI} && { [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog; }
         check_connection
-        check_script_update
-        show_gui
+        run_gui "${USE_GUI}"
     else
         process_arguments "${@}"
         check_connection
@@ -2781,6 +2967,8 @@ main() {
     for key in "${!DEFAULT_OPTS[@]}"; do
         [ -z "${!key+x}" ] && printf -v "${key}" '%s' "${DEFAULT_OPTS[${key}]}"
     done
+    gui_plan
+    gui_step check
 
     if [ "${EUID}" -eq 0 ] && [ -n "${SUDO_USER}" ] && [ "${SUDO_USER}" != "root" ]; then
         log_message "WARNING: The installer runs as root through sudo, so the installation will belong to root and only root can add packages to it later. Running it without sudo is recommended; it asks for sudo itself where needed."
@@ -2843,32 +3031,51 @@ main() {
     confirm_directory_overwrite
 
     # After every check, so a typo or cancel changes nothing, and before the directory exists, so it gets the group.
+    gui_step folder
     setup_psychopy_group_and_limits
     prepare_psychopy_directory
 
     if mv "${tmp_log_file}" "${PSYCHOPY_DIR}/$(basename "${tmp_log_file}")"; then
         LOG_FILE="${PSYCHOPY_DIR}/$(basename "${tmp_log_file}")"
+        gui_send log "${LOG_FILE}"
         log_message "NOTE: Installation directory set. Log file moved to: '${LOG_FILE}'."
     else
         log_message "WARNING: Failed to move log file to installation directory. Log will remain at '${tmp_log_file}'."
     fi
 
     if [ "${STUDIO}" = true ]; then
+        gui_step packages
         log_message "INFO: Installing PsychoPy Studio dependencies. This might take a while ..."
         install_dependencies studio_deps
+        gui_step download
         install_psychopy_studio
         [ "${REMOVE_STUDIO_SETTINGS}" = true ] && remove_user_settings ".config/psychopy4"
     else
         install_psychopy_classic
     fi
 
+    gui_step shortcuts
     [[ "${DESKTOP_SHORTCUTS}" != "none" ]] && create_desktop_shortcut
     [ "${DISABLE_PATH}" = false ] && add_psychopy_to_path && log_message "NOTE: To start PsychoPy from the system path, use: '${VENV_NAME}'"
     create_start_psychopy_wrapper
     set_shared_permissions "${PSYCHOPY_DIR}" recursive
     set_shared_workspace_permissions
     log_message "NOTE: To start PsychoPy using the absolute path, run: '${PSYCHOPY_DIR}/start_psychopy'"
+    gui_step verify
     verify_installation
+    gui_success
+}
+
+# The installer window's result: what got installed and how to start it.
+gui_success() {
+    local app="PsychoPy ${PSYCHOPY_VERSION}" start="${PSYCHOPY_DIR}/start_psychopy"
+    [ "${STUDIO}" = true ] && app="PsychoPy Studio ${STUDIO_VERSION}"
+    [ "${DISABLE_PATH}" = false ] && start="${VENV_NAME}"
+    GUI_RESULT=success
+    GUI_RESULT_MESSAGE="${app} is installed in '${PSYCHOPY_DIR}'. Start it from the applications menu or with '${start}'."
+    # Not as root, which would start it as root.
+    [ "${EUID}" -ne 0 ] && GUI_START_COMMAND="${PSYCHOPY_DIR}/start_psychopy"
+    return 0
 }
 
 # Empty BASH_SOURCE means no script file (curl | bash); unit tests source this and must skip main.
