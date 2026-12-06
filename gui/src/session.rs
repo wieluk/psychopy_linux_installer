@@ -1084,7 +1084,7 @@ fn show_preview(ui: &FormWindow) {
         .map(|(i, t)| StepItem {
             title: (*t).into(),
             detail: if i == 4 {
-                "Prebuilt wheel from this installer's release".into()
+                "Prebuilt wheel from this installer's wheel pages".into()
             } else {
                 SharedString::new()
             },

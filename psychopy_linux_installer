@@ -60,7 +60,7 @@ STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
 # Their newest release can lack a wheel for older Python or glibc; uv then takes an older wheel instead of compiling.
 PREFER_WHEEL_PACKAGES="cryptography,dukpy,ffpyplayer,gevent,greenlet,h5py,matplotlib,msgpack,numpy,opencv-python,pandas,pillow,pocketsphinx,psutil,psychtoolbox,pyqt5,pyqt6,pyyaml,pyzmq,scipy,tables,ujson,zope-interface"
 
-# One page per release and system listing its wxPython wheel, for 'uv pip install --find-links'.
+# One page per system listing every wxPython wheel built for it, for 'uv pip install --find-links'; independent of the installer version.
 WHEEL_PAGES_URL="https://wieluk.github.io/psychopy_linux_installer/wheels"
 WX_EXTRAS_URL="https://extras.wxpython.org/wxPython4/extras/linux/gtk3"
 
@@ -78,7 +78,7 @@ PAM_LIMITS_MARKER="# pam_limits enabled by psychopy_linux_installer (pam-config 
 CURL_RETRY_OPTS=(--retry 3 --retry-connrefused --retry-delay 2 --connect-timeout 10 --max-time 30)
 CURL_DOWNLOAD_OPTS=(--retry 3 --retry-connrefused --retry-delay 2 --connect-timeout 10 --max-time 300)
 
-# Named the way release wheels are tagged, e.g. linux_x86_64.
+# Named the way prebuilt wheels are tagged, e.g. linux_x86_64.
 PROCESSOR_STRUCTURE="$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)"
 
 # ==================== CORE UTILITIES ====================
@@ -218,7 +218,7 @@ user_home() {
     getent passwd "${1}" | cut -d: -f6
 }
 
-# uv and the venv's Python of this run; build_release_wheel.sh sets the paths after sourcing.
+# uv and the venv's Python of this run; update_wheel.sh sets the paths after sourcing.
 uv() {
     "${UV_INSTALL_DIR}/uv" "${@}"
 }
@@ -865,7 +865,7 @@ gui_inputs() {
         "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}" "python_max_tested_minor=${PYTHON_MAX_TESTED_MINOR}" "wx_extras_url=${WX_EXTRAS_URL}" \
         "arch=$(uname -m)" "os_version=${OS_VERSION}" "os_name=${OS_VERSION_FULL}" "extras_folder=${OS_VERSION_LINK}"
     for os_tag in $(github_wheel_os_tags); do
-        printf 'wheel_page=%s\0' "${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/$(wheel_page_name "${os_tag}")/"
+        printf 'wheel_page=%s\0' "${WHEEL_PAGES_URL}/$(wheel_page_name "${os_tag}")/"
     done
     for key in "${!DEFAULT_OPTS[@]}"; do
         printf 'default.%s=%s\0' "${key}" "${DEFAULT_OPTS[${key}]}"
@@ -1969,7 +1969,7 @@ install_wxpython_from_local_cache() {
     return 1
 }
 
-# This system's release wheel tags, then those of the systems it is based on, which share its ABI.
+# This system's prebuilt wheel tags, then those of the systems it is based on, which share its ABI.
 github_wheel_os_tags() {
     local major="${OS_VERSION##*-}"
     [[ "${OS_VERSION}" != "unknown" ]] && echo "${OS_VERSION}"
@@ -1995,7 +1995,7 @@ wheel_page_name() {
 install_wxpython_from_github() {
     local os_tag
     for os_tag in $(github_wheel_os_tags); do
-        install_wxpython_wheel "the release wheel for '${os_tag}'" --find-links "${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/$(wheel_page_name "${os_tag}")/" && return 0
+        install_wxpython_wheel "the prebuilt wheel for '${os_tag}'" --find-links "${WHEEL_PAGES_URL}/$(wheel_page_name "${os_tag}")/" && return 0
     done
     return 1
 }

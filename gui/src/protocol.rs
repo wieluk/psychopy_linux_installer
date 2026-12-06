@@ -27,7 +27,7 @@ pub struct Context {
     pub os_version: String,
     pub os_name: String,
     pub extras_folder: String,
-    /// This release's wxPython wheel pages for this system and the systems it is based on.
+    /// The installer's wxPython wheel pages for this system and the systems it is based on.
     pub wheel_pages: Vec<String>,
     /// Screenshot states for CI: 'advanced' (expanded), 'dark' (dark theme), 'tall' (the whole page).
     pub preview: Vec<String>,

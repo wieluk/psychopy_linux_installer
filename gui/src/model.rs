@@ -1084,7 +1084,7 @@ mod tests {
                 .iter()
                 .any(|n| n.level == Level::Warning && n.text.contains("built from source"))
         );
-        facts.wx_prebuilt = Prebuilt::From("this installer's release".into());
+        facts.wx_prebuilt = Prebuilt::From("this installer's prebuilt wheels".into());
         assert!(
             note(&facts)
                 .iter()

@@ -62,9 +62,9 @@ jobs:
     with:
       release-method: create-pre-release
 
-  # 3. Fresh wheels for every system in the table in reusable_build.yaml.
+  # 3. A working wheel for every system in the table in reusable_build.yaml, built only where the store's is missing or broken.
   build-binaries:
-    name: Build Binaries
+    name: Check or build wheels
     needs: create-pre-release
     # Uploading wheels needs contents, publishing the wheel pages needs pages and id-token.
     permissions:

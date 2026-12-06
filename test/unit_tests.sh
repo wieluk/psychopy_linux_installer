@@ -456,7 +456,7 @@ assert_contains "the window gets the installer version" "${gui_input}" "version=
 assert_contains "the window gets the defaults" "${gui_input}" "default.INSTALL_DIR=${DEFAULT_OPTS[INSTALL_DIR]}"
 assert_contains "the window gets the protocol's other keys" "${gui_input}" "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}"
 assert_contains "the window gets the system's name" "${gui_input}" "os_version="
-assert_contains "the window gets this release's wheel pages" "${gui_input}" "wheel_page=${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/"
+assert_contains "the window gets the wheel pages" "${gui_input}" "wheel_page=${WHEEL_PAGES_URL}/"
 assert_eq "a window that can't open says so" "failed: the installer window could not be opened (exit code 2)" \
     "$(FAKE_PING=2 FAKE_SESSION_STATUS=2 session_case)"
 
@@ -921,8 +921,8 @@ assert_eq "Python 3.9 defaults to the legacy wxPython" "${WXPYTHON_LEGACY_VERSIO
 assert_eq "Python 3.10 defaults to the current wxPython" "${DEFAULT_OPTS[WXPYTHON_VERSION]}" "$(default_wxpython_version 3.10)"
 assert_false "Python 3.10 is not legacy (3.1 prefix must not match)" -- is_legacy_python 3.10
 assert_eq "a system's wheel page drops dashes and dots" "opensuseleap16" "$(wheel_page_name opensuse-leap-16)"
-assert_eq "the release step tries the page of this system, then of the one it is based on" \
-    "${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/linuxmint22/ ${WHEEL_PAGES_URL}/v${SCRIPT_VERSION}/ubuntu24/" \
+assert_eq "the prebuilt step tries the page of this system, then of the one it is based on" \
+    "${WHEEL_PAGES_URL}/linuxmint22/ ${WHEEL_PAGES_URL}/ubuntu24/" \
     "$(OS_VERSION=linuxmint-22 OS_ID=linuxmint OS_ID_LIKE="ubuntu debian" OS_UBUNTU_BASE=24.04 OS_DEBIAN_BASE=""
         install_wxpython_wheel() { printf '%s ' "$3"; return 1; }
         install_wxpython_from_github | xargs)"

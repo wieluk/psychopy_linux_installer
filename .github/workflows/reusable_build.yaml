@@ -1,16 +1,42 @@
-name: reusable build workflow
+name: reusable wheel workflow
 
-# Builds one wxPython wheel per system for the installer's default Python version, attaches it to the release and lists it on GitHub Pages.
-# Every release builds all of them fresh in clean Docker images; the release tests then install them on GitHub's full Ubuntu VMs.
+# Keeps one wxPython wheel per system for the installer's default Python in the wheel store, the release WHEEL_RELEASE.
+# Each system's job checks the stored wheel in a fresh image of today's system and builds it again only if it is missing
+# or no longer works (see .github/scripts/update_wheel.sh): a new installer version needs no rebuild, and a library update
+# that breaks a wheel (Arch, Fedora, Debian stable move on) is caught by the weekly run.
 # Other Python versions and systems not listed here build wxPython from source during the install (see "Prebuilt wheels" in the README).
 
 on:
   workflow_call:
+  workflow_dispatch:
+
+env:
+  # A fixed tag that never becomes the latest release; the installer finds the wheels through the pages, not this tag.
+  WHEEL_RELEASE: wxpython-wheels
 
 jobs:
+  store:
+    name: Wheel store
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Create the wheel store if it is missing
+        run: |
+          gh release view "${WHEEL_RELEASE}" > /dev/null 2>&1 ||
+            gh release create "${WHEEL_RELEASE}" --prerelease --latest=false --title "wxPython wheels" \
+              --notes "Prebuilt wxPython wheels the installer uses, one per system; listed per system on https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/."
+
   build:
     name: ${{ matrix.image }}
+    needs: store
     runs-on: ubuntu-latest
+    # A weekly run and a release never check or replace the same wheel at once.
+    concurrency:
+      group: wxpython-wheel-${{ matrix.image }}
     container:
       image: ${{ matrix.image }}
     defaults:
@@ -69,14 +95,16 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - name: Build the wxPython wheel
+      - name: Check the wxPython wheel, or build it
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash .github/scripts/build_release_wheel.sh "${{ matrix.os_tag }}"
+        run: bash .github/scripts/update_wheel.sh "${{ matrix.os_tag }}"
 
-  # Lists every release's wheels on GitHub Pages, one page per release and system, for the installer and 'uv pip install --find-links'.
+  # Lists the store's wheels on GitHub Pages, one page per system, for the installer and 'uv pip install --find-links'.
   pages:
     needs: build
+    # Also when one system failed, so the others' new wheels are listed.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write

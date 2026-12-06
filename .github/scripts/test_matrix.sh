@@ -3,18 +3,18 @@
 #
 # Usage: test_matrix.sh MODE
 #   quick    every system once with the newest PsychoPy, plus Studio and the requirements files
-#   build    every system with --build-wxpython, before the release wheels are built
-#   normal   the release wheels on every system with older PsychoPy versions too, plus PsychoPy 2026.1/2026.2,
+#   build    every system with --build-wxpython, before the wheel store is checked
+#   normal   the stored wheels on every system with older PsychoPy versions too, plus PsychoPy 2026.1/2026.2,
 #            Python 3.11, the Python 3.8/3.9 legacy wheels and Linux Mint
 set -euo pipefail
 mode="${1:-normal}"
 
-# The systems the release builds wheels for (reusable_build.yaml).
+# The systems the wheel store has wheels for (reusable_build.yaml).
 ubuntu_vms=(ubuntu-26.04 ubuntu-24.04 ubuntu-22.04)
 container_images=(debian:stable fedora:latest archlinux:latest opensuse/leap:latest)
 [ "${mode}" = "quick" ] || container_images+=(debian:oldstable fedora:44 almalinux:9 almalinux:10)
 
-# Python 3.10 is the installer's default, so it is what the release wheels are built for.
+# Python 3.10 is the installer's default, so it is what the stored wheels are built for.
 psychopy_versions=(latest)
 [ "${mode}" = "normal" ] && psychopy_versions+=(2024.1.4 2023.2.3)
 
@@ -49,7 +49,7 @@ if [ "${mode}" = "normal" ]; then
     # 2026.1 offers Studio, 2026.2 splits the GUI into psychopy_app.
     ubuntu+=("$(classic ubuntu-24.04 ubuntu-24.04 "" 3.10 2026.1.3)")
     ubuntu+=("$(classic ubuntu-24.04 ubuntu-24.04 "" 3.10 2026.2.0 --psychopy-app-version=2026.2.0)")
-    # Other Python versions have no release wheels and build wxPython from source, so each is tested once.
+    # Other Python versions have no stored wheels and build wxPython from source, so each is tested once.
     ubuntu+=("$(classic ubuntu-24.04 ubuntu-24.04 "" 3.11 latest)")
     # Python 3.8/3.9 (PsychoPy up to 2024) get wxPython 4.2.1 wheels from extras.wxpython.org on Ubuntu 22.04, and build it elsewhere.
     ubuntu+=("$(classic ubuntu-22.04 ubuntu-22.04 "" 3.8 2023.2.3)")

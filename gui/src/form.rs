@@ -495,7 +495,7 @@ fn refresh(ui: &FormWindow) {
                     } else {
                         format!("{}/{}/", st.ctx.wx_extras_url, st.ctx.extras_folder)
                     },
-                    release_pages: st.ctx.wheel_pages.clone(),
+                    wheel_pages: st.ctx.wheel_pages.clone(),
                 };
                 jobs.push(Job::Prebuilt(key, sources, st.ctx.arch.clone()));
             }

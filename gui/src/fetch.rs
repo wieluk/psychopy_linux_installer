@@ -259,8 +259,8 @@ pub struct WheelSources {
     pub pypi_wheels: Vec<String>,
     /// extras.wxpython.org's folder for this system.
     pub extras_page: String,
-    /// This installer release's wheel pages for this system and the ones it is based on.
-    pub release_pages: Vec<String>,
+    /// The installer's wheel pages for this system and the ones it is based on.
+    pub wheel_pages: Vec<String>,
 }
 
 /// The first source with a matching wheel, or None when the installer would build wxPython.
@@ -292,10 +292,10 @@ pub fn find_prebuilt_wx(
         return Some("extras.wxpython.org".into());
     }
     sources
-        .release_pages
+        .wheel_pages
         .iter()
         .any(|page| get(page).is_ok_and(|html| page_has_wheel(&html, wx, &abi, arch)))
-        .then(|| "this installer's release".into())
+        .then(|| "this installer's prebuilt wheels".into())
 }
 
 #[cfg(test)]
