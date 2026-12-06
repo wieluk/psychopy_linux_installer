@@ -25,10 +25,20 @@ echo "Wheel for ${os_tag}, Python ${PYTHON_VERSION}, wxPython ${WXPYTHON_VERSION
 
 release_id=$(curl -sSf "${auth[@]}" "${api}/releases/tags/${WHEEL_RELEASE}" | jq -r '.id // empty')
 [ -n "${release_id}" ] || { echo "::error title=No wheel store::release ${WHEEL_RELEASE} not found"; exit 1; }
+# Every asset of the store, page by page.
+store_assets() {
+    local page=1 assets
+    while assets=$(curl -sSf "${auth[@]}" "${api}/releases/${release_id}/assets?per_page=100&page=${page}") &&
+        [ "$(jq length <<<"${assets}")" -gt 0 ]; do
+        jq -c '.[]' <<<"${assets}"
+        page=$((page + 1))
+    done
+}
+
 # This wxPython, Python and system's wheels in the store, newest build first: build number, name, asset id, URL.
-mapfile -t stored < <(curl -sSf "${auth[@]}" "${api}/releases/${release_id}/assets?per_page=100" | jq -r \
+mapfile -t stored < <(store_assets | jq -r \
     --arg re "^wxpython-${WXPYTHON_VERSION//./\\.}-(?<build>[0-9]+)${system}-$(python_abi "${PYTHON_VERSION}")-" \
-    '.[] | (.name | ascii_downcase | capture($re)) as $m | [$m.build, .name, .id, .browser_download_url] | @tsv' |
+    '(.name | ascii_downcase | capture($re)) as $m | [$m.build, .name, .id, .browser_download_url] | @tsv' |
     sort -rn)
 IFS=$'\t' read -r stored_build stored_name _ stored_url <<<"${stored[0]:-}"
 

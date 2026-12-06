@@ -157,9 +157,12 @@ fn main() -> ExitCode {
     };
 
     // Its own session, so Ctrl-C in the installer's terminal, or stopping the installation, leaves the window open.
-    // SAFETY: setsid has no preconditions; failing (already a group leader) changes nothing.
-    unsafe {
-        libc::setsid();
+    // The X11 retry stays in its parent's, so the installer ends both by signalling that process group.
+    if env::var_os(X11_RETRY_ENV).is_none() {
+        // SAFETY: setsid has no preconditions; failing (already a group leader) changes nothing.
+        unsafe {
+            libc::setsid();
+        }
     }
 
     // Read before any window exists, so a retry on X11 can hand the same input on.

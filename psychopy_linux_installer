@@ -343,7 +343,7 @@ gui_sudo_password() {
         password=$(gui_send password "${message}" "${problem}")
         case $? in
         0) ;;
-        1) log_message "ERROR: Installation cancelled: no password was given for sudo." nolog ;;
+        1) log_message "ERROR: Installation cancelled by user: no password was given for sudo." nolog ;;
         *) return 1 ;;
         esac
         # printf is a builtin, so the password never shows in the process list.
@@ -903,7 +903,8 @@ start_gui_session() {
     done
     exec {pause_fd}>&-
     [ -n "${GUI_PROBLEM}" ] || GUI_PROBLEM="the installer window did not start within 30 seconds"
-    kill "${GUI_SESSION_PID}" 2>/dev/null
+    # Its process group, which includes a retry on X11 that may still be starting.
+    kill -- -"${GUI_SESSION_PID}" 2>/dev/null || kill "${GUI_SESSION_PID}" 2>/dev/null
     GUI_SOCKET=""
     return 1
 }

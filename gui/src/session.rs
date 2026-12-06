@@ -195,7 +195,9 @@ fn classify(line: &str) -> Option<LogLine> {
         return None;
     }
     let b = line.as_bytes();
+    // ASCII up to the message, so the slices below fall on character boundaries.
     let stamped = b.len() > 22
+        && b[..22].is_ascii()
         && b[4] == b'-'
         && b[7] == b'-'
         && b[10] == b' '
@@ -260,6 +262,9 @@ enum Kind {
 struct Question {
     stream: UnixStream,
     kind: Kind,
+    /// Kept to show again after the stop confirmation used the same place.
+    heading: String,
+    message: String,
     options: Vec<String>,
     /// Decided before a cancel option leaves the list, so the list (with its Cancel button) stays a list.
     layout: i32,
@@ -320,18 +325,71 @@ fn installer_alive(pid: i32) -> bool {
     alive || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// The window's own messages go to the installer's log, also after it moved to another file system,
+/// where the file the installer opened for them is no longer the log.
+fn write_output_to(path: &str) {
+    use std::os::fd::AsRawFd;
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(file) = std::fs::OpenOptions::new().append(true).open(path) {
+        // SAFETY: dup2 onto stdout and stderr, which stay open for the whole run.
+        unsafe {
+            libc::dup2(file.as_raw_fd(), 1);
+            libc::dup2(file.as_raw_fd(), 2);
+        }
+    }
+}
+
 /// Like Ctrl-C in the installer's terminal: its whole process group gets SIGINT, so the command it runs
-/// stops too and the installer cleans up. If it doesn't lead its own group (started by something else),
-/// only the installer gets SIGTERM, so nothing else is hit.
+/// stops too and the installer cleans up. If it doesn't lead its own group (`curl ... | bash`, or started
+/// by another program), the group isn't only the installer's: then the commands it started get SIGINT
+/// one by one, and the installer SIGTERM, which runs its cleanup.
 fn interrupt_installer(pid: i32) {
-    // SAFETY: plain signal calls on the installer's PID or its own process group.
+    // SAFETY: plain signal calls on the installer, its own process group or its child processes.
     unsafe {
         if libc::getpgid(pid) == pid {
             libc::kill(-pid, libc::SIGINT);
-        } else {
-            libc::kill(pid, libc::SIGTERM);
+            return;
+        }
+        for child in descendants(pid, std::process::id() as i32) {
+            libc::kill(child, libc::SIGINT);
+        }
+        libc::kill(pid, libc::SIGTERM);
+    }
+}
+
+/// The processes below `pid`, leaving out `skip` and everything below it (this window, which the installer started).
+fn descendants(pid: i32, skip: i32) -> Vec<i32> {
+    let parents: Vec<(i32, i32)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let child: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            Some((child, parent_in_stat(&stat)?))
+        })
+        .collect();
+    let mut found = Vec::new();
+    let mut queue = vec![pid];
+    while let Some(parent) = queue.pop() {
+        for &(child, _) in parents.iter().filter(|&&(c, p)| p == parent && c != skip) {
+            found.push(child);
+            queue.push(child);
         }
     }
+    found
+}
+
+/// The parent PID from /proc/PID/stat; the command name before it may contain spaces and parentheses.
+fn parent_in_stat(stat: &str) -> Option<i32> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 fn in_path(program: &str) -> bool {
@@ -408,6 +466,8 @@ fn show_question(ui: &FormWindow, st: &mut State) {
         Kind::Entry => 2,
         Kind::Password => 3,
     });
+    session.set_q_heading(q.heading.as_str().into());
+    session.set_q_message(q.message.as_str().into());
     if q.kind == Kind::Choose {
         session.set_q_options(strings(&q.options));
         session.set_q_layout(q.layout);
@@ -488,6 +548,7 @@ fn handle(ui: &FormWindow, fields: Vec<String>, stream: UnixStream) {
         "choose" | "entry" | "password" => ask(ui, &fields, stream),
         "log" => {
             let path = arg(1);
+            write_output_to(&path);
             with_state(|st| {
                 st.log.follow(PathBuf::from(&path));
                 st.log_path = path.clone();
@@ -568,8 +629,6 @@ fn ask(ui: &FormWindow, fields: &[String], stream: UnixStream) {
         ),
     };
     let (heading, message) = dialog::split_heading(&title, &protocol::unescape(&text));
-    session.set_q_heading(heading.into());
-    session.set_q_message(message.into());
     session.set_q_problem(SharedString::new());
     session.set_q_ok_text("OK".into());
     let mut options = Vec::new();
@@ -598,6 +657,8 @@ fn ask(ui: &FormWindow, fields: &[String], stream: UnixStream) {
         st.question = Some(Question {
             stream,
             kind,
+            heading,
+            message,
             shown: (0..options.len()).collect(),
             options,
             layout,
@@ -1195,6 +1256,24 @@ fn show_preview(ui: &FormWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_ascii_where_the_time_stamp_would_be_is_output() {
+        let line = classify("abcd-ef-gh ij:kl:m\u{20ac}xyz - text").unwrap();
+        assert_eq!(line.kind, 0);
+        assert!(classify("1234-ab-cd ef:gh:\u{e9}\u{e9} - x").is_some());
+    }
+
+    #[test]
+    fn finds_child_processes() {
+        assert_eq!(parent_in_stat("42 (a b) c) S 7 42 42 0"), Some(7));
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let me = std::process::id() as i32;
+        assert!(descendants(me, -1).contains(&(child.id() as i32)));
+        assert!(!descendants(me, child.id() as i32).contains(&(child.id() as i32)));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     #[test]
     fn log_lines_become_messages_or_output() {

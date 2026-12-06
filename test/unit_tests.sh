@@ -536,7 +536,7 @@ assert_eq "the right password primes sudo" "ok" "$(FAKE_ANSWER=secret password_c
 assert_contains "the window says what sudo is for" "$(cat "${FAKE_INPUT}")" "to run 'apt-get install -y x'"
 assert_eq "three wrong passwords end the installer" "ERROR: sudo did not accept the password three times." "$(FAKE_ANSWER=wrong password_case)"
 assert_contains "a retry says the last password was wrong" "$(cat "${FAKE_INPUT}")" "attempt 2 of 3"
-assert_eq "no password ends the installer" "ERROR: Installation cancelled: no password was given for sudo." "$(FAKE_STATUS=1 password_case)"
+assert_eq "no password ends the installer" "ERROR: Installation cancelled by user: no password was given for sudo." "$(FAKE_STATUS=1 password_case)"
 assert_eq "without the window the terminal asks" "terminal" "$(SOCKET="" password_case)"
 
 # setup_gui: which binary --gui uses, or why there is none.
