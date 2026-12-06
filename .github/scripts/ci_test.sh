@@ -10,7 +10,7 @@
 #   verify KIND [VERSION]       classic or requirements: start_psychopy and PATH report the version and wx imports; studio: the AppImage is in place
 #   compare-requirements FILE   report packages that differ from a requirements file
 #   pytest                      run the PsychoPy tests under Xvfb
-#   program                     run the test experiment under Xvfb
+#   program                     compile the test experiment with Builder, run it under Xvfb and check its data
 #   uninstall                   uninstall and check that nothing is left behind
 #   cleanup                     remove /tmp_dir and the test user
 
@@ -146,31 +146,30 @@ verify() {
 
 # Only reports: requirements the installer adjusts for Linux are expected to differ.
 compare_requirements() {
-    local line pkg req_ver installed_version differences_found=0
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        line="$(echo "${line}" | xargs)"
-        [[ -z "${line}" || "${line}" =~ ^# ]] && continue
-        req_ver=""
-        if [[ "${line}" == *"=="* ]]; then
-            pkg="${line%%==*}"
-            req_ver="${line#*==}"
-        elif [[ "${line}" == *" @ "* ]]; then
-            # PEP 440 direct references: "package @ file:///..." or "package @ https://..."
-            pkg="${line%% @ *}"
-        else
-            pkg="${line}"
-        fi
-        pkg="$(echo "${pkg}" | xargs | tr '[:upper:]' '[:lower:]')"
-        installed_version="$("${INSTALL}/.venv/bin/pip" show "${pkg}" 2>/dev/null | awk '/^Version:/ {print $2}' || true)"
-        if [[ -z "${installed_version}" ]]; then
-            echo "Missing: ${pkg} (required ${req_ver:-any version})"
-            differences_found=1
-        elif [[ -n "${req_ver}" && "${installed_version}" != "${req_ver}" ]]; then
-            echo "Version mismatch: ${pkg} (required ${req_ver}, installed ${installed_version})"
-            differences_found=1
+    local line pkg want have differences=0
+    local -A installed=()
+    # Names compared the way pip normalizes them: PyYAML, pyyaml and py_yaml are one package.
+    while IFS='=' read -r pkg _ have; do
+        pkg="${pkg,,}"
+        installed["${pkg//[_.]/-}"]="${have}"
+    done < <("${INSTALL}/.venv/bin/python" -m pip list --format=freeze 2>/dev/null)
+
+    while IFS= read -r line || [ -n "${line}" ]; do
+        # Comments, blank lines and options such as --index-url don't name a package.
+        [[ "${line%%#*}" =~ ^[[:space:]]*([A-Za-z0-9][A-Za-z0-9._-]*)[[:space:]]*(==[[:space:]]*([^[:space:];]+))? ]] || continue
+        pkg="${BASH_REMATCH[1],,}"
+        pkg="${pkg//[_.]/-}"
+        want="${BASH_REMATCH[3]}"
+        have="${installed[${pkg}]}"
+        if [ -z "${have}" ]; then
+            echo "Missing: ${pkg} (required ${want:-any version})"
+            differences=1
+        elif [ -n "${want}" ] && [ "${have}" != "${want}" ]; then
+            echo "Version mismatch: ${pkg} (required ${want}, installed ${have})"
+            differences=1
         fi
     done <"$1"
-    [ "${differences_found}" -eq 0 ] && echo "All requirements match the installed environment."
+    [ "${differences}" -eq 0 ] && echo "All requirements match the installed environment."
     return 0
 }
 
@@ -179,18 +178,14 @@ run_pytest() {
     as_test_user "export DISPLAY=:99; cd ~/work && ${INSTALL}/.venv/bin/python -m pytest .github/psychopy_tests/pytest_installation.py -v --disable-warnings"
 }
 
+# Compiled by the installed PsychoPy's Builder, so it runs the code a user's experiment gets; then its 6 trials must be saved.
 run_program() {
-    local status=0
+    local python="${INSTALL}/.venv/bin/python"
     start_display || return 0
-    as_test_user "export DISPLAY=:99; cd ~/work && ${INSTALL}/.venv/bin/python .github/psychopy_tests/test_program/test_program_lastrun.py" >/tmp/psychopy_program.log 2>&1 || status=$?
-    cat /tmp/psychopy_program.log
-    [ "${status}" -eq 0 ] && return 0
-    # Tolerate only the known upstream MovieStim.unload() crash in PsychoPy 2026.2.2-2026.2.3; see psychopy/psychopy#7746.
-    if grep -q "MovieStim' object has no attribute '_freePlayer'" /tmp/psychopy_program.log; then
-        echo "::warning::Known upstream PsychoPy bug: MovieStim.unload() calls _freePlayer(), which exists only on MovieFileReader. Already fixed on upstream dev; drop this workaround once a release after 2026.2.3 ships."
-        return 0
-    fi
-    exit "${status}"
+    as_test_user "export DISPLAY=:99; cd ~/work/.github/psychopy_tests/test_program &&
+        ${python} -m psychopy.scripts.psyexpCompile test_program.psyexp -o test_program.py &&
+        ${python} test_program.py &&
+        ${python} -c 'import glob; from psychopy.misc import fromFile; n = sum(r.get(\"congruent\") is not None for r in fromFile(glob.glob(\"data/*.psydat\")[0]).getAllEntries()); print(n, \"trials saved\"); raise SystemExit(n != 6)'"
 }
 
 uninstall() {

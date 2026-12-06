@@ -12,6 +12,7 @@ on:
       - .github/workflows/reusable_*.yaml
       - .github/scripts/**
       - .github/psychopy_tests/**
+      - test/**
   workflow_dispatch:
 
 concurrency:

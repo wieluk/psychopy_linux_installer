@@ -25,7 +25,7 @@ jobs:
     outputs:
       result: ${{ steps.check.outputs.result }}
     env:
-      # The PAT secret is used when it is set, as before.
+      # A PAT, when set, is used instead of GITHUB_TOKEN.
       GH_TOKEN: ${{ secrets.PAT || secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:

@@ -6,7 +6,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  # Test installation
   test-installation-quick:
     uses: ./.github/workflows/reusable_test.yaml
     with:

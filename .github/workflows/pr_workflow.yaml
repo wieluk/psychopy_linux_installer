@@ -2,7 +2,8 @@ name: pull request workflow
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    # 'labeled' so adding run-extra-tests starts them.
+    types: [opened, synchronize, reopened, labeled]
     branches:
       - main
     paths:
@@ -14,19 +15,18 @@ on:
   workflow_dispatch:
 
 jobs:
-  # Initial syntax check
   syntax-check:
     uses: ./.github/workflows/reusable_syntax_check.yaml
 
-  # Test installation (quick)
+  # A label alone changes no code, so it doesn't re-run these.
   test-installation-quick:
+    if: github.event.action != 'labeled'
     needs: syntax-check
     uses: ./.github/workflows/reusable_test.yaml
     with:
       test-mode: "quick"
 
-  # Extra tests if PR has a label
   test-installation:
-    if: contains(join(github.event.pull_request.labels.*.name, ','), 'run-extra-tests')
+    if: contains(github.event.pull_request.labels.*.name, 'run-extra-tests') && (github.event.action != 'labeled' || github.event.label.name == 'run-extra-tests')
     needs: syntax-check
     uses: ./.github/workflows/reusable_test.yaml

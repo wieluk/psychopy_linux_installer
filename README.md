@@ -143,6 +143,6 @@ This removes the installation with its shortcuts and command, and asks before re
 
 Each release has a prebuilt wxPython wheel for Python 3.10 (the default) on Ubuntu 26.04, 24.04 and 22.04, Debian 13 and 12, Fedora 45 and 44, openSUSE Leap 16, AlmaLinux/Rocky 10 and 9 (10 needs EPEL), and Arch. Distributions based on one of these use its wheel. Every other combination builds wxPython from source during the installation.
 
-The wheels are listed per release and system, e.g. [`wheels/v3.3.0/ubuntu24/`](https://wieluk.github.io/psychopy_linux_installer/wheels/v3.3.0/ubuntu24/), and work without the installer too: `uv pip install --find-links <page> wxpython`.
+The wheels are listed per system, e.g. [`wheels/latest/ubuntu24/`](https://wieluk.github.io/psychopy_linux_installer/wheels/latest/ubuntu24/) for the newest, and per release on the [overview](https://wieluk.github.io/psychopy_linux_installer/). They work without the installer too: `uv pip install --find-links <page> wxpython`.
 
 ---

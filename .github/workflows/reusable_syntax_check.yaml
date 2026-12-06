@@ -10,18 +10,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install ShellCheck and other tools
+      - name: Install ShellCheck, bashate and codespell
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck python3-pip
           sudo pip3 install bashate codespell
 
-      - name: Run Syntax Check
-        run: |
-          sudo chmod +x $GITHUB_WORKSPACE/test/syntax_checks.sh
-          $GITHUB_WORKSPACE/test/syntax_checks.sh
+      - name: Static checks
+        run: bash test/syntax_checks.sh
 
-      - name: Run Unit Tests
-        run: |
-          chmod +x $GITHUB_WORKSPACE/test/unit_tests.sh
-          $GITHUB_WORKSPACE/test/unit_tests.sh
+      - name: Unit tests
+        run: bash test/unit_tests.sh

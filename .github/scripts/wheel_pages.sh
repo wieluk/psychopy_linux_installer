@@ -1,6 +1,7 @@
 #!/bin/bash
 # Writes the GitHub Pages site that lists every release's wxPython wheels, one page per release and system:
-#   wheels/<release tag>/<system>/index.html, with links to the release assets and their sha256, for 'uv pip install --find-links'.
+#   wheels/<release tag>/<system>/index.html, with links to the release assets and their sha256, for 'uv pip install --find-links',
+#   and wheels/latest/<system>/ with the newest of them.
 # The wheels stay release assets; only the pages are published. Wheels are recognised by their build tag (1ubuntu24, 1el9, ...).
 #
 # Usage: wheel_pages.sh OUT_DIR
@@ -23,19 +24,36 @@ gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '
         echo "<a href=\"${url}#sha256=${sha256}\">${name}</a><br>" >>"${page}/links"
     done
 
-# Each system's page, and an overview that links to all of them.
+# Each system's page; wheels/latest/<system> copies its newest release's page, so links to it never go stale.
+latest=() all=()
+for page in $(find "${out}/wheels" -name links -printf '%h\n' | sort -rV); do
+    {
+        echo "<!DOCTYPE html><html><head><title>${page#"${out}/"}</title></head><body>"
+        cat "${page}/links"
+        echo "</body></html>"
+    } >"${page}/index.html"
+    rm "${page}/links"
+    all+=("${page#"${out}/"}")
+    system="${page##*/}"
+    if [ ! -d "${out}/wheels/latest/${system}" ]; then
+        mkdir -p "${out}/wheels/latest/${system}"
+        cp "${page}/index.html" "${out}/wheels/latest/${system}/"
+        latest+=("wheels/latest/${system}")
+    fi
+done
+
+# An overview that links to all of them.
 {
     echo "<!DOCTYPE html><html><head><title>psychopy_linux_installer wxPython wheels</title></head><body>"
     echo "<h1>wxPython wheels of psychopy_linux_installer</h1>"
     echo "<p>Use a page with <code>uv pip install --find-links &lt;page&gt; wxpython</code> or the installer's <code>--wxpython-wheel-index=&lt;page&gt;</code>.</p>"
-    for page in $(find "${out}/wheels" -name links -printf '%h\n' | sort -rV); do
-        {
-            echo "<!DOCTYPE html><html><head><title>${page#"${out}/"}</title></head><body>"
-            cat "${page}/links"
-            echo "</body></html>"
-        } >"${page}/index.html"
-        rm "${page}/links"
-        echo "<a href=\"${page#"${out}/"}/\">${page#"${out}/wheels/"}</a><br>"
+    echo "<h2>Newest wheel per system</h2>"
+    for page in "${latest[@]}"; do
+        echo "<a href=\"${page}/\">${page#wheels/}</a><br>"
+    done
+    echo "<h2>All releases</h2>"
+    for page in "${all[@]}"; do
+        echo "<a href=\"${page}/\">${page#wheels/}</a><br>"
     done
     echo "</body></html>"
 } >"${out}/index.html"

@@ -1,93 +1,54 @@
 #!/bin/bash
+# Static checks of the installer and the CI scripts; shellcheck also catches syntax errors.
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-BOLD='\033[1m'
-NC='\033[0m'
-PASS_SYMBOL="✓"
-FAIL_SYMBOL="✗"
-
-# Disable colors if output is not a terminal.
-if [[ ! -t 1 ]]; then
-    RED=''
-    GREEN=''
-    BLUE=''
-    BOLD=''
-    NC=''
-    PASS_SYMBOL=""
-    FAIL_SYMBOL=""
-fi
-
-# Determine the repository root.
-PARENT_DIR=$(git rev-parse --show-toplevel)
-
+cd "$(git rev-parse --show-toplevel)" || exit 1
+RED='\033[0;31m' GREEN='\033[0;32m' BLUE='\033[0;34m' BOLD='\033[1m' NC='\033[0m'
+[[ -t 1 ]] || RED='' GREEN='' BLUE='' BOLD='' NC=''
 ERRORS=0
 CHECKS=0
 
-# Updated print_header function that accepts an optional file path.
-print_header() {
-    echo -e "\n${BLUE}${BOLD}$1${NC}"
-    if [ -n "$2" ]; then
-        echo -e "${BLUE}File: $2${NC}"
-    fi
-    echo -e "${BLUE}$(printf '%.0s-' $(seq 1 ${#1}))${NC}\n"
-}
-
-report_result() {
-    if [ "$1" -eq 0 ]; then
-        echo -e "${GREEN}${PASS_SYMBOL} PASS${NC}: $2\n"
+# check DESCRIPTION COMMAND...
+check() {
+    local description="${1}"
+    shift
+    echo -e "\n${BLUE}${BOLD}${description}${NC}"
+    CHECKS=$((CHECKS + 1))
+    if "${@}"; then
+        echo -e "${GREEN}PASS${NC}: ${description}"
     else
-        echo -e "${RED}${FAIL_SYMBOL} FAIL${NC}: $2\n"
-        ((ERRORS++))
+        echo -e "${RED}FAIL${NC}: ${description}"
+        ERRORS=$((ERRORS + 1))
     fi
-    ((CHECKS++))
 }
 
-# Run bash syntax check
-print_header "Checking Bash syntax" "$PARENT_DIR/psychopy_linux_installer"
-bash -n "$PARENT_DIR/psychopy_linux_installer"
-report_result $? "Bash syntax check"
+# The installer writes every variable in braces; $PATH and $name are jq/awk, not shell.
+# shellcheck disable=SC2016  # the pattern is matched literally
+no_unbraced_variables() {
+    ! grep -nHP '\$(?!\{)(?!(PATH|name)\b)[a-zA-Z_][a-zA-Z0-9_]*' psychopy_linux_installer
+}
+no_nested_functions() {
+    ! grep -nHE '^\s+[a-zA-Z_][a-zA-Z0-9_]*\(\) \{' psychopy_linux_installer
+}
+no_eval() {
+    ! grep -nHE '^\s*eval ' psychopy_linux_installer
+}
+# Without the shared retry and timeout options one network hiccup fails the install.
+no_bare_curl() {
+    ! grep -nHE '(^|[^_])curl (-|"https?)' psychopy_linux_installer |
+        grep -v -e 'command -v curl' -e 'CURL_RETRY_OPTS' -e 'CURL_DOWNLOAD_OPTS' -e 'script_deps=' -e 'log_message'
+}
 
-# Run shellcheck
-print_header "Running ShellCheck" "$PARENT_DIR/psychopy_linux_installer"
-shellcheck -x "$PARENT_DIR/psychopy_linux_installer"
-report_result $? "ShellCheck analysis"
+check "ShellCheck" shellcheck -x psychopy_linux_installer .github/scripts/*.sh test/*.sh
+check "Bashate" bashate --ignore E006 psychopy_linux_installer .github/scripts/*.sh test/*.sh
+check "Spelling" codespell psychopy_linux_installer README.md .github test
+check "Variables in braces" no_unbraced_variables
+check "No nested functions" no_nested_functions
+check "No eval" no_eval
+check "curl uses the shared retry options" no_bare_curl
 
-# Run shellcheck on the CI scripts, which source the installer
-for script in "$PARENT_DIR"/.github/scripts/*.sh; do
-    print_header "Running ShellCheck" "$script"
-    shellcheck -x "$script"
-    report_result $? "ShellCheck analysis of $(basename "$script")"
-done
-
-# Run bashate
-print_header "Running Bashate" "$PARENT_DIR/psychopy_linux_installer"
-bashate "$PARENT_DIR/psychopy_linux_installer" --ignore E006
-report_result $? "Bashate style check"
-
-# Check spelling in README
-print_header "Checking spelling in README.md" "$PARENT_DIR/README.md"
-codespell "$PARENT_DIR/README.md"
-report_result $? "README.md spell check"
-
-# Check spelling in script
-print_header "Checking spelling in psychopy_linux_installer" "$PARENT_DIR/psychopy_linux_installer"
-codespell "$PARENT_DIR/psychopy_linux_installer"
-report_result $? "psychopy_linux_installer spell check"
-
-# Check variable formatting in psychopy_linux_installer (ignoring PATH and name)
-print_header "Checking variable formatting (non-curly braces)" "$PARENT_DIR/psychopy_linux_installer"
-grep -n -P '\$(?!\{)(?!(PATH|name)\b)[a-zA-Z_][a-zA-Z0-9_]*' "$PARENT_DIR/psychopy_linux_installer" | \
-  awk -v file="$PARENT_DIR/psychopy_linux_installer" -F: '{print file ":" $1 ":1: Non-curly brace: "$0; print ""}'
-grep_exit_code=${PIPESTATUS[0]}
-report_result "$([ "$grep_exit_code" -eq 1 ] && echo 0 || echo 1)" "Non-curly brace variable check"
-
-# Print summary
 echo -e "\n${BOLD}Summary:${NC}"
-if [ $ERRORS -eq 0 ]; then
-    echo -e "${GREEN}${BOLD}All $CHECKS checks passed successfully!${NC}"
-else
-    echo -e "${RED}${BOLD}$ERRORS out of $CHECKS checks failed.${NC}"
+if [ "${ERRORS}" -ne 0 ]; then
+    echo -e "${RED}${BOLD}${ERRORS} of ${CHECKS} checks failed.${NC}"
     exit 1
 fi
+echo -e "${GREEN}${BOLD}All ${CHECKS} checks passed.${NC}"

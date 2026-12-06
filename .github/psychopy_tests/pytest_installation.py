@@ -71,7 +71,7 @@ def test_keyboard():
     assert keys[0] == 'a', f"Wrong key detected: expected 'a' but got {keys[0]}"
 
 def test_image(script_dir):
-    img_path = os.path.join(script_dir, 'test_image.png')
+    img_path = os.path.join(script_dir, 'test_program', 'test_image.png')
     assert os.path.exists(img_path), "Test image file not found"
 
     win = visual.Window([800, 600], fullscr=False)
