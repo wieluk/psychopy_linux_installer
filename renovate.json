@@ -31,6 +31,11 @@
       "labels": ["wxpython"]
     },
     {
+      "description": "fontique is listed only to turn on fontconfig-dlopen in the copy Slint uses, so it must stay on Slint's version; bump it with Slint",
+      "matchPackageNames": ["fontique"],
+      "enabled": false
+    },
+    {
       "description": "uv releases almost every week; take its updates once a week",
       "matchDepNames": ["astral-sh/uv"],
       "schedule": ["before 6am on monday"]
