@@ -111,9 +111,13 @@ run_installer() {
         --python-version="${PYTHON_VERSION}" ${WHEEL_PSYCHOPY:+--psychopy-version="${WHEEL_PSYCHOPY}"} --install-dir="${install_dir}" --venv-name=build --desktop-shortcuts=none --disable-path
 }
 
-# What the installer built when no wheel worked.
+# What the installer built when no wheel worked: its own builds have no build tag, unlike the store's wheels it keeps a copy of.
 built_wheel() {
-    find "${UV_INSTALL_DIR}/wxpython-wheels" -name '*.whl' -print -quit 2>/dev/null
+    local wheel parts
+    for wheel in "${UV_INSTALL_DIR}"/wxpython-wheels/*/*.whl; do
+        IFS=- read -ra parts <<<"$(basename "${wheel}" .whl)"
+        [ -f "${wheel}" ] && [ "${#parts[@]}" -eq 5 ] && { echo "${wheel}"; return; }
+    done
 }
 
 # Unlike the installer, which only warns, a stored wheel must have every module and the WebView for the Pavlovia login.
