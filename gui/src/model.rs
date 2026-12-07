@@ -615,7 +615,7 @@ pub fn review(form: &Form, facts: &Facts, ctx: &Context, cwd: &Path) -> Review {
                         Section::Versions,
                         Level::Info,
                         format!(
-                            "Python {python} uses wxPython {} by default, the newest with prebuilt wheels for it.",
+                            "Python {python} uses wxPython {} by default.",
                             ctx.wx_legacy_version
                         ),
                     );

@@ -51,7 +51,7 @@ if [ "${mode}" = "normal" ]; then
     ubuntu+=("$(classic ubuntu-24.04 ubuntu-24.04 "" 3.10 2026.2.0 --psychopy-app-version=2026.2.0)")
     # Other Python versions have no stored wheels and build wxPython from source, so each is tested once.
     ubuntu+=("$(classic ubuntu-24.04 ubuntu-24.04 "" 3.11 latest)")
-    # Python 3.8/3.9 (PsychoPy up to 2024) get wxPython 4.2.1 wheels from extras.wxpython.org on Ubuntu 22.04, and build it elsewhere.
+    # Python 3.8/3.9 (PsychoPy up to 2024) get the legacy wxPython 4.2.2 from the wheel store.
     ubuntu+=("$(classic ubuntu-22.04 ubuntu-22.04 "" 3.8 2023.2.3)")
     ubuntu+=("$(classic ubuntu-22.04 ubuntu-22.04 "" 3.9 2024.1.4)")
     containers+=("$(classic debian:stable ubuntu-latest debian:stable 3.9 2024.1.4)")

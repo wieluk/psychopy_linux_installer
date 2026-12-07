@@ -40,8 +40,8 @@ declare -A DEFAULT_OPTS=(
     [REMOVE_STUDIO_SETTINGS]=false
 )
 
-# Newest wxPython with prebuilt cp38 and cp39 wheels on extras.wxpython.org.
-WXPYTHON_LEGACY_VERSION="4.2.1"
+# Newest wxPython for Python 3.8 (4.2.3 needs 3.9), and new enough to build its WebView against WebKitGTK 4.1 as well as 4.0.
+WXPYTHON_LEGACY_VERSION="4.2.2"
 
 # Newest Python minor the installer is tested with; PyPI decides whether a PsychoPy release supports it.
 PYTHON_MAX_TESTED_MINOR=11
@@ -278,7 +278,7 @@ installer_file() {
     [[ "${path}" != /dev/fd/* && "${path}" != /proc/*/fd/* && "${path}" != *pipe:* ]] && [ -f "${path}" ] && printf '%s' "${path}"
 }
 
-# Python 3.8 and 3.9 need the original attrdict and get WXPYTHON_LEGACY_VERSION, the newest wxPython with prebuilt wheels for them.
+# Python 3.8 and 3.9 need the original attrdict and get WXPYTHON_LEGACY_VERSION.
 is_legacy_python() {
     [[ "${1}" =~ ^3\.(8|9)(\.|$) ]]
 }

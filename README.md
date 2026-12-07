@@ -75,7 +75,7 @@ chmod +x psychopy_linux_installer
 | `--psychopy-version=VERSION` | PsychoPy version, e.g. `2024.2.4`, `latest` or `git`. | `latest` |
 | `--psychopy-app-version=VERSION` | Version of the classic GUI package `psychopy_app`, used from PsychoPy `2026.2.0` on. | `latest` |
 | `--python-version=[3.8\|3.9\|3.10\|3.11]` | Python version; a patch version such as `3.10.12` also works. Python 3.11 needs PsychoPy `2025.2.0` or newer. | `3.10` |
-| `--wxpython-version=VERSION` | wxPython version. Python 3.8/3.9 default to `4.2.1`. | `4.3.2` |
+| `--wxpython-version=VERSION` | wxPython version. Python 3.8/3.9 default to `4.2.2`. | `4.3.2` |
 | `--build-wxpython` | Build wxPython from source even if a prebuilt wheel exists. | *false* |
 | `--wxpython-wheel-index=URL` | Another place to look for wxPython wheels: a URL such as `https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/`, or a local folder. | *(none)* |
 | `--install-dir=DIR` | Installation directory. | `/opt/psychopy` |
@@ -132,7 +132,6 @@ This removes the installation with its shortcuts and command, and asks before re
 - Make sure your package manager works and isn't locked by another process.
 - If the prebuilt wxPython doesn't work, retry with `--build-wxpython`. Building takes 30 minutes or more and needs about 4 GB free in `/tmp`.
 - On RHEL, Rocky or Alma Linux, enable EPEL (`sudo dnf install epel-release && sudo crb enable`) and re-run the installer: some packages, and from version 10 on WebKitGTK, are only there.
-- If the window can't open (e.g. over SSH without X forwarding), the installer says why, and installs with the default options in the terminal (with `--gui`, it stops instead). `PSYCHOPY_INSTALLER_GUI=/path/to/psychopy_linux_installer_gui` uses a GUI you built from `gui/` with `cargo build --release`.
 - Check the log file; its path is shown in the terminal.
 - Search the [existing issues](https://github.com/wieluk/psychopy_linux_installer/issues?q=is%3Aissue) before opening a new one.
 
@@ -144,7 +143,7 @@ This removes the installation with its shortcuts and command, and asks before re
 
 ## Prebuilt wxPython Wheels
 
-There is a prebuilt wxPython wheel for Python 3.10 (the default) on Ubuntu 26.04, 24.04 and 22.04, Debian 13 and 12, Fedora 45 and 44, openSUSE Leap 16, AlmaLinux/Rocky 10 and 9 (10 needs EPEL), and Arch. Distributions based on one of these use its wheel. Every other combination builds wxPython from source during the installation.
+There are prebuilt wxPython wheels for Python 3.8 to 3.11 (wxPython 4.2.2 for 3.8 and 3.9) on Ubuntu 26.04, 24.04 and 22.04, Debian 13 and 12, Fedora 45 and 44, openSUSE Leap 16, AlmaLinux/Rocky 10 and 9 (10 needs EPEL), and Arch. Distributions based on one of these use its wheel. Every other combination builds wxPython from source during the installation.
 
 The wheels don't depend on the installer version. A weekly check installs each one on the current release of its system and builds it again if it no longer works, for example after a library update on Arch.
 
