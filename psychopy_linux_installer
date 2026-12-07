@@ -5,11 +5,11 @@
 #                 Python, wxPython, and optional packages.
 #  Author:        Lukas Wiertz
 #  Date:          2024-10-06
-#  Last Updated:  2026-12-06
+#  Last Updated:  2026-12-07
 #  License:       GNU General Public License v3.0
 # ===============================================================================
 
-SCRIPT_VERSION="3.5.0"
+SCRIPT_VERSION="3.5.1"
 
 CURRENT_USER="$(id -un)"
 # Under 'sudo ./psychopy_linux_installer' install for the user who ran sudo; nobody uses root's desktop.
