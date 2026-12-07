@@ -48,15 +48,17 @@ Other distributions with apt, dnf, yum, pacman or zypper usually work as well.
 Install `curl` with your package manager if it is not already installed, then run one of:
 
 ```bash
-# Command line
+# In a window; without a graphical display, in the terminal with the default options
 bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer)
 
-# Graphical installer (needs zenity)
-bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --gui
+# Command line, with any of the options below
+bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --install-dir=/opt/psychopy
 
 # PsychoPy Studio
 bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --studio
 ```
+
+Started without options, the installer opens its window. It shows every option on one page with the matching command line, which you can copy to repeat the installation without the window. After Install it shows the steps, the progress and the log, asks its questions there, including the sudo password, and ends with the result. It needs no extra packages: the installer downloads the window program of its release into its temporary folder, checks its sha256 checksum and deletes it afterwards. Where no window can open (no graphical display, an architecture other than x86_64 or aarch64, no download), the installer says why and installs with the default options in the terminal; `--gui` makes the window required instead.
 
 To keep the installer for later use:
 
@@ -73,7 +75,7 @@ chmod +x psychopy_linux_installer
 | `--psychopy-version=VERSION` | PsychoPy version, e.g. `2024.2.4`, `latest` or `git`. | `latest` |
 | `--psychopy-app-version=VERSION` | Version of the classic GUI package `psychopy_app`, used from PsychoPy `2026.2.0` on. | `latest` |
 | `--python-version=[3.8\|3.9\|3.10\|3.11]` | Python version; a patch version such as `3.10.12` also works. Python 3.11 needs PsychoPy `2025.2.0` or newer. | `3.10` |
-| `--wxpython-version=VERSION` | wxPython version. Python 3.8/3.9 default to `4.2.1`. | `4.3.2` |
+| `--wxpython-version=VERSION` | wxPython version. Python 3.8/3.9 default to `4.2.2`. | `4.3.2` |
 | `--build-wxpython` | Build wxPython from source even if a prebuilt wheel exists. | *false* |
 | `--wxpython-wheel-index=URL` | Another place to look for wxPython wheels: a URL such as `https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/`, or a local folder. | *(none)* |
 | `--install-dir=DIR` | Installation directory. | `/opt/psychopy` |
@@ -91,7 +93,7 @@ chmod +x psychopy_linux_installer
 | `--studio` | Install PsychoPy Studio (an AppImage) instead of the classic app. | *false* |
 | `--studio-version=VERSION` | PsychoPy Studio version, with `--studio`. | `latest` |
 | `--remove-studio-settings` | Delete the PsychoPy Studio settings in `~/.config/psychopy4`, with `--studio`. | *false* |
-| `--gui` | Start the graphical installer; takes no other options. | *false* |
+| `--gui` | Require the window, which opens by default without options; fails instead of falling back to the terminal. Takes no other options. | *false* |
 | `-f`, `--force-overwrite` | Replace an existing installation folder. | *false* |
 | `--log-level=[debug\|info\|warning\|error]` | Terminal output; `debug` shows every command's output. | `info` |
 | `--version` | Print the installer version. | |
@@ -141,8 +143,10 @@ This removes the installation with its shortcuts and command, and asks before re
 
 ## Prebuilt wxPython Wheels
 
-Each release has a prebuilt wxPython wheel for Python 3.10 (the default) on Ubuntu 26.04, 24.04 and 22.04, Debian 13 and 12, Fedora 45 and 44, openSUSE Leap 16, AlmaLinux/Rocky 10 and 9 (10 needs EPEL), and Arch. Distributions based on one of these use its wheel. Every other combination builds wxPython from source during the installation.
+There are prebuilt wxPython wheels for Python 3.8 to 3.11 (wxPython 4.2.2 for 3.8 and 3.9) on Ubuntu 26.04, 24.04 and 22.04, Debian 13 and 12, Fedora 45 and 44, openSUSE Leap 16, AlmaLinux/Rocky 10 and 9 (10 needs EPEL), and Arch. Distributions based on one of these use its wheel. Every other combination builds wxPython from source during the installation.
 
-The wheels are listed per system, e.g. [`wheels/latest/ubuntu24/`](https://wieluk.github.io/psychopy_linux_installer/wheels/latest/ubuntu24/) for the newest, and per release on the [overview](https://wieluk.github.io/psychopy_linux_installer/). They work without the installer too: `uv pip install --find-links <page> wxpython`.
+The wheels don't depend on the installer version. A weekly check installs each one on the current release of its system and builds it again if it no longer works, for example after a library update on Arch.
+
+Each system has a page listing its wheels, e.g. [`wheels/ubuntu24/`](https://wieluk.github.io/psychopy_linux_installer/wheels/ubuntu24/); the [overview](https://wieluk.github.io/psychopy_linux_installer/) lists all systems. They work without the installer too: `uv pip install --find-links <page> wxpython`.
 
 ---

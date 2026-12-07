@@ -6,7 +6,20 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Every system's stored wxPython wheel on today's system; a broken one is built again.
+  wheels:
+    name: Check or build wheels
+    # Uploading wheels needs contents, publishing the wheel pages needs pages and id-token.
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/reusable_build.yaml
+
+  # With the wheels as they are after the check, even if one system's failed.
   test-installation-quick:
+    needs: wheels
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/reusable_test.yaml
     with:
       test-mode: "quick"

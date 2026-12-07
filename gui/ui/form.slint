@@ -1,0 +1,818 @@
+// The main window: every option on one page, the command in a bar below.
+
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { ProgressPage, QuestionOverlay, Session } from "progress.slint";
+import { Card, ChoiceField, FieldLabel, Hint, LabeledChoice, NoteItem, Notes, OptionTile, PathField, RadioOption, Theme } from "common.slint";
+
+export struct UserItem {
+    name: string,
+    checked: bool,
+}
+
+export component FormWindow inherits Window {
+    title: "PsychoPy Linux Installer";
+    icon: @image-url("images/psychopy.png");
+    default-font-family: "Inter";
+    background: Theme.window;
+    min-width: 720px;
+    min-height: 540px;
+
+    in property <string> version;
+    in property <string> status-text;
+
+    in-out property <bool> studio;
+
+    in property <[string]> psychopy-model;
+    in-out property <int> psychopy-index;
+    in-out property <string> psychopy-custom;
+    in property <[string]> app-model;
+    in-out property <int> app-index;
+    in-out property <string> app-custom;
+    in property <bool> show-app-version;
+    in property <[string]> python-model;
+    in-out property <int> python-index;
+    in-out property <string> python-custom;
+    in property <[string]> wx-model;
+    in-out property <int> wx-index;
+    in-out property <string> wx-custom;
+    in property <[string]> studio-model;
+    in-out property <int> studio-index;
+    in-out property <string> studio-custom;
+
+    in-out property <string> install-dir;
+    in-out property <string> venv-name;
+    in property <string> venv-placeholder;
+    in property <bool> target-exists;
+    in-out property <bool> force-overwrite;
+
+    in property <[UserItem]> users;
+    in-out property <bool> all-users;
+    in-out property <bool> shortcut-psychopy;
+    in-out property <bool> shortcut-builder;
+    in-out property <bool> shortcut-coder;
+
+    in-out property <bool> add-to-path;
+    in-out property <bool> install-fonts;
+    in-out property <bool> remove-settings;
+
+    in-out property <bool> advanced-open;
+    in property <bool> advanced-changed;
+    in-out property <string> additional-packages;
+    in-out property <string> requirements-file;
+    // 0 automatic, 1 wheel index, 2 build from source
+    in-out property <int> wx-source;
+    in property <[string]> wxindex-model;
+    in-out property <int> wxindex-index;
+    in-out property <string> wxindex-custom;
+    in-out property <bool> cleanup;
+    // ask, auto, error, continue, force
+    in-out property <int> sudo-index;
+    property <[string]> sudo-descriptions: [
+        "Asks before each command that needs sudo: use sudo, use it from now on, skip it, or quit.",
+        "Uses sudo whenever a command needs it; you enter your password once.",
+        "Stops the installation when a command needs sudo.",
+        "Skips sudo, and carries on when a command fails for lack of rights.",
+        "Uses sudo for every command that usually needs it, without trying first.",
+    ];
+    in-out property <bool> non-interactive;
+    in-out property <int> log-index: 1;
+
+    in property <[NoteItem]> app-notes;
+    in property <[NoteItem]> version-notes;
+    in property <[NoteItem]> location-notes;
+    in property <[NoteItem]> users-notes;
+    in property <[NoteItem]> advanced-notes;
+
+    in property <string> target-path;
+    in property <string> command-preview;
+    in property <string> first-error;
+    in property <bool> can-install;
+    in property <bool> browse-available;
+    // 0 the form, 1 the installation
+    in property <int> page;
+
+    callback changed();
+    callback user-toggled(int, bool);
+    callback browse-install-dir();
+    callback browse-requirements();
+    callback browse-wx-index();
+    callback install();
+    callback cancel();
+
+    in-out property <bool> copied;
+
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 18px;
+                padding-bottom: 10px;
+                spacing: 14px;
+                Image {
+                    source: @image-url("images/psychopy.png");
+                    width: 44px;
+                    height: 44px;
+                    accessible-role: none;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: "PsychoPy Linux Installer";
+                        font-size: 22px;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+
+                    Text {
+                        text: root.page == 1 ? "Version " + root.version + " · " + root.target-path : "Version " + root.version + " · Choose what to install, then click Install.";
+                        color: Theme.muted;
+                    }
+                }
+
+                Text {
+                    text: root.status-text;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.page == 1: ProgressPage {
+                vertical-stretch: 1;
+                target-path: root.target-path;
+            }
+
+            if root.page == 0: sv := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                content-height: page.preferred-height;
+                page := VerticalLayout {
+                    width: sv.visible-width;
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 6px;
+                    padding-bottom: 18px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    Card {
+                        title: "What to install";
+                        HorizontalLayout {
+                            spacing: 12px;
+                            OptionTile {
+                                horizontal-stretch: 1;
+                                title: "PsychoPy";
+                                subtitle: "The classic app with Builder, Coder and Runner, installed with its own Python.";
+                                selected: !root.studio;
+                                clicked => {
+                                    root.studio = false;
+                                    root.changed();
+                                }
+                            }
+
+                            OptionTile {
+                                horizontal-stretch: 1;
+                                title: "PsychoPy Studio";
+                                subtitle: "The new all-in-one app, a single AppImage that brings everything it needs.";
+                                selected: root.studio;
+                                clicked => {
+                                    root.studio = true;
+                                    root.changed();
+                                }
+                            }
+                        }
+
+                        Notes {
+                            notes: root.app-notes;
+                        }
+                    }
+
+                    Card {
+                        title: "Versions";
+                        subtitle: root.studio ? "Choose 'Other…' to enter any version; it is checked right away." : "'latest' is the newest release. Choose 'Other…' to enter any version, for Python also a patch release such as 3.10.12; it is checked right away.";
+                        if !root.studio: VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 24px;
+                                LabeledChoice {
+                                    text: "PsychoPy";
+                                    model: root.psychopy-model;
+                                    index <=> root.psychopy-index;
+                                    custom <=> root.psychopy-custom;
+                                    placeholder: "e.g. 2024.2.4";
+                                    changed => {
+                                        root.changed();
+                                    }
+                                }
+
+                                if root.show-app-version: LabeledChoice {
+                                    text: "PsychoPy App";
+                                    model: root.app-model;
+                                    index <=> root.app-index;
+                                    custom <=> root.app-custom;
+                                    placeholder: "e.g. 2026.2.0";
+                                    changed => {
+                                        root.changed();
+                                    }
+                                }
+                                if !root.show-app-version: Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 24px;
+                                LabeledChoice {
+                                    text: "Python";
+                                    model: root.python-model;
+                                    index <=> root.python-index;
+                                    custom <=> root.python-custom;
+                                    placeholder: "e.g. 3.10.12";
+                                    changed => {
+                                        root.changed();
+                                    }
+                                }
+
+                                LabeledChoice {
+                                    text: "wxPython";
+                                    model: root.wx-model;
+                                    index <=> root.wx-index;
+                                    custom <=> root.wx-custom;
+                                    placeholder: "e.g. 4.2.1";
+                                    changed => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.studio: HorizontalLayout {
+                            spacing: 24px;
+                            LabeledChoice {
+                                text: "PsychoPy Studio";
+                                model: root.studio-model;
+                                index <=> root.studio-index;
+                                custom <=> root.studio-custom;
+                                placeholder: "e.g. 2026.2.0";
+                                changed => {
+                                    root.changed();
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        Notes {
+                            notes: root.version-notes;
+                        }
+                    }
+
+                    Card {
+                        title: "Location";
+                        GridLayout {
+                            spacing-horizontal: 12px;
+                            spacing-vertical: 10px;
+                            Row {
+                                FieldLabel {
+                                    text: "Folder";
+                                }
+
+                                PathField {
+                                    text <=> root.install-dir;
+                                    placeholder: "/opt/psychopy";
+                                    label: "Installation folder";
+                                    can-browse: root.browse-available;
+                                    edited => {
+                                        root.changed();
+                                    }
+                                    browse => {
+                                        root.browse-install-dir();
+                                    }
+                                }
+                            }
+
+                            Row {
+                                FieldLabel {
+                                    text: "Name";
+                                }
+
+                                LineEdit {
+                                    text <=> root.venv-name;
+                                    placeholder-text: root.venv-placeholder;
+                                    accessible-label: "Name of the installation folder and command";
+                                    edited => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+
+                            Row {
+                                Rectangle { }
+
+                                Hint {
+                                    text: "The name is used for the folder inside the installation folder and for the command that starts PsychoPy. Leave it empty for the name shown.";
+                                }
+                            }
+                        }
+
+                        if root.target-exists: CheckBox {
+                            text: "Replace the existing installation in this folder";
+                            checked <=> root.force-overwrite;
+                            toggled => {
+                                root.changed();
+                            }
+                        }
+
+                        Notes {
+                            notes: root.location-notes;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 14px;
+                        Card {
+                            horizontal-stretch: 1;
+                            title: "Users and shortcuts";
+                            subtitle: "Who gets the PsychoPy command and menu entries.";
+                            VerticalLayout {
+                                spacing: 2px;
+                                CheckBox {
+                                    text: "All users";
+                                    checked <=> root.all-users;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+
+                                for user[i] in root.users: CheckBox {
+                                    text: user.name;
+                                    checked: user.checked || root.all-users;
+                                    enabled: !root.all-users;
+                                    toggled => {
+                                        root.user-toggled(i, self.checked);
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.card-border;
+                            }
+
+                            Text {
+                                text: "Desktop shortcuts";
+                                font-weight: 600;
+                                color: Theme.text;
+                            }
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                CheckBox {
+                                    text: root.studio ? "PsychoPy Studio" : "PsychoPy";
+                                    checked <=> root.shortcut-psychopy;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+
+                                if !root.studio: CheckBox {
+                                    text: "Builder";
+                                    checked <=> root.shortcut-builder;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                                if !root.studio: CheckBox {
+                                    text: "Coder";
+                                    checked <=> root.shortcut-coder;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+
+                            Notes {
+                                notes: root.users-notes;
+                            }
+                        }
+
+                        Card {
+                            horizontal-stretch: 1;
+                            title: "Options";
+                            VerticalLayout {
+                                spacing: 2px;
+                                CheckBox {
+                                    text: "Add the PsychoPy command to PATH";
+                                    checked <=> root.add-to-path;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+
+                                if !root.studio: CheckBox {
+                                    text: "Install font packages";
+                                    checked <=> root.install-fonts;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                                CheckBox {
+                                    text: root.studio ? "Reset PsychoPy Studio settings (~/.config/psychopy4)" : "Reset PsychoPy settings (~/.psychopy3)";
+                                    checked <=> root.remove-settings;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            spacing: 2px;
+                            Rectangle {
+                                border-radius: 6px;
+                                background: adv-touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: button;
+                                accessible-label: "Advanced options";
+                                accessible-expandable: true;
+                                accessible-expanded: root.advanced-open;
+                                accessible-action-default => {
+                                    root.advanced-open = !root.advanced-open;
+                                }
+                                adv-focus := FocusScope {
+                                    key-pressed(event) => {
+                                        if event.text == " " || event.text == "\n" {
+                                            root.advanced-open = !root.advanced-open;
+                                            return accept;
+                                        }
+                                        reject
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding: 4px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Path {
+                                            width: 12px;
+                                            height: 12px;
+                                            commands: root.advanced-open ? "M 2 4 L 6 8 L 10 4" : "M 4 2 L 8 6 L 4 10";
+                                            viewbox-width: 12;
+                                            viewbox-height: 12;
+                                            stroke: Theme.text;
+                                            stroke-width: 1.6px;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text {
+                                            text: "Advanced";
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            color: adv-focus.has-focus ? Theme.accent : Theme.text;
+                                        }
+
+                                        Text {
+                                            text: root.studio ? "Sudo, prompts and logging." : "Extra packages, wxPython source, sudo, prompts and logging.";
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                        }
+                                    }
+
+                                    if root.advanced-changed: VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            border-radius: 9px;
+                                            background: Theme.accent-soft;
+                                            height: 18px;
+                                            width: changed-text.preferred-width + 16px;
+                                            changed-text := Text {
+                                                text: "changed";
+                                                color: Theme.info;
+                                                font-size: 11px;
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+
+                                adv-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        adv-focus.focus();
+                                        root.advanced-open = !root.advanced-open;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.advanced-open: VerticalLayout {
+                            spacing: 14px;
+                            padding-top: 6px;
+
+                            if !root.studio: GridLayout {
+                                spacing-horizontal: 12px;
+                                spacing-vertical: 10px;
+                                Row {
+                                    FieldLabel {
+                                        text: "Extra pip packages";
+                                    }
+
+                                    LineEdit {
+                                        text <=> root.additional-packages;
+                                        placeholder-text: "e.g. psychopy-bids,seedir==0.4.2";
+                                        accessible-label: "Additional pip packages, comma-separated";
+                                        edited => {
+                                            root.changed();
+                                        }
+                                    }
+                                }
+
+                                Row {
+                                    FieldLabel {
+                                        text: "requirements.txt";
+                                    }
+
+                                    PathField {
+                                        text <=> root.requirements-file;
+                                        placeholder: "None";
+                                        label: "Requirements file";
+                                        can-browse: root.browse-available;
+                                        edited => {
+                                            root.changed();
+                                        }
+                                        browse => {
+                                            root.browse-requirements();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !root.studio: VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: "wxPython";
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                }
+
+                                RadioOption {
+                                    text: "Prebuilt wheel (recommended)";
+                                    description: "Use the installer's wheel for this system, or one from extras.wxpython.org.";
+                                    checked: root.wx-source == 0;
+                                    clicked => {
+                                        root.wx-source = 0;
+                                        root.changed();
+                                    }
+                                }
+
+                                RadioOption {
+                                    text: "Wheels from another folder or URL";
+                                    description: "For distributions without their own wheels, e.g. a derivative of Ubuntu.";
+                                    checked: root.wx-source == 1;
+                                    clicked => {
+                                        root.wx-source = 1;
+                                        root.changed();
+                                    }
+                                }
+
+                                if root.wx-source == 1: HorizontalLayout {
+                                    padding-left: 32px;
+                                    spacing: 8px;
+                                    ChoiceField {
+                                        label: "wxPython wheel folder";
+                                        horizontal-stretch: 1;
+                                        model: root.wxindex-model;
+                                        index <=> root.wxindex-index;
+                                        custom <=> root.wxindex-custom;
+                                        placeholder: "URL or local folder";
+                                        changed => {
+                                            root.changed();
+                                        }
+                                    }
+
+                                    if root.browse-available && root.wxindex-model[root.wxindex-index] == "Other…": Button {
+                                        text: "Browse…";
+                                        clicked => {
+                                            root.browse-wx-index();
+                                        }
+                                    }
+                                }
+                                RadioOption {
+                                    text: "Build from source";
+                                    description: "Always works, but takes 30 minutes or more and installs build packages.";
+                                    checked: root.wx-source == 2;
+                                    clicked => {
+                                        root.wx-source = 2;
+                                        root.changed();
+                                    }
+                                }
+
+                                CheckBox {
+                                    text: "Remove build packages and the uv cache afterwards";
+                                    checked <=> root.cleanup;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: "Administrator rights (sudo)";
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                }
+
+                                CheckBox {
+                                    text: "Don't ask anything during the installation (non-interactive)";
+                                    checked <=> root.non-interactive;
+                                    toggled => {
+                                        // Asking can't work without questions.
+                                        if self.checked && root.sudo-index == 0 {
+                                            root.sudo-index = 1;
+                                        }
+                                        root.changed();
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    padding-top: 4px;
+                                    FieldLabel {
+                                        text: "When a command needs sudo";
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        horizontal-stretch: 1;
+                                        ComboBox {
+                                            model: root.non-interactive ? ["Automatically (non-interactive)", "Automatically", "Stop", "Continue without", "Always"] : ["Ask each time", "Automatically", "Stop", "Continue without", "Always"];
+                                            current-index <=> root.sudo-index;
+                                            accessible-label: "Sudo mode";
+                                            selected => {
+                                                root.changed();
+                                            }
+                                        }
+
+                                        Hint {
+                                            text: root.sudo-descriptions[root.sudo-index];
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                FieldLabel {
+                                    text: "Terminal output";
+                                }
+
+                                ComboBox {
+                                    model: ["debug", "info", "warning", "error"];
+                                    current-index <=> root.log-index;
+                                    accessible-label: "Log level";
+                                    selected => {
+                                        root.changed();
+                                    }
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        Notes {
+                            notes: root.advanced-notes;
+                        }
+                    }
+                }
+            }
+
+            if root.page == 0: Rectangle {
+                height: 1px;
+                background: Theme.card-border;
+            }
+
+            if root.page == 0: Rectangle {
+                background: Theme.card;
+                VerticalLayout {
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 12px;
+                    padding-bottom: 14px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Installs to";
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: root.target-path;
+                            font-weight: 600;
+                            color: Theme.text;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: Theme.card-border;
+                            background: Theme.window;
+                            height: min(preview.preferred-height, 64px) + 12px;
+                            clip: true;
+                            preview := TextInput {
+                                x: 8px;
+                                y: 6px;
+                                width: parent.width - 16px;
+                                text: root.command-preview;
+                                read-only: true;
+                                single-line: false;
+                                wrap: char-wrap;
+                                font-size: 12px;
+                                color: Theme.text;
+                                selection-background-color: Theme.accent-soft;
+                                accessible-label: "Equivalent command line";
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: start;
+                            Button {
+                                text: root.copied ? "Copied" : "Copy command";
+                                clicked => {
+                                    preview.select-all();
+                                    preview.copy();
+                                    preview.clear-selection();
+                                    root.copied = true;
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: root.first-error != "" ? root.first-error : "Progress, questions and the password prompt then show in this window.";
+                            color: root.first-error != "" ? Theme.error : Theme.muted;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        Button {
+                            text: "Cancel";
+                            clicked => {
+                                root.cancel();
+                            }
+                        }
+
+                        Button {
+                            text: "Install";
+                            primary: true;
+                            enabled: root.can-install;
+                            clicked => {
+                                root.install();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if Session.question != 0: QuestionOverlay { }
+}

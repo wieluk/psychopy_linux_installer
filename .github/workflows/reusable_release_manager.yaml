@@ -38,8 +38,8 @@ jobs:
         id: check
         if: inputs.release-method == 'check-release'
         run: |
-          latest=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | sed 's/^v//' | sort -V | tail -n1)
-          # Every new version is a full release with freshly built wheels.
+          # Only version tags: the wheel store is a release too.
+          latest=$(gh release list --limit 100 --json tagName --jq '.[].tagName | select(test("^v[0-9]"))' | sed 's/^v//' | sort -V | tail -n1)
           if [ "${VERSION}" != "${latest}" ] && [ "$(printf '%s\n' "${latest}" "${VERSION}" | sort -V | tail -n1)" = "${VERSION}" ]; then
             result=release
           else

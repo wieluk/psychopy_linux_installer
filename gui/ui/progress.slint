@@ -1,0 +1,611 @@
+// The installation: steps, progress, log, result, and the questions over it.
+
+import { Button, ListView, ProgressIndicator, Spinner } from "std-widgets.slint";
+import { Badge, Panel, Theme } from "common.slint";
+import { ChoiceItem, ChoosePanel, EntryPanel, WheelFolder, WheelPanel } from "dialog.slint";
+
+export struct StepItem {
+    title: string,
+    detail: string,
+    // 0 waiting, 1 running, 2 done, 3 failed
+    state: int,
+}
+
+export struct LogLine {
+    // HH:MM:SS of a message; empty for command output.
+    time: string,
+    text: string,
+    // 0 command output, 1 plain message, 2 info, 3 note, 4 warning, 5 error, 6 a step's heading
+    kind: int,
+}
+
+// Filled by session.rs.
+export global Session {
+    in property <[StepItem]> steps;
+    in property <string> activity;
+    in property <float> progress;
+    in property <string> elapsed;
+    in property <[LogLine]> messages;
+    in property <[LogLine]> output;
+    in-out property <bool> show-output;
+    in property <string> log-path;
+    // Filled by prepare-copy() for the Copy button.
+    in property <string> copy-text;
+    callback prepare-copy();
+    in property <bool> can-open-log;
+    // 0 running, 1 succeeded, 2 failed, 3 cancelled, 4 stopping
+    in property <int> state;
+    in property <string> result-title;
+    in property <string> result-text;
+    in property <bool> can-start;
+    callback open-log();
+    callback start-psychopy();
+    callback close();
+    callback stop();
+
+    // The question over the window: 0 none, 1 choose, 2 text, 3 password, 4 where wxPython comes from
+    in property <int> question;
+    in property <string> q-heading;
+    in property <string> q-message;
+    // 0 a question, 1 a warning, 2 a password, 3 a package
+    in property <int> q-icon;
+    in property <[ChoiceItem]> q-items;
+    in property <int> q-layout;
+    in property <int> q-primary;
+    // The option that cancels, as its own button; empty for none.
+    in property <string> q-cancel-text;
+    in property <[StandardListViewItem]> q-filtered;
+    in-out property <int> q-list-current;
+    in-out property <string> q-value;
+    in property <string> q-problem;
+    in property <string> q-ok-text: "OK";
+    callback q-chosen(string);
+    callback q-chosen-filtered(int);
+    callback q-filter(string);
+    callback q-submit(string);
+    callback q-cancel();
+
+    // The wxPython question (4); see wheel.rs.
+    in property <string> w-wanted;
+    in property <string> w-extras-url;
+    in property <[WheelFolder]> w-folders;
+    in property <int> w-folders-state;
+    in property <bool> w-none-found;
+    in-out property <int> w-source;
+    in-out property <int> w-folder: -1;
+    in-out property <string> w-custom;
+    in property <int> w-custom-check;
+    in property <bool> w-can-browse;
+    callback w-custom-edited(string);
+    callback w-browse();
+}
+
+component StepIcon inherits Rectangle {
+    in property <int> state;
+    width: 20px;
+    height: 20px;
+
+    if root.state == 1: Spinner {
+        width: 18px;
+        height: 18px;
+        indeterminate: true;
+    }
+
+    if root.state != 1: Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        border-width: root.state == 0 ? 2px : 0px;
+        border-color: Theme.card-border;
+        background: root.state == 2 ? Theme.success : root.state == 3 ? Theme.error : transparent;
+        if root.state == 2: Path {
+            width: 12px;
+            height: 12px;
+            commands: "M 2 6.5 L 5 9.5 L 10 3";
+            viewbox-width: 12;
+            viewbox-height: 12;
+            stroke: Theme.dark ? #000000 : #ffffff;
+            stroke-width: 2px;
+        }
+        if root.state == 3: Path {
+            width: 10px;
+            height: 10px;
+            commands: "M 2 2 L 8 8 M 8 2 L 2 8";
+            viewbox-width: 10;
+            viewbox-height: 10;
+            stroke: Theme.dark ? #000000 : #ffffff;
+            stroke-width: 2px;
+        }
+    }
+}
+
+// The log, kept at its newest line until the user scrolls up.
+component LogList inherits ListView {
+    in property <[LogLine]> lines;
+    property <bool> follow: true;
+    function stick() {
+        if self.follow {
+            self.content-y = min(0px, self.visible-height - self.content-height);
+        }
+    }
+    changed content-height => {
+        self.stick();
+    }
+    changed visible-height => {
+        self.stick();
+    }
+    // Only the user's scrolling stops the following, not the list re-estimating its height.
+    scrolled => {
+        self.follow = self.content-y <= self.visible-height - self.content-height + 24px;
+    }
+    for line in root.lines: HorizontalLayout {
+        padding-right: 12px;
+        padding-top: line.kind == 6 ? 12px : 2px;
+        padding-bottom: line.kind == 6 ? 4px : 2px;
+        spacing: 8px;
+        if line.kind != 6: Text {
+            width: 58px;
+            text: line.time;
+            font-size: 12px;
+            color: Theme.muted;
+            opacity: 0.8;
+            vertical-alignment: top;
+            accessible-role: none;
+        }
+        if line.kind != 6: VerticalLayout {
+            width: 14px;
+            alignment: start;
+            padding-top: 1px;
+            if line.kind >= 3 && line.kind <= 5: Badge {
+                size: 14px;
+                level: line.kind - 3;
+            }
+        }
+        // Selectable for Ctrl+C.
+        TextInput {
+            text: line.text;
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+            font-size: line.kind == 6 ? 13px : 12px;
+            font-weight: line.kind == 6 ? 600 : 400;
+            color: line.kind == 5 ? Theme.error : line.kind == 4 ? Theme.warning : line.kind == 3 ? Theme.info : line.kind == 0 ? Theme.muted : Theme.text;
+            selection-background-color: Theme.accent-soft;
+            selection-foreground-color: Theme.text;
+        }
+    }
+}
+
+// Two choices side by side.
+component Segmented inherits Rectangle {
+    in property <string> first;
+    in property <string> second;
+    in-out property <bool> second-chosen;
+    height: 30px;
+    border-radius: 6px;
+    background: Theme.window;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for label[i] in [root.first, root.second]: segment := Rectangle {
+            property <bool> chosen: (i == 1) == root.second-chosen;
+            border-radius: 4px;
+            background: self.chosen ? Theme.card : touch.has-hover ? Theme.hover : transparent;
+            drop-shadow-blur: self.chosen ? 2px : 0px;
+            drop-shadow-color: #00000030;
+            accessible-role: radio-button;
+            accessible-checked: self.chosen;
+            accessible-label: label;
+            accessible-action-default => {
+                root.second-chosen = i == 1;
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: label;
+                    font-size: 12px;
+                    color: segment.chosen ? Theme.text : Theme.muted;
+                    font-weight: segment.chosen ? 600 : 400;
+                    vertical-alignment: center;
+                }
+            }
+            touch := TouchArea {
+                clicked => {
+                    root.second-chosen = i == 1;
+                }
+            }
+        }
+    }
+}
+
+export component ProgressPage inherits VerticalLayout {
+    in property <string> target-path;
+    property <bool> log-copied;
+
+    HorizontalLayout {
+        vertical-stretch: 1;
+        padding-left: 24px;
+        padding-right: 24px;
+        padding-top: 6px;
+        padding-bottom: 18px;
+        spacing: 14px;
+
+        Panel {
+            width: 250px;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                alignment: start;
+                Text {
+                    text: "Steps";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+
+                for step in Session.steps: HorizontalLayout {
+                    spacing: 10px;
+                    accessible-role: text;
+                    accessible-label: step.title + (step.state == 2 ? ", done" : step.state == 1 ? ", running" : step.state == 3 ? ", failed" : "");
+                    VerticalLayout {
+                        alignment: start;
+                        StepIcon {
+                            state: step.state;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: step.title;
+                            wrap: word-wrap;
+                            font-weight: step.state == 1 ? 600 : 400;
+                            color: step.state == 0 ? Theme.muted : step.state == 3 ? Theme.error : Theme.text;
+                        }
+
+                        if step.detail != "": Text {
+                            text: step.detail;
+                            wrap: word-wrap;
+                            font-size: 12px;
+                            color: Theme.muted;
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 14px;
+            horizontal-stretch: 1;
+
+            Panel {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    if Session.state == 0 || Session.state == 4: VerticalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: Session.state == 4 ? "Stopping the installation…" : Session.activity == "" ? "Starting…" : Session.activity;
+                            wrap: word-wrap;
+                            color: Theme.text;
+                            font-weight: 600;
+                            accessible-role: text;
+                        }
+
+                        ProgressIndicator {
+                            height: 6px;
+                            progress: Session.progress;
+                        }
+
+                        Text {
+                            text: Session.elapsed;
+                            color: Theme.muted;
+                            font-size: 12px;
+                        }
+                    }
+
+                    if Session.state != 0 && Session.state != 4: HorizontalLayout {
+                        spacing: 14px;
+                        VerticalLayout {
+                            alignment: start;
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 16px;
+                                background: Session.state == 1 ? Theme.success : Session.state == 2 ? Theme.error : Theme.warning;
+                                Path {
+                                    width: 18px;
+                                    height: 18px;
+                                    viewbox-width: 18;
+                                    viewbox-height: 18;
+                                    commands: Session.state == 1 ? "M 3 9.5 L 7.5 14 L 15 4.5" : Session.state == 2 ? "M 4 4 L 14 14 M 14 4 L 4 14" : "M 4 9 L 14 9";
+                                    stroke: Theme.dark ? #000000 : #ffffff;
+                                    stroke-width: 2.5px;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: Session.result-title;
+                                font-size: 17px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                            }
+
+                            Text {
+                                text: Session.result-text;
+                                color: Session.state == 2 ? Theme.error : Theme.muted;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                            }
+
+                            Text {
+                                text: Session.elapsed;
+                                color: Theme.muted;
+                                font-size: 12px;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 18px;
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: "Log";
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: Session.log-path;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        Segmented {
+                            first: "Messages";
+                            second: "All output";
+                            second-chosen <=> Session.show-output;
+                        }
+
+                        // Slint copies only from text fields, so through a hidden one.
+                        copy-field := TextInput {
+                            width: 0px;
+                            height: 0px;
+                            opacity: 0;
+                            read-only: true;
+                            single-line: false;
+                            text: Session.copy-text;
+                            accessible-role: none;
+                        }
+
+                        Button {
+                            text: root.log-copied ? "Copied" : "Copy";
+                            accessible-label: "Copy the log";
+                            clicked => {
+                                Session.prepare-copy();
+                                copy-field.select-all();
+                                copy-field.copy();
+                                copy-field.clear-selection();
+                                root.log-copied = true;
+                            }
+                        }
+
+                        Timer {
+                            interval: 2s;
+                            running: root.log-copied;
+                            triggered => {
+                                root.log-copied = false;
+                            }
+                        }
+                    }
+
+                    if Session.show-output: LogList {
+                        vertical-stretch: 1;
+                        lines: Session.output;
+                    }
+                    if !Session.show-output: LogList {
+                        vertical-stretch: 1;
+                        lines: Session.messages;
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        height: 1px;
+        background: Theme.card-border;
+    }
+
+    Rectangle {
+        background: Theme.card;
+        HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 12px;
+            padding-bottom: 14px;
+            spacing: 10px;
+            Text {
+                text: Session.state == 0 ? "Questions and the password prompt show in this window." : Session.state == 4 ? "Waiting for the installer to stop…" : "You can close this window.";
+                color: Theme.muted;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            if Session.can-open-log: Button {
+                text: "Open log file";
+                clicked => {
+                    Session.open-log();
+                }
+            }
+
+            if Session.state == 0: Button {
+                text: "Stop installation";
+                clicked => {
+                    Session.stop();
+                }
+            }
+
+            if Session.state == 1 && Session.can-start: Button {
+                text: "Start PsychoPy";
+                clicked => {
+                    Session.start-psychopy();
+                }
+            }
+
+            if Session.state != 0 && Session.state != 4: Button {
+                text: "Close";
+                primary: true;
+                clicked => {
+                    Session.close();
+                }
+            }
+        }
+    }
+}
+
+// The open question over the dimmed window; Enter picks the default, Escape cancels.
+export component QuestionOverlay inherits Rectangle {
+    property <bool> shown;
+    background: root.shown ? #00000080 : #00000000;
+    init => {
+        root.shown = true;
+    }
+
+    animate background { duration: 150ms; }
+
+    TouchArea { }
+
+    card := Rectangle {
+        width: min(Session.question == 4 ? 680px : 600px, root.width - 48px);
+        height: min(panels.preferred-height, root.height - 48px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.shown ? 0px : 12px);
+        opacity: root.shown ? 1 : 0;
+        background: Theme.window;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #00000066;
+        clip: true;
+
+        animate opacity, y { duration: 180ms; easing: ease-out; }
+
+        panels := VerticalLayout {
+            if Session.question == 1: FocusScope {
+                init => {
+                    self.focus();
+                }
+                key-pressed(event) => {
+                    choose.key(event)
+                }
+                choose := ChoosePanel {
+                    heading: Session.q-heading;
+                    message: Session.q-message;
+                    icon: Session.q-icon;
+                    items: Session.q-items;
+                    layout-kind: Session.q-layout;
+                    primary-index: Session.q-primary;
+                    cancel-text: Session.q-cancel-text;
+                    filtered: Session.q-filtered;
+                    list-current <=> Session.q-list-current;
+                    chosen(option) => {
+                        Session.q-chosen(option);
+                    }
+                    chosen-filtered(row) => {
+                        Session.q-chosen-filtered(row);
+                    }
+                    filter(text) => {
+                        Session.q-filter(text);
+                    }
+                    cancel => {
+                        Session.q-cancel();
+                    }
+                }
+            }
+
+            if Session.question == 2 || Session.question == 3: FocusScope {
+                key-pressed(event) => {
+                    entry.key(event)
+                }
+                entry := EntryPanel {
+                    heading: Session.q-heading;
+                    message: Session.q-message;
+                    icon: Session.q-icon;
+                    value <=> Session.q-value;
+                    password: Session.question == 3;
+                    problem: Session.q-problem;
+                    ok-text: Session.q-ok-text;
+                    init => {
+                        self.focus-input();
+                    }
+                    submit(text) => {
+                        Session.q-submit(text);
+                    }
+                    cancel => {
+                        Session.q-cancel();
+                    }
+                }
+            }
+
+            if Session.question == 4: FocusScope {
+                init => {
+                    self.focus();
+                }
+                key-pressed(event) => {
+                    wheel.key(event)
+                }
+                wheel := WheelPanel {
+                    heading: Session.q-heading;
+                    message: Session.q-message;
+                    wanted: Session.w-wanted;
+                    extras-url: Session.w-extras-url;
+                    folders: Session.w-folders;
+                    folders-state: Session.w-folders-state;
+                    none-found: Session.w-none-found;
+                    source <=> Session.w-source;
+                    folder <=> Session.w-folder;
+                    custom <=> Session.w-custom;
+                    custom-check: Session.w-custom-check;
+                    can-browse: Session.w-can-browse;
+                    custom-edited(text) => {
+                        Session.w-custom-edited(text);
+                    }
+                    browse => {
+                        Session.w-browse();
+                    }
+                    submit(answer) => {
+                        Session.q-submit(answer);
+                    }
+                    cancel => {
+                        Session.q-cancel();
+                    }
+                }
+            }
+        }
+    }
+}
