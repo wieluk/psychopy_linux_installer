@@ -9,7 +9,7 @@ publish = false
 slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-path", "software-renderer-systemfonts", "accessibility", "compat-1-2", "unstable-winit-030"] }
 
 # fontique (Slint's font lookup) would link fontconfig; loading it at runtime keeps glibc the only linked library.
-fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
+fontique = { version = "0.14", default-features = false, features = ["fontconfig-dlopen"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
