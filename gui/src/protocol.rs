@@ -28,7 +28,7 @@ pub struct Context {
 
 impl Context {
     pub fn default_of(&self, key: &str) -> &str {
-        self.defaults.get(key).map(String::as_str).unwrap_or("")
+        self.defaults.get(key).map_or("", String::as_str)
     }
 
     pub fn parse(input: &[u8]) -> Context {
@@ -113,6 +113,14 @@ pub fn shell_quote(arg: &str) -> String {
         return arg.to_string();
     }
     format!("'{}'", arg.replace('\'', r"'\''"))
+}
+
+/// Arguments as one command line a shell reads back the same.
+pub fn shell_line<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> String {
+    args.into_iter()
+        .map(|a| shell_quote(a.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

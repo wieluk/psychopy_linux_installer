@@ -1,7 +1,8 @@
 name: reusable gui workflow
 
 # Builds the --gui binary (gui/) for x86_64 and aarch64, opens each of its windows on every tested system, and with
-# upload: true attaches it to the installer's release, where the installer downloads it from.
+# upload: true attaches it to the installer's release: gzipped for the installer to download, and plain for users to
+# download and start, which runs the installer built into it.
 # Built in manylinux_2_28 images, so it needs no glibc newer than 2.28 and links nothing but glibc (gui_build.sh checks).
 
 on:

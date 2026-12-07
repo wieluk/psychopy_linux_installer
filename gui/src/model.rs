@@ -1038,7 +1038,7 @@ mod tests {
     }
 
     fn set(items: &[&str]) -> Option<HashSet<String>> {
-        Some(items.iter().map(|s| s.to_string()).collect())
+        Some(items.iter().map(std::string::ToString::to_string).collect())
     }
 
     #[test]

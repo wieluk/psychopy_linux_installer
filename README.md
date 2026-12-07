@@ -10,18 +10,10 @@
 
 This script installs [PsychoPy](https://www.psychopy.org/) on most Linux distributions. It installs the system libraries, Python, wxPython and PsychoPy into their own folder and adds a desktop shortcut, a terminal command and an uninstaller.
 
-**Recommended: [PsychoPy Studio](https://psychopy.org/about/psychopystudio.html), PsychoPy's new app.** It brings its own Python and needs no wxPython, so there are no long builds or dependency issues:
-
-```bash
-bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --studio
-```
-
-Compared to downloading the AppImage yourself, this also installs the system libraries it needs (e.g. `libfuse2`), adds a desktop shortcut and a terminal command, and includes an uninstaller.
-
 ## Table of Contents
 
 1. [Supported Distributions](#supported-distributions)
-2. [Usage](#usage)
+2. [Installation](#installation)
 3. [Options](#options)
 4. [Examples](#examples)
 5. [After Installation](#after-installation)
@@ -43,29 +35,32 @@ Tested on:
 
 Other distributions with apt, dnf, yum, pacman or zypper usually work as well.
 
-## Usage
+## Installation
 
-Install `curl` with your package manager if it is not already installed, then run one of:
+There are two ways to install; pick one. Both install the same and offer the same options.
+
+### Option 1: Installer window
+
+You click through a window, like an installer on Windows or macOS.
+
+1. Download the [installer](https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer_gui-x86_64) ([ARM version](https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer_gui-aarch64)).
+2. In its *Properties*, turn on *Executable as Program*.
+3. Double-click it. On the Ubuntu desktop itself, right-click it and choose *Run as a program*.
+
+### Option 2: Terminal
+
+Copy the command into a terminal and press Enter. It needs `curl` installed.
 
 ```bash
-# In a window; without a graphical display, in the terminal with the default options
 bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer)
-
-# Command line, with any of the options below
-bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --install-dir=/opt/psychopy
-
-# PsychoPy Studio
-bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer) --studio
 ```
 
-Started without options, the installer opens its window. It shows every option on one page with the matching command line, which you can copy to repeat the installation without the window. After Install it shows the steps, the progress and the log, asks its questions there, including the sudo password, and ends with the result. It needs no extra packages: the installer downloads the window program of its release into its temporary folder, checks its sha256 checksum and deletes it afterwards. Where no window can open (no graphical display, an architecture other than x86_64 or aarch64, no download), the installer says why and installs with the default options in the terminal; `--gui` makes the window required instead.
-
-To keep the installer for later use:
+Add any of the [options](#options) at the end, e.g. `--studio` for [PsychoPy Studio](https://psychopy.org/about/psychopystudio.html). To keep the installer for later use:
 
 ```bash
 curl -LOsSf https://github.com/wieluk/psychopy_linux_installer/releases/latest/download/psychopy_linux_installer
 chmod +x psychopy_linux_installer
-./psychopy_linux_installer [options]
+./psychopy_linux_installer
 ```
 
 ## Options
@@ -93,7 +88,7 @@ chmod +x psychopy_linux_installer
 | `--studio` | Install PsychoPy Studio (an AppImage) instead of the classic app. | *false* |
 | `--studio-version=VERSION` | PsychoPy Studio version, with `--studio`. | `latest` |
 | `--remove-studio-settings` | Delete the PsychoPy Studio settings in `~/.config/psychopy4`, with `--studio`. | *false* |
-| `--gui` | Require the window, which opens by default without options; fails instead of falling back to the terminal. Takes no other options. | *false* |
+| `--gui` | Use the window instead of the terminal; fails where no window can open. Takes no other options. | *false* |
 | `-f`, `--force-overwrite` | Replace an existing installation folder. | *false* |
 | `--log-level=[debug\|info\|warning\|error]` | Terminal output; `debug` shows every command's output. | `info` |
 | `--version` | Print the installer version. | |
@@ -125,7 +120,9 @@ The log file is in the installation folder.
 
 or, if the command is in your PATH, `${VENV_NAME} --uninstall`.
 
-This removes the installation with its shortcuts and command, and asks before removing what installations share: the system packages the installer added, `uv` and its Python, the `psychopy` group, the limits file and the user settings. These stay while other PsychoPy installations in the same directory still use them.
+This asks once, then removes the installation with its shortcuts and command, and asks before removing what installations share: the system packages the installer added, `uv` and its Python, the `psychopy` group, the limits file and the user settings. These stay while other PsychoPy installations in the same directory still use them.
+
+Or use the **Uninstall** tab of the [installer window](#option-1-installer-window), which can remove several installations at once.
 
 ## Troubleshooting
 

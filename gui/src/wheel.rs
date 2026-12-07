@@ -183,9 +183,7 @@ fn show_folders(weak: Weak<FormWindow>, question: u64, folders: Result<Vec<Strin
                     Some(false) => 2,
                     None => 3,
                 };
-                let weak = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = weak.upgrade() else { return };
+                let _ = weak.upgrade_in_event_loop(move |ui| {
                     let none_found = with_state(|st| {
                         if st.question != question {
                             return false;
@@ -237,8 +235,7 @@ fn check_typed(ui: &FormWindow, text: &str) {
                 Some(false) => 3,
                 None => 4,
             };
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(ui) = weak.upgrade() else { return };
+            let _ = weak.upgrade_in_event_loop(move |ui| {
                 if with_state(|st| st.typed == typed) {
                     ui.global::<Session>().set_w_custom_check(state);
                 }

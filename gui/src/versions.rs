@@ -216,7 +216,7 @@ mod tests {
             "4.2.9",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
         sort_desc(&mut v);
         assert_eq!(
@@ -246,7 +246,7 @@ mod tests {
             "2024.2.4",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
         assert_eq!(recent_series(&v, 3), ["2026.2.5", "2026.1.3", "2025.2.4"]);
         assert_eq!(recent_series(&v, 10).len(), 5);

@@ -39,8 +39,37 @@ const NO_SESSION: u8 = 2;
 
 /// Command output kept in the window; the log file has all of it.
 const MAX_OUTPUT_LINES: usize = 5000;
-const STOP: &str = "Stop the installation";
-const KEEP_GOING: &str = "Keep installing";
+/// The words for what the window runs: an installation, or the removal of installations.
+struct Job {
+    noun: &'static str,
+    stop: &'static str,
+    keep: &'static str,
+    stop_text: &'static str,
+    left: &'static str,
+}
+
+const INSTALLING: Job = Job {
+    noun: "installation",
+    stop: "Stop the installation",
+    keep: "Keep installing",
+    stop_text: "The command running now is interrupted, as with Ctrl-C in the terminal, and the installer cleans up its temporary files. What it installed so far stays; run the installer again to finish or replace it.",
+    left: "What was installed so far stays; run the installer again to finish or replace it.",
+};
+const UNINSTALLING: Job = Job {
+    noun: "uninstallation",
+    stop: "Stop the uninstallation",
+    keep: "Keep uninstalling",
+    stop_text: "The command running now is interrupted, as with Ctrl-C in the terminal. What was removed so far stays removed; uninstall again to remove the rest.",
+    left: "What was removed so far stays removed; uninstall again to remove the rest.",
+};
+
+fn job(ui: &FormWindow) -> &'static Job {
+    if ui.get_uninstall_mode() {
+        &UNINSTALLING
+    } else {
+        &INSTALLING
+    }
+}
 
 /// Sends one request to the session and prints its answer; the exit code is the answer's status.
 pub fn send(socket: &Path, request: &[String]) -> ExitCode {
@@ -113,7 +142,7 @@ impl LogFollower {
         }
         let mut file = File::open(&path).ok();
         if let Some(f) = file.as_mut() {
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let len = f.metadata().map_or(0, |m| m.len());
             if len < self.offset {
                 self.offset = 0;
                 self.partial.clear();
@@ -446,14 +475,14 @@ fn show_steps(ui: &FormWindow, st: &State) {
 fn show_question(ui: &FormWindow, st: &mut State) {
     let session = ui.global::<Session>();
     if st.confirm_stop {
-        let options = [STOP.to_string(), KEEP_GOING.to_string()];
+        let job = job(ui);
         session.set_question(1);
-        session.set_q_heading("Stop the installation?".into());
-        session.set_q_message("The command running now is interrupted, as with Ctrl-C in the terminal, and the installer cleans up its temporary files. What it installed so far stays; run the installer again to finish or replace it.".into());
+        session.set_q_heading(format!("{}?", job.stop).into());
+        session.set_q_message(job.stop_text.into());
         session.set_q_icon(1);
-        session.set_q_items(choice_model(&options));
+        session.set_q_items(choice_model(&[job.stop.to_string(), job.keep.to_string()]));
         session.set_q_layout(0);
-        // Keep installing, so Enter doesn't stop it.
+        // Keep going, so Enter doesn't stop it.
         session.set_q_primary(1);
         session.set_q_cancel_text(SharedString::new());
         return;
@@ -538,7 +567,7 @@ fn poll_log(ui: &FormWindow) {
 }
 
 fn handle(ui: &FormWindow, fields: Vec<String>, stream: UnixStream) {
-    let kind = fields.first().map(String::as_str).unwrap_or("");
+    let kind = fields.first().map_or("", String::as_str);
     let arg = |i: usize| fields.get(i).cloned().unwrap_or_default();
     match kind {
         "ping" => reply(stream, ANSWERED, b""),
@@ -713,7 +742,8 @@ fn finish(ui: &FormWindow, kind: &str, message: &str, start_command: &str) {
         if let Some(q) = st.question.take() {
             reply(q.stream, CANCELLED, b"");
         }
-        let succeeded = matches!(kind, "success" | "updated");
+        let succeeded = matches!(kind, "success" | "updated" | "uninstalled" | "newer");
+        let job = job(ui);
         for step in st.steps.iter_mut() {
             if succeeded {
                 step.state = 2;
@@ -726,21 +756,31 @@ fn finish(ui: &FormWindow, kind: &str, message: &str, start_command: &str) {
             || stopped
             || st.last_error.to_lowercase().contains("cancelled by user");
         let (state, title, text) = match kind {
-            "success" => (1, "Installation complete", message.to_string()),
-            "updated" => (1, "The installer was updated", message.to_string()),
+            "success" => (1, "Installation complete".into(), message.to_string()),
+            "uninstalled" => (1, "Uninstallation complete".into(), message.to_string()),
+            "updated" => (1, "The installer was updated".into(), message.to_string()),
+            "newer" => (
+                1,
+                "A newer installer is available".into(),
+                message.to_string(),
+            ),
             _ if cancelled => (
                 3,
-                if stopped {
-                    "The installation was stopped"
+                format!(
+                    "The {} was {}",
+                    job.noun,
+                    if stopped { "stopped" } else { "cancelled" }
+                ),
+                // The installer may say why, e.g. that nothing was removed yet.
+                if message.is_empty() {
+                    job.left.to_string()
                 } else {
-                    "The installation was cancelled"
+                    message.to_string()
                 },
-                "What was installed so far stays; run the installer again to finish or replace it."
-                    .to_string(),
             ),
             _ => (
                 2,
-                "The installation failed",
+                format!("The {} failed", job.noun),
                 if !message.is_empty() {
                     message.to_string()
                 } else if !st.last_error.is_empty() {
@@ -776,6 +816,8 @@ fn install(ui: &FormWindow) {
     let Some(args) = form::chosen_args(ui) else {
         return;
     };
+    ui.global::<Session>()
+        .set_uninstalling(ui.get_uninstall_mode());
     with_state(|st| {
         if st.phase != Phase::Form {
             return;
@@ -875,7 +917,10 @@ fn check_installer(ui: &FormWindow) {
         finish(
             ui,
             "failed",
-            "The installer ended without reporting how the installation went. The log shows how far it got.",
+            &format!(
+                "The installer ended without reporting how the {} went. The log shows how far it got.",
+                job(ui).noun
+            ),
             "",
         );
     }
@@ -899,7 +944,7 @@ fn connect_callbacks(ui: &FormWindow) {
         })
         .unwrap_or(false);
         if confirming {
-            if option == STOP {
+            if option == job(&ui).stop {
                 stop(&ui);
             }
         } else {
@@ -1013,12 +1058,7 @@ fn serve(listener: UnixListener, weak: Weak<FormWindow>) {
                 Some((last, rest)) if last.is_empty() => rest.to_vec(),
                 _ => fields,
             };
-            let weak = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade() {
-                    handle(&ui, fields, stream);
-                }
-            });
+            let _ = weak.upgrade_in_event_loop(move |ui| handle(&ui, fields, stream));
         }
     });
 }
@@ -1118,6 +1158,7 @@ fn show_preview(ui: &FormWindow) {
     }
     let session = ui.global::<Session>();
     ui.set_page(1);
+    session.set_uninstalling(ui.get_uninstall_mode());
     let titles = [
         "Check versions and options",
         "Prepare the installation folder",
@@ -1194,7 +1235,10 @@ fn show_preview(ui: &FormWindow) {
         session.set_elapsed("Took 2 min 3 s".into());
     }
     let ask_preview = |fields: &[&str]| {
-        let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+        let fields: Vec<String> = fields
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         ask(ui, &fields, None);
     };
     if form::preview("choose") {

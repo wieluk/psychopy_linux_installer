@@ -393,3 +393,49 @@ export component RadioOption inherits Rectangle {
         }
     }
 }
+
+// Two choices side by side.
+export component Segmented inherits Rectangle {
+    in property <string> first;
+    in property <string> second;
+    in-out property <bool> second-chosen;
+    height: 30px;
+    border-radius: 6px;
+    background: Theme.window;
+    border-width: 1px;
+    border-color: Theme.card-border;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for label[i] in [root.first, root.second]: segment := Rectangle {
+            property <bool> chosen: (i == 1) == root.second-chosen;
+            border-radius: 4px;
+            background: self.chosen ? Theme.card : touch.has-hover ? Theme.hover : transparent;
+            drop-shadow-blur: self.chosen ? 2px : 0px;
+            drop-shadow-color: #00000030;
+            accessible-role: radio-button;
+            accessible-checked: self.chosen;
+            accessible-label: label;
+            accessible-action-default => {
+                root.second-chosen = i == 1;
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: label;
+                    font-size: 12px;
+                    color: segment.chosen ? Theme.text : Theme.muted;
+                    font-weight: segment.chosen ? 600 : 400;
+                    vertical-alignment: center;
+                }
+            }
+            touch := TouchArea {
+                clicked => {
+                    root.second-chosen = i == 1;
+                }
+            }
+        }
+    }
+}

@@ -92,7 +92,7 @@ pub fn parse_pypi(json: &str) -> Result<PypiInfo, String> {
     if let Some(releases) = value["releases"].as_object() {
         for (version, files) in releases {
             // Yanked or file-less releases can't be installed.
-            let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
+            let files = files.as_array().map_or_default(Vec::as_slice);
             if files.is_empty() || files.iter().all(|f| f["yanked"].as_bool() == Some(true)) {
                 continue;
             }

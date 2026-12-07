@@ -27,6 +27,12 @@ status=0
 env -u DISPLAY -u WAYLAND_DISPLAY "${bin}" session --smoke-test </dev/null 2>/dev/null || status=$?
 [ "${status}" -eq 2 ] || { echo "ERROR: without a display the GUI exited with ${status}, not 2." >&2; exit 1; }
 
+# It carries the installer of its commit, which it names in --version and starts when run without arguments.
+version="$("${bin}" --version)"
+[ "${version}" = "$("${repo}/psychopy_linux_installer" --version)" ] || { echo "ERROR: the GUI carries installer ${version}, not this one." >&2; exit 1; }
+output="$(env -u DISPLAY -u WAYLAND_DISPLAY "${bin}" 2>&1)" && { echo "ERROR: the built-in installer succeeded without a display." >&2; exit 1; }
+[[ "${output}" == *"GUI mode is not available"* ]] || { echo "ERROR: the built-in installer did not start: ${output}" >&2; exit 1; }
+
 Xvfb :99 -screen 0 1280x2000x24 -nolisten tcp >/dev/null 2>&1 &
 xvfb_pid=$!
 trap 'kill "${xvfb_pid}" 2>/dev/null' EXIT
@@ -68,6 +74,17 @@ view choose-list "preview=progress,list"
 view entry "preview=progress,entry"
 view wheel "preview=progress,wheel"
 view wheel-dark "preview=progress,wheel,dark"
+# The Uninstall view lists what it finds: one installation it can remove, one it can't.
+installs="$(mktemp -d)"
+mkdir -p "${installs}/PsychoPy-2026.2.5-Python3.10" "${installs}/PsychoPy-old"
+printf '#!/bin/bash\n# --uninstall --non-interactive\n' >"${installs}/PsychoPy-2026.2.5-Python3.10/start_psychopy"
+printf 'installer_version=3.5.1\nlauncher=psychopy_app\n' >"${installs}/PsychoPy-2026.2.5-Python3.10/.install_manifest"
+printf '#!/bin/bash\n' >"${installs}/PsychoPy-old/start_psychopy"
+chmod +x "${installs}"/*/start_psychopy
+view form-uninstall "preview=uninstall" "default.INSTALL_DIR=${installs}"
+view form-uninstall-dark "preview=uninstall,dark" "default.INSTALL_DIR=${installs}"
+view progress-uninstall "preview=uninstall,progress"
+rm -rf "${installs}"
 
 # The installation window answers the installer over its socket until the smoke test ends it.
 sock_dir="$(mktemp -d)"

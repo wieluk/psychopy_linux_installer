@@ -1,6 +1,7 @@
 //! The form: the installer's defaults, live checks and command, and version lists loaded in the background.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread;
@@ -11,8 +12,9 @@ use crate::fetch::{self, PypiInfo};
 use crate::location;
 use crate::model::{self, Facts, Form, Level, Note, Prebuilt, Section, WxSource};
 use crate::protocol::{self, Context};
+use crate::uninstall::{self, Installation};
 use crate::versions;
-use crate::{FormWindow, NoteItem, UserItem};
+use crate::{FormWindow, InstallItem, NoteItem, UserItem};
 
 const OTHER: &str = "Other…";
 const SUDO_MODES: [&str; 5] = ["ask", "auto", "error", "continue", "force"];
@@ -52,6 +54,11 @@ struct State {
     pending: usize,
     problems: Vec<String>,
     last_preview: String,
+    /// The Uninstall view's folder as last scanned, and what was found there.
+    uninstall_base: Option<String>,
+    installs: Vec<Installation>,
+    /// The names of the ticked installations.
+    ticked: HashSet<String>,
 }
 
 thread_local! {
@@ -164,9 +171,7 @@ fn latest_entries(latest: &Option<String>, versions: &[String], series: usize) -
 }
 
 fn info_versions(info: &Option<PypiInfo>) -> &[String] {
-    info.as_ref()
-        .map(|i| i.versions.as_slice())
-        .unwrap_or_default()
+    info.as_ref().map_or_default(|i| i.versions.as_slice())
 }
 
 fn psychopy_entries(st: &State) -> Vec<String> {
@@ -329,8 +334,92 @@ fn status_text(st: &State) -> String {
     }
 }
 
+/// The command line below the form; a new one can be copied again.
+fn show_command(ui: &FormWindow, st: &mut State, command: String) {
+    if command != st.last_preview {
+        ui.set_copied(false);
+        st.last_preview = command.clone();
+    }
+    ui.set_command_preview(command.into());
+}
+
+/// The installations the Uninstall view would remove: the ticked ones that can be.
+fn chosen_installations(st: &State) -> Vec<&Installation> {
+    st.installs
+        .iter()
+        .filter(|i| i.removable && st.ticked.contains(&i.name))
+        .collect()
+}
+
+fn install_items(st: &State) -> ModelRc<InstallItem> {
+    let items: Vec<InstallItem> = st
+        .installs
+        .iter()
+        .map(|i| InstallItem {
+            name: i.name.clone().into(),
+            detail: i.detail.clone().into(),
+            removable: i.removable,
+            checked: i.removable && st.ticked.contains(&i.name),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(items))
+}
+
+/// The Uninstall view's list (rescanned when the folder changes), command and whether it can start.
+fn refresh_uninstall(ui: &FormWindow, st: &mut State) {
+    let dir = ui.get_uninstall_dir().to_string();
+    let base =
+        (!dir.trim().is_empty()).then(|| model::resolve_install_dir(&dir, &st.ctx.home, &st.cwd));
+    if st.uninstall_base != base {
+        st.installs = base.as_deref().map_or_default(uninstall::find);
+        st.uninstall_base = base;
+        // A new folder starts without ticks; the only one that can go is ticked for the user.
+        st.ticked.clear();
+        let removable: Vec<&Installation> = st.installs.iter().filter(|i| i.removable).collect();
+        if removable.len() == 1 {
+            st.ticked.insert(removable[0].name.clone());
+        }
+        ui.set_installs(install_items(st));
+    }
+
+    let everything = ui.get_remove_everything();
+    let chosen = chosen_installations(st);
+    let preview = chosen
+        .iter()
+        .map(|i| protocol::shell_line(uninstall::command(&i.path, everything)))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let target = match chosen.as_slice() {
+        [] => String::new(),
+        [one] => one.path.clone(),
+        several => format!(
+            "{} installations in {}",
+            several.len(),
+            st.uninstall_base.as_deref().unwrap_or_default()
+        ),
+    };
+    let ready = !chosen.is_empty();
+    // Nothing ticked yet is not an error: the button just waits.
+    let problem = if ready || st.installs.iter().any(|i| i.removable) {
+        String::new()
+    } else if dir.trim().is_empty() {
+        "Enter the folder the installations are in.".to_string()
+    } else {
+        "There is no installation in this folder that can be removed.".to_string()
+    };
+    show_command(ui, st, preview);
+    ui.set_target_path(target.into());
+    ui.set_can_install(ready);
+    ui.set_first_error(problem.into());
+    ui.set_status_text(SharedString::new());
+}
+
 /// Recomputes everything that depends on the choices; called after every change.
 fn refresh(ui: &FormWindow) {
+    if ui.get_uninstall_mode() {
+        with_state(|st| refresh_uninstall(ui, st));
+        return;
+    }
     let follow_up = with_state(|st| {
         // wxPython follows the Python version until the user picks one of their own.
         let python = choice_value(ui, Field::Python);
@@ -359,21 +448,17 @@ fn refresh(ui: &FormWindow) {
         }
         let review = model::review(&form, &st.facts, &st.ctx, &st.cwd);
 
+        // Without a file of its own (the window program, curl | bash) the command downloads this release again.
         let installer = if st.ctx.installer.is_empty() {
-            "psychopy_linux_installer".to_string()
+            format!(
+                "bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/download/v{}/psychopy_linux_installer)",
+                st.ctx.script_version
+            )
         } else {
             protocol::shell_quote(&st.ctx.installer)
         };
-        let preview = std::iter::once(installer)
-            .chain(review.args.iter().map(|a| protocol::shell_quote(a)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if preview != st.last_preview {
-            ui.set_copied(false);
-            st.last_preview = preview.clone();
-        }
-
-        ui.set_command_preview(preview.into());
+        let command = format!("{installer} {}", protocol::shell_line(&review.args));
+        show_command(ui, st, command.trim_end().to_string());
         ui.set_target_path(review.target_path.clone().into());
         ui.set_target_exists(review.target_exists);
         ui.set_venv_placeholder(review.default_venv_name.clone().into());
@@ -387,8 +472,7 @@ fn refresh(ui: &FormWindow) {
         ui.set_first_error(
             review
                 .first_error()
-                .map(|n| n.text.clone())
-                .unwrap_or_default()
+                .map_or_default(|n| n.text.clone())
                 .into(),
         );
         ui.set_can_install(review.first_error().is_none());
@@ -670,11 +754,9 @@ pub(crate) fn browse(
         };
         if let Some(path) = picked {
             let path = path.to_string_lossy().to_string();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade() {
-                    apply(&ui, path);
-                    refresh(&ui);
-                }
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                apply(&ui, path);
+                refresh(&ui);
             });
         }
     });
@@ -690,6 +772,15 @@ pub fn chosen_args(ui: &FormWindow) -> Option<Vec<String>> {
     refresh(ui);
     if !ui.get_can_install() {
         return None;
+    }
+    if ui.get_uninstall_mode() {
+        return with_state(|st| {
+            let paths: Vec<&str> = chosen_installations(st)
+                .iter()
+                .map(|i| i.path.as_str())
+                .collect();
+            uninstall::args(&paths, ui.get_remove_everything())
+        });
     }
     with_state(|st| {
         let form = read_form(ui, st);
@@ -744,6 +835,9 @@ pub fn build(ctx: Context) -> Result<FormWindow, slint::PlatformError> {
         pending: 0,
         problems: Vec::new(),
         last_preview: String::new(),
+        uninstall_base: None,
+        installs: Vec::new(),
+        ticked: HashSet::new(),
         ctx,
     };
 
@@ -776,6 +870,8 @@ pub fn build(ctx: Context) -> Result<FormWindow, slint::PlatformError> {
     );
     set_choice(&ui, Field::WxIndex, &[], "");
     ui.set_install_dir(form.install_dir.clone().into());
+    ui.set_uninstall_dir(form.install_dir.clone().into());
+    ui.set_uninstall_mode(state.ctx.preview.iter().any(|p| p == "uninstall"));
     ui.set_venv_name(form.venv_name.clone().into());
     ui.set_all_users(form.all_users);
     ui.set_shortcut_psychopy(form.shortcut_psychopy);
@@ -823,6 +919,24 @@ pub fn build(ctx: Context) -> Result<FormWindow, slint::PlatformError> {
     ui.on_browse_install_dir(with_ui!(&ui, |ui| {
         browse(&ui, true, &ui.get_install_dir(), |ui, path| {
             ui.set_install_dir(path.into())
+        })
+    }));
+    ui.on_install_toggled(with_ui!(&ui, |ui, index, checked| {
+        with_state(|st| {
+            if let Some(name) = st.installs.get(index as usize).map(|i| i.name.clone()) {
+                if checked {
+                    st.ticked.insert(name);
+                } else {
+                    st.ticked.remove(&name);
+                }
+            }
+            ui.set_installs(install_items(st));
+        });
+        refresh(&ui);
+    }));
+    ui.on_browse_uninstall_dir(with_ui!(&ui, |ui| {
+        browse(&ui, true, &ui.get_uninstall_dir(), |ui, path| {
+            ui.set_uninstall_dir(path.into())
         })
     }));
     ui.on_browse_requirements(with_ui!(&ui, |ui| {

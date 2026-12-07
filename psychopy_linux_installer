@@ -9,7 +9,7 @@
 #  License:       GNU General Public License v3.0
 # ===============================================================================
 
-SCRIPT_VERSION="3.5.1"
+SCRIPT_VERSION="3.6.0"
 
 CURRENT_USER="$(id -un)"
 # Under 'sudo ./psychopy_linux_installer' install for the user who ran sudo; nobody uses root's desktop.
@@ -99,6 +99,8 @@ cleanup() {
         done
     fi
 
+    # Before the window is told: an error it never showed would otherwise go unseen.
+    [ "${status}" -ne 0 ] && [ "${status}" -lt 128 ] && notify_unseen_error
     # Before the GUI binary is deleted; the window stays open until the user closes it.
     gui_finish "${status}"
     # Copies of the GUI binary made outside WORK_DIR where /tmp is noexec.
@@ -113,6 +115,15 @@ cleanup() {
     [ -n "${GUI_SOCKET_DIR}" ] && rm -rf "${GUI_SOCKET_DIR}"
 
     [ -n "${SUDO_KEEPALIVE_PID}" ] && kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null
+}
+
+# Started by a double-click on the window program, there is no terminal: an error before its window opened (or
+# instead of it) becomes a desktop notification, where notify-send is installed.
+notify_unseen_error() {
+    [ -n "${PSYCHOPY_INSTALLER_EMBEDDED}" ] && [ -z "${GUI_SOCKET}" ] && ! has_terminal || return 0
+    command -v notify-send >/dev/null 2>&1 || return 0
+    notify-send "PsychoPy installer" "${LAST_ERROR:-The installer stopped with an error.} The log file '${LOG_FILE}' has the details." 2>/dev/null
+    return 0
 }
 
 # Logs a message, and shows it in the terminal from --log-level up with a coloured label (STEP as a heading); ERROR exits.
@@ -146,6 +157,7 @@ log_message() {
     fi
 
     if [ "${level}" = error ]; then
+        LAST_ERROR="${text}"
         [[ "${nolog_option}" != "nolog" ]] && printf "%bThe log file '%s' has the details.%b\n" "${dim}" "${LOG_FILE}" "${reset}"
         printf "%bExiting.%b\n" "${color}" "${reset}"
         exit 1
@@ -271,9 +283,11 @@ option_given() {
     [[ -n "${!1}" && "${!1}" != false ]]
 }
 
-# Prints the installer's own file; fails when it runs from a pipe or process substitution and has none.
+# Prints the installer's own file; fails when it runs from a pipe or process substitution, or from the window
+# program's temporary copy, and has none to keep.
 installer_file() {
     local path
+    [ -n "${PSYCHOPY_INSTALLER_EMBEDDED}" ] && return 1
     path=$(readlink -f "${0}")
     # Under 'bash -c' ${0} is just 'bash'.
     [[ "${path}" != /dev/fd/* && "${path}" != /proc/*/fd/* && "${path}" != *pipe:* ]] && [ -f "${path}" ] && printf '%s' "${path}"
@@ -553,7 +567,7 @@ show_help() {
             "  --studio                                     Install PsychoPy Studio (AppImage) instead of the classic Python app" \
             "  --studio-version=VERSION                     Set PsychoPy Studio version (default: ${DEFAULT_OPTS[STUDIO_VERSION]})" \
             "  --remove-studio-settings                     Remove ${HOME}/.config/psychopy4" \
-            "  --gui                                        Require the window (options, progress, log and questions); takes no other options" \
+            "  --gui                                        Use the window (options, progress, log and questions) instead of the terminal; takes no other options" \
             "  -f, --force-overwrite                        Overwrite install dir" \
             "  --log-level=debug|info|warning|error         Log level (default: ${DEFAULT_OPTS[LOG_LEVEL]})" \
             "  --version                                    Show installer version" \
@@ -569,6 +583,17 @@ process_arguments() {
 
     for arg in "${@}"; do
         [ "${arg}" = "--gui" ] && continue
+        # The window's Uninstall view; not in --help, since start_psychopy --uninstall does this in the terminal.
+        case "${arg}" in
+        --uninstall=?*)
+            UNINSTALL_PATHS+=("${arg#*=}")
+            continue
+            ;;
+        --uninstall-all)
+            UNINSTALL_ALL=true
+            continue
+            ;;
+        esac
         [ "${arg}" = "-f" ] && arg="--force-overwrite"
         # --python-version=3.10 sets PYTHON_VERSION, --no-fonts sets NO_FONTS=true.
         key="${arg#--}"
@@ -617,6 +642,7 @@ process_arguments() {
     done
 
     [ -n "${WXPYTHON_WHEEL_INDEX}" ] && [ "${BUILD_WXPYTHON}" = true ] && log_message "ERROR: --wxpython-wheel-index cannot be used together with --build-wxpython." nolog
+    [ "${UNINSTALL_ALL}" = true ] && [ "${#UNINSTALL_PATHS[@]}" -eq 0 ] && log_message "ERROR: --uninstall-all needs --uninstall=PATH." nolog
 
     # PSYCHOPY_VERSION is left out because the Studio offer pins the matching Studio version.
     CLASSIC_ONLY_ARGS=()
@@ -789,23 +815,13 @@ maybe_offer_studio() {
     fi
 }
 
-# Downloads a file with curl, or with wget where curl isn't installed yet (--gui runs before the script's dependencies).
+# Downloads a file ('-' prints it) with curl, or with wget where curl isn't installed yet (--gui runs before the
+# script's dependencies).
 fetch_file() {
     if command -v curl >/dev/null 2>&1; then
         curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${2}" "${1}"
     elif command -v wget >/dev/null 2>&1; then
         wget -q --tries=3 --timeout=30 -O "${2}" "${1}"
-    else
-        return 1
-    fi
-}
-
-# Prints a small text file, such as a .sha256, with curl or wget.
-fetch_text() {
-    if command -v curl >/dev/null 2>&1; then
-        curl -LsSf "${CURL_RETRY_OPTS[@]}" "${1}"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q --tries=3 --timeout=30 -O - "${1}"
     else
         return 1
     fi
@@ -825,7 +841,7 @@ gui_asset_sha256() {
     local asset="${1}" url="${2}" expected=""
     command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 &&
         expected=$(github_asset_sha256 wieluk/psychopy_linux_installer "v${SCRIPT_VERSION}" "${asset}")
-    [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] || expected=$(fetch_text "${url}.sha256" 2>/dev/null | awk '{print $1}')
+    [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] || expected=$(fetch_file "${url}.sha256" - 2>/dev/null | awk '{print $1}')
     [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] && echo "${expected}"
 }
 
@@ -961,7 +977,13 @@ gui_send() {
 
 # The installation's steps as ID=TITLE: headings in the terminal and the log, and the window's list.
 plan_steps() {
-    if [ "${STUDIO}" = true ]; then
+    local i
+    if [ "${#UNINSTALL_PATHS[@]}" -gt 0 ]; then
+        STEPS=("check=Check the installations")
+        for i in "${!UNINSTALL_PATHS[@]}"; do
+            STEPS+=("remove${i}=Remove $(basename "${UNINSTALL_PATHS[i]}")")
+        done
+    elif [ "${STUDIO}" = true ]; then
         STEPS=("check=Check versions and options" "folder=Prepare the installation folder" "packages=Install system packages"
             "download=Download PsychoPy Studio" "shortcuts=Create shortcuts and commands" "verify=Check the installation")
     else
@@ -1005,10 +1027,8 @@ gui_finish() {
     GUI_SOCKET=""
 }
 
-# Takes the options from the window's form; without a window, --gui (argument true) is an error and no options
-# installs with the defaults.
+# --gui: takes the options from the window's form; without a window it is an error.
 run_gui() {
-    local required="${1}"
     setup_gui
     if [ -n "${GUI_BIN}" ] && start_gui_session; then
         USE_GUI=true
@@ -1016,10 +1036,7 @@ run_gui() {
         show_gui
         return 0
     fi
-    [ "${required}" = true ] && log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
-    log_message "NOTE: No installer window (${GUI_PROBLEM}); installing with the default options in the terminal. See --help for the options."
-    USE_GUI=false
-    process_arguments
+    log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
 }
 
 # The form's answer becomes the options (closing it ends the installer); its App choice replaces the Studio offer.
@@ -1088,8 +1105,12 @@ create_rerun_command() {
     done
     [ "${STUDIO}" != true ] && [ -n "${REQUIREMENTS_FILE}" ] && args+=" --requirements-file=$(printf '%q' "${REQUIREMENTS_FILE}")"
 
-    # Run from a pipe there is no file to name, so only the options are printed.
-    file=$(installer_file) && file=$(printf '%q' "${file}")
+    # Run from a pipe or the window program there is no file to name, so this release is downloaded again.
+    if file=$(installer_file); then
+        file=$(printf '%q' "${file}")
+    else
+        file="bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/download/v${SCRIPT_VERSION}/psychopy_linux_installer)"
+    fi
     echo "${file}${args}"
 }
 
@@ -1163,8 +1184,8 @@ check_script_update() {
     local latest_version script_path notes="" update_file
     local latest_url="https://github.com/wieluk/psychopy_linux_installer/releases/latest"
 
-    # Run from a pipe there is no file to update.
-    script_path=$(installer_file) || return
+    # Run from a pipe there is no file to update; the window program's copy is offered its new download instead.
+    script_path=$(installer_file) || [ -n "${PSYCHOPY_INSTALLER_EMBEDDED}" ] || return
     [ "${SCRIPT_UPDATED}" = "true" ] && return
     if ! command -v curl >/dev/null 2>&1; then
         log log_message "WARNING: 'curl' command not found. Unable to check for script updates."
@@ -1174,6 +1195,10 @@ check_script_update() {
 
     latest_version=$(curl -Ls "${CURL_RETRY_OPTS[@]}" -o /dev/null -w '%{url_effective}' "${latest_url}" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$')
     is_version_greater "${latest_version}" "${SCRIPT_VERSION}" || return 0
+    if [ -z "${script_path}" ]; then
+        offer_new_download "${latest_version}" "${latest_url}"
+        return 0
+    fi
 
     if command -v jq >/dev/null 2>&1; then
         notes=$(github_api wieluk/psychopy_linux_installer/releases/latest | jq -r '.body // empty')
@@ -1194,6 +1219,16 @@ check_script_update() {
     fi
     rm -f "${update_file}"
     log_message "WARNING: Failed to download the update. Continuing with the current version."
+}
+
+# The window program carries its installer, so a newer one is a new download of the program, not of the script.
+offer_new_download() {
+    local latest_version="${1}" latest_url="${2}" choice
+    choice=$(prompt_user "A new version (${latest_version}) of the installer is available; this is ${SCRIPT_VERSION}.\n\nDownload the new installer from ${latest_url} and start it instead, or continue with this one." "Continue with ${SCRIPT_VERSION}" "Open the download page")
+    [ "${choice}" = "Open the download page" ] || return 0
+    command -v xdg-open >/dev/null 2>&1 && xdg-open "${latest_url}" >/dev/null 2>&1 &
+    GUI_RESULT=newer GUI_RESULT_MESSAGE="Download version ${latest_version} from ${latest_url} and start it to install with the new version."
+    exit 0
 }
 
 detect_os_version() {
@@ -2234,14 +2269,18 @@ confirm_directory_overwrite() {
     [ "${response}" = "Overwrite directory" ] || log_message "ERROR: Directory '${PSYCHOPY_DIR}' already exists. Use --force-overwrite to overwrite."
 }
 
+# True when the installation in a folder has a start_psychopy that can uninstall it without asking.
+has_uninstaller() {
+    local uninstaller="${1}/start_psychopy"
+    [ -x "${uninstaller}" ] && grep -q -- '--uninstall' "${uninstaller}" && grep -q -- '--non-interactive' "${uninstaller}"
+}
+
 # Replaces an existing installation (after confirm_directory_overwrite).
 prepare_psychopy_directory() {
-    local uninstaller="${PSYCHOPY_DIR}/start_psychopy"
-
     if [ -d "${PSYCHOPY_DIR}" ]; then
-        if [ -x "${uninstaller}" ] && grep -q -- '--uninstall' "${uninstaller}" && grep -q -- '--non-interactive' "${uninstaller}"; then
+        if has_uninstaller "${PSYCHOPY_DIR}"; then
             log_message "WARNING: Directory '${PSYCHOPY_DIR}' exists. Running uninstaller ..."
-            log "${uninstaller}" --uninstall --non-interactive=n || sudo_wrapper rm -rf "${PSYCHOPY_DIR}"
+            log "${PSYCHOPY_DIR}/start_psychopy" --uninstall --non-interactive=n || sudo_wrapper rm -rf "${PSYCHOPY_DIR}"
         else
             log_message "WARNING: No suitable uninstaller found. Removing directory manually ..."
             sudo_wrapper rm -rf "${PSYCHOPY_DIR}"
@@ -2340,8 +2379,11 @@ raise_session_limits() {
     local user uid
     # /proc rather than pgrep, which minimal Debian, Fedora and RHEL lack.
     # shellcheck disable=SC2016
+    # stat finishes before anything reads its output: a reader that stops early breaks the pipe, which uutils stat
+    # (Ubuntu 25.10 on) answers with an abort and a crash report.
     local script='
-        stat -c "%u %n" /proc/[0-9]* 2>/dev/null | while read -r owner dir; do
+        processes=$(stat -c "%u %n" /proc/[0-9]* 2>/dev/null)
+        while read -r owner dir; do
             [ "${owner}" = "$1" ] || continue
             pid="${dir#/proc/}" args=()
             # A process can end at any point here; only one still running counts as a failure.
@@ -2362,12 +2404,12 @@ raise_session_limits() {
             if [ ${#args[@]} -gt 0 ] && ! prlimit --pid "${pid}" "${args[@]}" 2>/dev/null && [ -d "${dir}" ]; then
                 exit 1
             fi
-        done'
+        done <<<"${processes}"'
 
     for user in "${TARGET_USERS[@]}"; do
         uid=$(id -u "${user}") || continue
         # Users without a running session get the limits when they log in.
-        stat -c %u /proc/[0-9]* 2>/dev/null | grep -qx "${uid}" || continue
+        stat -c %u /proc/[0-9]* 2>/dev/null | grep -x "${uid}" >/dev/null || continue
         if sudo_wrapper bash -c "${script}" raise_session_limits "${uid}"; then
             log_message "INFO: Applied the 'psychopy' group's limits to the running session of '${user}'; no need to log out."
         else
@@ -2791,6 +2833,12 @@ uninstall() {
 
     OTHER_INSTALLS=$(find "${INSTALL_DIR}" -mindepth 2 -maxdepth 2 -name start_psychopy ! -path "${PSYCHOPY_DIR}/*" 2>/dev/null)
 
+    # Asked first, so nothing goes before the user agreed; the shared files get their own questions.
+    if [ "${mode}" = "prompt" ] && ! confirm "${mode}" "Remove PsychoPy from '${PSYCHOPY_DIR}', with its shortcuts and commands?"; then
+        echo "Aborting uninstallation."
+        exit 1
+    fi
+
     remove_shortcuts_and_links
     # Mode 'n' is a reinstall over this directory: the shared files and packages are still wanted.
     if [ "${mode}" != "n" ]; then
@@ -3025,7 +3073,7 @@ main() {
     # Other users run what this creates, so no group-writable umask such as Ubuntu's 002.
     umask 022
     PKG_MANAGER_PERMISSION=false PSYCHOPY_GIT_TAG=false SUDO_KEEPALIVE_PID="" SUDO_CAN_PRESERVE_ENV="" USE_GUI=false
-    STEPS=() CURRENT_STEP="" LAST_ACTIVITY=""
+    STEPS=() CURRENT_STEP="" LAST_ACTIVITY="" LAST_ERROR="" UNINSTALL_PATHS=() UNINSTALL_ALL=false
     GUI_BIN="" GUI_PROBLEM="" GUI_ASKPASS="" GUI_DIRS=() GUI_SOCKET="" GUI_SOCKET_DIR="" GUI_RESULT="" GUI_RESULT_MESSAGE="" GUI_START_COMMAND=""
     STUDIO=false STUDIO_OFFER_DECIDED=false PKG_MANAGER_UPDATED=false BUILD_DEPS_READY=false SCRIPT_UPDATED=false WXPYTHON_BUILT=false WXPYTHON_BUILD_DIR=""
 
@@ -3048,15 +3096,21 @@ main() {
     LOG_FILE="${tmp_log_file}"
     trap cleanup EXIT
 
-    # No options at all means the window too, where one can open.
-    if ${USE_GUI} || [ "${#}" -eq 0 ]; then
-        ${USE_GUI} && { [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog; }
-        check_connection
-        run_gui "${USE_GUI}"
+    # The window only with --gui; without options the terminal installs with the defaults.
+    if ${USE_GUI}; then
+        [ "${#}" -eq 1 ] || log_message "ERROR: The --gui option must be used alone without any other arguments." nolog
+        # Its window is downloaded first; a given one (the window program's own) also uninstalls offline.
+        [ -n "${PSYCHOPY_INSTALLER_GUI}" ] || check_connection
+        run_gui
     else
         process_arguments "${@}"
-        check_connection
     fi
+    # Uninstalling works offline; installing checks the connection only once the options are known.
+    if [ "${#UNINSTALL_PATHS[@]}" -gt 0 ]; then
+        run_uninstall
+        exit 0
+    fi
+    check_connection
 
     # It becomes a directory a reinstall deletes, so it must not reach outside the install dir.
     if [[ "${VENV_NAME}" == *"/"* || "${VENV_NAME}" == "." || "${VENV_NAME}" == ".." ]]; then
@@ -3180,6 +3234,75 @@ main() {
     start_step verify
     verify_installation
     gui_success
+}
+
+# True when removing an installation takes root: its folder, or a menu entry or command it lists, isn't this user's
+# to delete. Older installations without a manifest are judged by their folder alone.
+uninstall_needs_root() {
+    local dir="${1}" manifest="${1}/${INSTALL_MANIFEST_NAME}" key value
+    [ "${EUID}" -eq 0 ] && return 1
+    [ -w "${dir}" ] && [ -w "$(dirname "${dir}")" ] || return 0
+    [ -r "${manifest}" ] || return 1
+    while IFS='=' read -r key value; do
+        case "${key}" in
+        desktop_file | path_link)
+            { [ -e "${value}" ] || [ -L "${value}" ]; } && [ ! -w "$(dirname "${value}")" ] && return 0
+            ;;
+        esac
+    done <"${manifest}"
+    return 1
+}
+
+# True when --uninstall-all would remove something only root may: the limits file, the group or recorded packages.
+shared_removal_needs_root() {
+    local dir="${1}"
+    [ "${EUID}" -eq 0 ] && return 1
+    [ -e "${LIMITS_FILE}" ] || getent group psychopy >/dev/null 2>&1 || [ -s "$(dirname "${dir}")/${PKG_LIST_NAME}" ] ||
+        grep -q '^package=' "${dir}/${INSTALL_MANIFEST_NAME}" 2>/dev/null
+}
+
+# The window's Uninstall view: removes each of UNINSTALL_PATHS with its own start_psychopy, after asking once.
+# --uninstall-all is its --non-interactive=y (also the settings, group, limits, packages and uv it set up, unless other
+# installations there still use them, so they go with the last one), otherwise =n (only the installation).
+run_uninstall() {
+    local mode=n path dir i list="" removed=""
+    local -a dirs=() failed=()
+    [ "${UNINSTALL_ALL}" = true ] && mode=y
+    plan_steps
+    start_step check
+
+    for path in "${UNINSTALL_PATHS[@]}"; do
+        dir=$(readlink -f -- "${path}" 2>/dev/null)
+        if [ -z "${dir}" ] || [ "${dir}" = / ] || [ ! -d "${dir}" ]; then
+            log_message "ERROR: '${path}' is not an installation folder." nolog
+        fi
+        has_uninstaller "${dir}" || log_message "ERROR: '${dir}' has no uninstaller (start_psychopy) that can run without questions. Remove the folder by hand." nolog
+        dirs+=("${dir}") list+="\n${dir}" removed+="${removed:+, }'$(basename "${dir}")'"
+    done
+
+    list="Remove these installations, with their menu entries, desktop shortcuts and commands?\n${list}"
+    [ "${mode}" = y ] && list+="\n\nAlso removed, unless other installations in the same folder still use them: the PsychoPy settings of their users, the 'psychopy' group, the limits file, the system packages the installer added, and uv with its Python."
+    if [ "${NON_INTERACTIVE}" != true ] && [ "$(prompt_user "${list}" "Uninstall" "Cancel")" != "Uninstall" ]; then
+        GUI_RESULT_MESSAGE="Nothing was removed."
+        log_message "INFO: Uninstallation cancelled. Nothing was removed."
+        exit 0
+    fi
+
+    for i in "${!dirs[@]}"; do
+        dir="${dirs[i]}"
+        start_step "remove${i}"
+        log_message "INFO: Running '${dir}/start_psychopy --uninstall --non-interactive=${mode}' ..."
+        if uninstall_needs_root "${dir}" || { [ "${mode}" = y ] && shared_removal_needs_root "${dir}"; }; then
+            run_as_root "${dir}/start_psychopy" --uninstall --non-interactive="${mode}"
+        else
+            log "${dir}/start_psychopy" --uninstall --non-interactive="${mode}"
+        fi || log_message "WARNING: The uninstaller of '$(basename "${dir}")' reported an error; the log shows its output."
+        [ -e "${dir}" ] && failed+=("${dir}")
+    done
+    [ "${#failed[@]}" -eq 0 ] || log_message "ERROR: Still there: ${failed[*]}. The log shows the uninstaller's output."
+
+    GUI_RESULT=uninstalled GUI_RESULT_MESSAGE="Removed ${removed}."
+    log_message "INFO: ${GUI_RESULT_MESSAGE} The log file is '${LOG_FILE}'."
 }
 
 # The installer window's result: what got installed and how to start it.

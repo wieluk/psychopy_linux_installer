@@ -2,10 +2,18 @@
 
 import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { ProgressPage, QuestionOverlay, Session } from "progress.slint";
-import { Card, ChoiceField, FieldLabel, Hint, LabeledChoice, NoteItem, Notes, OptionTile, PathField, RadioOption, Theme } from "common.slint";
+import { Card, ChoiceField, FieldLabel, Hint, LabeledChoice, NoteItem, Notes, OptionTile, PathField, RadioOption, Segmented, Theme } from "common.slint";
 
 export struct UserItem {
     name: string,
+    checked: bool,
+}
+
+// An installation the Uninstall view can remove.
+export struct InstallItem {
+    name: string,
+    detail: string,
+    removable: bool,
     checked: bool,
 }
 
@@ -91,11 +99,19 @@ export component FormWindow inherits Window {
     // 0 the form, 1 the installation
     in property <int> page;
 
+    // The Uninstall view: the folder, the installations in it (ticked ones go), and how much goes.
+    in-out property <bool> uninstall-mode;
+    in-out property <string> uninstall-dir;
+    in property <[InstallItem]> installs;
+    in-out property <bool> remove-everything;
+
     callback changed();
     callback user-toggled(int, bool);
     callback browse-install-dir();
     callback browse-requirements();
     callback browse-wx-index();
+    callback browse-uninstall-dir();
+    callback install-toggled(int, bool);
     callback install();
     callback cancel();
 
@@ -135,7 +151,7 @@ export component FormWindow inherits Window {
                     }
 
                     Text {
-                        text: root.page == 1 ? "Version " + root.version + " · " + root.target-path : "Version " + root.version + " · Choose what to install, then click Install.";
+                        text: root.page == 1 ? "Version " + root.version + " · " + root.target-path : root.uninstall-mode ? "Version " + root.version + " · Tick the installations to remove, then click Uninstall." : "Version " + root.version + " · Choose what to install, then click Install.";
                         color: Theme.muted;
                     }
                 }
@@ -156,7 +172,116 @@ export component FormWindow inherits Window {
                 target-path: root.target-path;
             }
 
-            if root.page == 0: sv := ScrollView {
+            if root.page == 0: HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-bottom: 8px;
+                Segmented {
+                    width: 240px;
+                    first: "Install";
+                    second: "Uninstall";
+                    second-chosen <=> root.uninstall-mode;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+
+            if root.page == 0 && root.uninstall-mode: usv := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                content-height: upage.preferred-height;
+                upage := VerticalLayout {
+                    width: usv.visible-width;
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 6px;
+                    padding-bottom: 18px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    Card {
+                        title: "Installation to remove";
+                        subtitle: "The installations this installer made in the folder you installed into; tick the ones to remove.";
+                        HorizontalLayout {
+                            spacing: 12px;
+                            FieldLabel {
+                                text: "Folder";
+                            }
+
+                            PathField {
+                                text <=> root.uninstall-dir;
+                                placeholder: "/opt/psychopy";
+                                label: "Folder with the installations";
+                                can-browse: root.browse-available;
+                                edited => {
+                                    root.changed();
+                                }
+                                browse => {
+                                    root.browse-uninstall-dir();
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            for item[i] in root.installs: VerticalLayout {
+                                CheckBox {
+                                    text: item.name;
+                                    checked: item.checked;
+                                    enabled: item.removable;
+                                    toggled => {
+                                        root.install-toggled(i, self.checked);
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 28px;
+                                    Hint {
+                                        text: item.detail;
+                                        opacity: item.removable ? 1 : 0.6;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.installs.length == 0: Hint {
+                            text: "No installations made by this installer in this folder. Choose the folder that was set under Location when installing.";
+                        }
+                    }
+
+                    Card {
+                        title: "What to remove";
+                        HorizontalLayout {
+                            spacing: 12px;
+                            OptionTile {
+                                horizontal-stretch: 1;
+                                title: "Only the installations";
+                                subtitle: "Their folders, menu entries, desktop shortcuts and commands. Settings, system packages, uv and its Python stay for other installations.";
+                                selected: !root.remove-everything;
+                                clicked => {
+                                    root.remove-everything = false;
+                                    root.changed();
+                                }
+                            }
+
+                            OptionTile {
+                                horizontal-stretch: 1;
+                                title: "The installations and what they set up";
+                                subtitle: "Also their users' PsychoPy settings, the 'psychopy' group, the limits file, the system packages the installer added, and uv with its Python. Kept while other installations in the folder still use them.";
+                                selected: root.remove-everything;
+                                clicked => {
+                                    root.remove-everything = true;
+                                    root.changed();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.page == 0 && !root.uninstall-mode: sv := ScrollView {
                 vertical-stretch: 1;
                 content-width: self.visible-width;
                 content-height: page.preferred-height;
@@ -729,7 +854,7 @@ export component FormWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: "Installs to";
+                            text: root.uninstall-mode ? "Removes" : "Installs to";
                             color: Theme.muted;
                             vertical-alignment: center;
                         }
@@ -786,7 +911,7 @@ export component FormWindow inherits Window {
                     HorizontalLayout {
                         spacing: 10px;
                         Text {
-                            text: root.first-error != "" ? root.first-error : "Progress, questions and the password prompt then show in this window.";
+                            text: root.first-error != "" ? root.first-error : root.uninstall-mode ? (root.can-install ? "The installer asks once more before it removes anything; progress and the password prompt then show in this window." : "Tick the installations to remove.") : "Progress, questions and the password prompt then show in this window.";
                             color: root.first-error != "" ? Theme.error : Theme.muted;
                             wrap: word-wrap;
                             vertical-alignment: center;
@@ -801,7 +926,7 @@ export component FormWindow inherits Window {
                         }
 
                         Button {
-                            text: "Install";
+                            text: root.uninstall-mode ? "Uninstall" : "Install";
                             primary: true;
                             enabled: root.can-install;
                             clicked => {
@@ -812,6 +937,10 @@ export component FormWindow inherits Window {
                 }
             }
         }
+    }
+
+    changed uninstall-mode => {
+        root.changed();
     }
 
     if Session.question != 0: QuestionOverlay { }

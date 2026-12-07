@@ -3,7 +3,8 @@
 #
 # Usage: gui_build.sh ARCH OUT_DIR
 #   Run in a manylinux_2_28 container, so the binary needs nothing newer than glibc 2.28.
-#   Writes OUT_DIR/psychopy_linux_installer_gui-ARCH.gz and its .sha256.
+#   Writes OUT_DIR/psychopy_linux_installer_gui-ARCH.gz, which the installer downloads, and the plain binary
+#   OUT_DIR/psychopy_linux_installer_gui-ARCH, which users download and start themselves; each with its .sha256.
 set -euo pipefail
 arch="${1:?architecture, e.g. x86_64}"
 out="$(realpath -m "${2:?output directory}")"
@@ -39,5 +40,6 @@ fi
 
 mkdir -p "${out}"
 gzip -9 -n -c "${bin}" >"${out}/${asset}.gz"
-(cd "${out}" && sha256sum "${asset}.gz" >"${asset}.gz.sha256")
+cp "${bin}" "${out}/${asset}"
+(cd "${out}" && sha256sum "${asset}.gz" >"${asset}.gz.sha256" && sha256sum "${asset}" >"${asset}.sha256")
 echo "Built ${asset}.gz: $(du -h "${out}/${asset}.gz" | cut -f1), glibc ${newest}, links: $(readelf -d "${bin}" | sed -n 's/.*\[\(.*\)\]/\1/p' | tr '\n' ' ')"

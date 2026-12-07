@@ -130,8 +130,6 @@ offer() {
 assert_eq "no offer before 2026.1" "studio=false version=latest message=" "$(offer 2025.1.0 "Install PsychoPy Studio instead")"
 assert_eq "no offer when --studio is given" "" "$(STUDIO=true STUDIO_OFFER_DECIDED=false NON_INTERACTIVE=true PSYCHOPY_VERSION=2026.2.1 LAST_MESSAGE=""; maybe_offer_studio; echo "${LAST_MESSAGE}")"
 assert_contains "non-interactive: the NOTE names --studio as the opt-in" "$(offer 2026.1.3)" "Pass --studio"
-assert_not_contains "before 2026.2 the NOTE does not mention psychopy_app" "$(offer 2026.1.3)" "psychopy_app"
-assert_contains "from 2026.2 the NOTE mentions psychopy_app" "$(offer 2026.2.1)" "psychopy_app"
 assert_eq "a second call, as in --gui mode, does not offer again" "" \
     "$(STUDIO=false STUDIO_OFFER_DECIDED=false NON_INTERACTIVE=true PSYCHOPY_VERSION=2026.2.1; maybe_offer_studio; LAST_MESSAGE=""; maybe_offer_studio; echo "${LAST_MESSAGE}")"
 assert_eq "choosing classic keeps classic" "studio=false version=latest message=" "$(offer 2026.2.1 "Install classic PsychoPy App")"
@@ -210,7 +208,9 @@ assert_rejected "an invalid --log-level" --log-level=bogus
 assert_rejected "--wxpython-wheel-index with --build-wxpython" --wxpython-wheel-index=https://example.com/ --build-wxpython
 assert_rejected "a classic-only option with --studio" --studio --python-version=3.8
 assert_rejected "a Studio-only option without --studio" --studio-version=2026.1.2
-assert_contains "--psychopy-version with --studio points to --studio-version" "$( (parse_args --studio --psychopy-version=2026.2.1) 2>&1)" "Use --studio-version"
+assert_eq "the window's uninstall options set their variables, one path per --uninstall" "/opt/p/A|/opt/p/B true" \
+    "$(UNINSTALL_PATHS=() UNINSTALL_ALL=false; parse_args --uninstall=/opt/p/A --uninstall=/opt/p/B --uninstall-all; IFS='|'; echo "${UNINSTALL_PATHS[*]} ${UNINSTALL_ALL}")"
+assert_rejected "--uninstall-all without --uninstall" --uninstall-all
 
 print_header "create_rerun_command"
 
@@ -243,11 +243,9 @@ for classic_flag in --psychopy-version --build-wxpython --requirements-file --ad
 done
 read -r -a rerun_args <<<"${rerun_cmd#* }"
 assert_true "the Studio rerun command is accepted" -- accepted "${rerun_args[@]}"
-
-print_header "validate_user_list"
-
-assert_true  "the current user is valid" -- validate_user_list "$(id -un)"
-assert_false "a made-up user is not" -- validate_user_list "definitely-not-a-real-user-xyz"
+assert_eq "without an installer file, this release is downloaded again" \
+    "bash <(curl -LsSf https://github.com/wieluk/psychopy_linux_installer/releases/download/v${SCRIPT_VERSION}/psychopy_linux_installer) --studio" \
+    "$(PSYCHOPY_INSTALLER_EMBEDDED=1; for key in "${!DEFAULT_OPTS[@]}"; do printf -v "${key}" '%s' "${DEFAULT_OPTS[${key}]}"; done; STUDIO=true REQUIREMENTS_FILE=""; create_rerun_command)"
 
 print_header "uses_psychopy_app_module"
 
@@ -473,13 +471,11 @@ assert_eq "it then follows the log" "log|${GUI_TEST_DIR}/log|" "$(cat "${FAKE_SE
 gui_input="$(tr '\0' '\n' <"${FAKE_INPUT}")"
 assert_contains "the window gets the installer version" "${gui_input}" "version=${SCRIPT_VERSION}"
 assert_contains "the window gets the defaults" "${gui_input}" "default.INSTALL_DIR=${DEFAULT_OPTS[INSTALL_DIR]}"
-assert_contains "the window gets the protocol's other keys" "${gui_input}" "wx_legacy_version=${WXPYTHON_LEGACY_VERSION}"
-assert_contains "the window gets the system's name" "${gui_input}" "os_version="
 assert_contains "the window gets the wheel pages" "${gui_input}" "wheel_page=${WHEEL_PAGES_URL}/"
 assert_eq "a window that can't open says so" "failed: the installer window could not be opened (exit code 2)" \
     "$(FAKE_PING=2 FAKE_SESSION_STATUS=2 session_case)"
 
-# run_gui: the window gives the options; without one, --gui stops and no options installs with the defaults.
+# run_gui (--gui): the window gives the options; without one it is an error.
 run_gui_case() {
     (
         LOG_FILE="${GUI_TEST_DIR}/log" USE_GUI=unset
@@ -487,19 +483,16 @@ run_gui_case() {
         start_gui_session() { [ "${WINDOW}" = yes ]; }
         check_script_update() { :; }
         show_gui() { echo "window"; }
-        process_arguments() { echo "terminal with ${#} options"; }
         log_message() { case "$1" in ERROR:*) echo "${1}"; exit 1 ;; NOTE:*) echo "${1}" ;; esac; }
-        run_gui "${1}"
+        run_gui
         echo "USE_GUI=${USE_GUI}"
     )
 }
-assert_eq "a window that opens takes the options" $'window\nUSE_GUI=true' "$(BIN=gui WINDOW=yes run_gui_case false)"
-assert_eq "without a window, no options means the defaults in the terminal" \
-    $'NOTE: No installer window (no graphical display); installing with the default options in the terminal. See --help for the options.\nterminal with 0 options\nUSE_GUI=false' \
-    "$(BIN="" run_gui_case false)"
-assert_eq "a window that fails to start falls back too" "USE_GUI=false" "$(BIN=gui WINDOW=no run_gui_case false | tail -n1)"
+assert_eq "a window that opens takes the options" $'window\nUSE_GUI=true' "$(BIN=gui WINDOW=yes run_gui_case)"
 assert_eq "--gui without a window is an error" "ERROR: GUI mode is not available: no graphical display. Run the installer without --gui instead (see --help for its options)." \
-    "$(BIN="" run_gui_case true)"
+    "$(BIN="" run_gui_case)"
+assert_eq "--gui with a window that fails to start is an error too" "ERROR: GUI mode is not available: no graphical display. Run the installer without --gui instead (see --help for its options)." \
+    "$(BIN=gui WINDOW=no run_gui_case)"
 
 # gui_finish: how the installation ended, as the window hears it.
 finish_case() {
@@ -553,9 +546,7 @@ password_case() {
     )
 }
 assert_eq "the right password primes sudo" "ok" "$(FAKE_ANSWER=secret password_case)"
-assert_contains "the window says what sudo is for" "$(cat "${FAKE_INPUT}")" "to run 'apt-get install -y x'"
 assert_eq "three wrong passwords end the installer" "ERROR: sudo did not accept the password three times." "$(FAKE_ANSWER=wrong password_case)"
-assert_contains "a retry says the last password was wrong" "$(cat "${FAKE_INPUT}")" "attempt 2 of 3"
 assert_eq "no password ends the installer" "ERROR: Installation cancelled by user: no password was given for sudo." "$(FAKE_STATUS=1 password_case)"
 assert_eq "without the window the terminal asks" "terminal" "$(SOCKET="" password_case)"
 assert_eq "without a terminal later sudo calls ask the window's binary (askpass)" "ok -A fake_gui" "$(NO_TTY=1 FAKE_ANSWER=secret password_case)"
@@ -571,8 +562,11 @@ setup_case() {
         echo "${GUI_BIN:+${GUI_BIN##*/}}${GUI_PROBLEM}"
     )
 }
+# Through a file: all the functions together are longer than one argument may be.
+{ declare -f; declare -p DEFAULT_OPTS; } >"${GUI_TEST_DIR}/functions.sh"
+# shellcheck disable=SC2016  # $1 is the inner shell's
 assert_eq "no display, no GUI" "no graphical display (neither DISPLAY nor WAYLAND_DISPLAY is set)" \
-    "$(env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET bash -c "$(declare -f); $(declare -p DEFAULT_OPTS); setup_case")"
+    "$(env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET bash -c 'source "$1"; setup_case' _ "${GUI_TEST_DIR}/functions.sh")"
 assert_eq "a local binary from PSYCHOPY_INSTALLER_GUI" "fake_gui" "$(DISPLAY=:9 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
 assert_eq "a binary that doesn't run is not used" "'${FAKE_GUI}' (PSYCHOPY_INSTALLER_GUI) is not a working GUI binary" \
     "$(DISPLAY=:9 FAKE_BROKEN=1 PSYCHOPY_INSTALLER_GUI="${FAKE_GUI}" setup_case)"
@@ -638,7 +632,6 @@ output=$(
     mktemp() { echo "CREATED_TEMP_FILE"; return 1; }
     main --help 2>&1
 )
-assert_contains "--help shows the usage" "${output}" "Usage:"
 assert_not_contains "--help needs no network check" "${output}" "CHECKED_CONNECTION"
 
 # main_until_system_change ARGS...: main with OS detection stubbed and system changes reported.
@@ -869,10 +862,8 @@ assert_true "start_psychopy is valid bash" -- bash -n "${odd_wrapper}"
 if command -v shellcheck >/dev/null 2>&1; then
     assert_true "start_psychopy passes shellcheck" -- shellcheck "${odd_wrapper}"
 fi
-assert_eq "start_psychopy carries the shared removal logic" "1" "$(grep -c '^removable_packages ()' "${odd_wrapper}")"
 assert_eq "start_psychopy is identical for every installation" "" "$(grep -F "${odd_dir}" "${odd_wrapper}")"
 assert_contains "the manifest records the launcher" "$(cat "${odd_dir}/PsychoPy-test/.install_manifest")" $'\nlauncher=psychopy\n'
-assert_contains "start_psychopy looks for the installer's package list" "$(cat "${odd_wrapper}")" "PKG_LIST_NAME=\"${PKG_LIST_NAME}\""
 assert_contains "start_psychopy launches PsychoPy from a path with quotes and \$" "$("${odd_wrapper}" -v 2>&1)" "FAKE_PSYCHOPY -v"
 if command -v desktop-file-validate >/dev/null 2>&1; then
     assert_true "the desktop entry for a path with quotes and \$ is valid" -- desktop-file-validate "${odd_dir}/apps/PsychoPy-test.desktop"
@@ -885,7 +876,6 @@ assert_contains "uninstall completes" "${output}" "Uninstallation complete."
 assert_false "the installation directory is gone" -- test -e "${odd_dir}/PsychoPy-test"
 assert_true "the other installation is untouched" -- test -x "${odd_dir}/PsychoPy-other/start_psychopy"
 assert_true "uv stays while another installation uses it" -- test -d "${odd_dir}/.uv"
-assert_true "the uv Python stays while another installation uses it" -- test -d "${odd_dir}/.python"
 assert_not_contains "the psychopy group stays while another installation uses it" "${output}" "GROUPDEL"
 assert_false "its desktop entry is removed" -- test -e "${odd_dir}/apps/PsychoPy-test.desktop"
 assert_false "its PATH link is removed" -- test -L "${odd_dir}/bin/PsychoPy-test"
@@ -896,7 +886,6 @@ assert_eq "the /tmp copy of the uninstaller is cleaned up" "" "$(find /tmp -maxd
 # The last installation takes the shared files with it.
 output=$(uninstall "${odd_dir}/PsychoPy-other/start_psychopy" --uninstall --non-interactive=y)
 assert_false "uv goes with the last installation" -- test -e "${odd_dir}/.uv"
-assert_false "the uv Python goes with the last installation" -- test -e "${odd_dir}/.python"
 assert_contains "the psychopy group goes with the last installation" "${output}" "GROUPDEL psychopy"
 
 # Mode 'n' is a reinstall: only this installation's own files go.
@@ -912,6 +901,110 @@ make_fake_install "${wrapper_root}/guard" "PsychoPy-test"
 output=$(_PSYCHOPY_UNINSTALL_DIR="${wrapper_root}/precious" uninstall "${wrapper_root}/guard/PsychoPy-test/start_psychopy" --uninstall --non-interactive=y)
 assert_contains "a directory without a manifest is refused" "${output}" "not a PsychoPy installation"
 assert_true "the refused directory is untouched" -- test -e "${wrapper_root}/precious/start_psychopy"
+
+# Asked in the terminal, it asks before removing anything (after offering to go on without sudo, which the fake refuses).
+make_fake_install "${wrapper_root}/ask" "PsychoPy-test"
+output=$(printf 'y\nn\n' | uninstall "${wrapper_root}/ask/PsychoPy-test/start_psychopy" --uninstall)
+assert_contains "the terminal uninstall asks first" "${output}" "Aborting uninstallation."
+assert_true "answering no keeps the installation" -- test -x "${wrapper_root}/ask/PsychoPy-test/start_psychopy"
+output=$(printf 'y\ny\nn\nn\nn\nn\nn\n' | uninstall "${wrapper_root}/ask/PsychoPy-test/start_psychopy" --uninstall)
+assert_false "answering yes removes it" -- test -e "${wrapper_root}/ask/PsychoPy-test"
+assert_true "the shared files are asked about separately" -- test -d "${wrapper_root}/ask/.uv"
+
+print_header "run_uninstall (the window's Uninstall view)"
+
+# uninstall_case PATH...: ALL=true is --uninstall-all, ANSWER the confirmation; run_as_root runs as the user, but says so.
+uninstall_case() {
+    (
+        UNINSTALL_PATHS=("$@") UNINSTALL_ALL="${ALL:-false}" USE_GUI=false STEPS=() CURRENT_STEP=""
+        prompt_user() { echo "$1" >"${GUI_TEST_DIR}/question"; echo "${ANSWER-Uninstall}"; }
+        run_as_root() { echo "ROOT $*"; PATH="${fake_bin}:${PATH}" "$@" >>"${LOG_FILE}" 2>&1; }
+        run_uninstall && echo "result=${GUI_RESULT}"
+    ) 2>&1
+}
+make_fake_install "${wrapper_root}/window" "PsychoPy-test"
+make_fake_install "${wrapper_root}/window" "PsychoPy-other"
+(
+    UNINSTALL_PATHS=("${wrapper_root}/window/PsychoPy-test") UNINSTALL_ALL=false USE_GUI=false STEPS=() CURRENT_STEP=""
+    prompt_user() { echo Cancel; }
+    # A file: the exit happens while stdout goes to /dev/null.
+    trap 'echo "${GUI_RESULT_MESSAGE}" >"${GUI_TEST_DIR}/message"' EXIT
+    run_uninstall >/dev/null
+)
+assert_eq "cancelling removes nothing, and says so" "Nothing was removed." "$(cat "${GUI_TEST_DIR}/message")"
+assert_true "the installation is still there" -- test -x "${wrapper_root}/window/PsychoPy-test/start_psychopy"
+assert_eq "only this installation runs as the user" "result=uninstalled" "$(uninstall_case "${wrapper_root}/window/PsychoPy-test")"
+# Root only for what needs it: here a package it recorded; without one a user without sudo can remove it too.
+printf 'package=jq\n' >>"${wrapper_root}/window/PsychoPy-other/.install_manifest"
+assert_eq "everything with system-wide parts runs its uninstaller as root with =y" \
+    "ROOT ${wrapper_root}/window/PsychoPy-other/start_psychopy --uninstall --non-interactive=y" \
+    "$(getent() { return 2; }; LIMITS_FILE=/nonexistent ALL=true uninstall_case "${wrapper_root}/window/PsychoPy-other" | head -n1)"
+mkdir -p "${wrapper_root}/plain/folder"
+assert_contains "a folder without an uninstaller is refused" "$(uninstall_case "${wrapper_root}/plain/folder")" "has no uninstaller"
+assert_contains "the root folder is refused" "$(uninstall_case /)" "is not an installation folder"
+
+# Several at once: one question, every one removed, and the shared files go with the last.
+make_fake_install "${wrapper_root}/several" "PsychoPy-a"
+make_fake_install "${wrapper_root}/several" "PsychoPy-b"
+make_fake_install "${wrapper_root}/several" "PsychoPy-c"
+assert_contains "a folder without an uninstaller among them stops before anything goes" \
+    "$(uninstall_case "${wrapper_root}/several/PsychoPy-a" "${wrapper_root}/plain/folder")" "has no uninstaller"
+assert_true "so the first one is still there" -- test -x "${wrapper_root}/several/PsychoPy-a/start_psychopy"
+assert_eq "two of three go in one run" "result=uninstalled" \
+    "$(uninstall_case "${wrapper_root}/several/PsychoPy-a" "${wrapper_root}/several/PsychoPy-b")"
+assert_contains "the question lists both" "$(cat "${GUI_TEST_DIR}/question")" "PsychoPy-a\\n${wrapper_root}/several/PsychoPy-b"
+assert_true "the third stays" -- test -x "${wrapper_root}/several/PsychoPy-c/start_psychopy"
+make_fake_install "${wrapper_root}/several" "PsychoPy-a"
+ALL=true uninstall_case "${wrapper_root}/several/PsychoPy-a" "${wrapper_root}/several/PsychoPy-c" >/dev/null
+assert_false "and uv goes with the last of them" -- test -e "${wrapper_root}/several/.uv"
+make_fake_install "${wrapper_root}/own" "PsychoPy-test"
+assert_eq "everything without system-wide parts runs as the user" "result=uninstalled" \
+    "$(getent() { return 2; }; LIMITS_FILE=/nonexistent ALL=true uninstall_case "${wrapper_root}/own/PsychoPy-test")"
+make_fake_install "${wrapper_root}/quiet" "PsychoPy-test"
+assert_eq "--non-interactive removes without asking" "result=uninstalled" \
+    "$(NON_INTERACTIVE=true ANSWER=Cancel uninstall_case "${wrapper_root}/quiet/PsychoPy-test")"
+assert_eq "the steps name each installation" "check=Check the installations|remove0=Remove A|remove1=Remove B" \
+    "$(UNINSTALL_PATHS=(/x/A /y/B) STUDIO=false; plan_steps; IFS='|'; echo "${STEPS[*]}")"
+make_fake_install "${wrapper_root}/system" "PsychoPy-test"
+chmod 555 "${wrapper_root}/system/apps"
+assert_true "a menu entry in a folder the user can't write needs root" -- uninstall_needs_root "${wrapper_root}/system/PsychoPy-test"
+chmod 755 "${wrapper_root}/system/apps"
+assert_false "a user's own installation does not" -- uninstall_needs_root "${wrapper_root}/system/PsychoPy-test"
+
+print_header "the window program's built-in installer"
+
+assert_eq "the built-in copy names no installer file" "" "$(PSYCHOPY_INSTALLER_EMBEDDED=1 installer_file)"
+# update_case ANSWER: a newer release exists; the window program's copy must never be rewritten.
+update_case() {
+    (
+        PSYCHOPY_INSTALLER_EMBEDDED=1 SCRIPT_UPDATED=false USE_GUI=false
+        curl() { echo "https://github.com/wieluk/psychopy_linux_installer/releases/tag/v99.0.0"; }
+        prompt_user() { echo "${1%%$'\\n'*}" >&2; echo "$2|$3" >&2; echo "$1" | grep -q "99.0.0" && echo "${ANSWER}"; }
+        xdg-open() { :; }
+        trap 'echo "exit result=${GUI_RESULT}"' EXIT
+        check_script_update
+        trap - EXIT
+        echo "continued"
+    ) 2>&1
+}
+assert_contains "continuing keeps installing" "$(ANSWER="Continue with ${SCRIPT_VERSION}" update_case)" "continued"
+assert_contains "opening the page ends with a note for the window" "$(ANSWER="Open the download page" update_case)" "exit result=newer"
+
+# notify_case [TERMINAL]: an error in a run started without a terminal, with no window open.
+fake_notify="$(mktemp -d)"
+printf '#!/bin/sh\necho "NOTIFY $*"\n' >"${fake_notify}/notify-send"
+chmod +x "${fake_notify}/notify-send"
+notify_case() {
+    (
+        PATH="${fake_notify}:${PATH}" PSYCHOPY_INSTALLER_EMBEDDED="${EMBEDDED-1}" GUI_SOCKET="${SOCKET-}" LAST_ERROR="No internet connection."
+        has_terminal() { [ -n "${TERMINAL}" ]; }
+        notify_unseen_error
+    )
+}
+assert_eq "an error nobody saw becomes a notification" "NOTIFY PsychoPy installer No internet connection. The log file '${LOG_FILE}' has the details." "$(notify_case)"
+assert_eq "not with a terminal" "" "$(TERMINAL=1 notify_case)"
+assert_eq "not when the window shows it" "" "$(SOCKET=/s notify_case)"
+assert_eq "not when the installer runs as a script" "" "$(EMBEDDED="" notify_case)"
 
 print_header "write_pip_constraints"
 

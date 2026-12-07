@@ -1,5 +1,6 @@
-//! The window of psychopy_linux_installer, which downloads, runs and deletes this binary; it installs nothing
-//! itself. `session` is the window for a whole installation, `send` how the installer talks to it.
+//! The window of psychopy_linux_installer; it installs nothing itself. The installer downloads, runs and deletes
+//! this binary, or this binary runs the installer built into it (no arguments, e.g. a double-click; launcher.rs).
+//! `session` is the window for a whole installation, `send` how the installer talks to it.
 //!
 //! Exit codes: 0 done, 1 cancelled (`send`), 2 no window (or none answered), 3 wrong usage.
 
@@ -19,10 +20,12 @@ mod desktop;
 mod dialog;
 mod fetch;
 mod form;
+mod launcher;
 mod location;
 mod model;
 mod protocol;
 mod session;
+mod uninstall;
 mod versions;
 mod wheel;
 
@@ -44,13 +47,14 @@ const X11_RETRY_ENV: &str = "PSYCHOPY_INSTALLER_GUI_X11_RETRY";
 
 const USAGE: &str = "\
 Usage:
+  psychopy_linux_installer_gui        Install PsychoPy in a window, with the installer built into this program
   psychopy_linux_installer_gui session --socket=PATH [--installer-pid=PID] < KEY=VALUE pairs, NUL-separated
   psychopy_linux_installer_gui session --smoke-test < KEY=VALUE pairs
   psychopy_linux_installer_gui send --socket=PATH -- REQUEST [ARG...]
   psychopy_linux_installer_gui --version | --help
 
 --smoke-test shows the window for a moment and exits; 'preview=...' in the input picks what it shows.
-Meant to be run by psychopy_linux_installer, not by hand.";
+session and send are meant to be run by psychopy_linux_installer, not by hand.";
 
 struct Request {
     mode: String,
@@ -149,7 +153,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "{}",
+                launcher::installer_version().unwrap_or(env!("CARGO_PKG_VERSION"))
+            );
             return ExitCode::SUCCESS;
         }
         Some("--help" | "-h") => {
@@ -161,6 +168,7 @@ fn main() -> ExitCode {
         _ if let Some(socket) = env::var_os(ASKPASS_ENV) => {
             return session::send(&PathBuf::from(socket), &["askpass".to_string()]);
         }
+        None => return launcher::run(),
         _ => {}
     }
 
@@ -215,7 +223,7 @@ mod tests {
     use super::*;
 
     fn strings(args: &[&str]) -> Vec<String> {
-        args.iter().map(|s| s.to_string()).collect()
+        args.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]

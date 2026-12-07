@@ -1,7 +1,7 @@
 // The installation: steps, progress, log, result, and the questions over it.
 
 import { Button, ListView, ProgressIndicator, Spinner } from "std-widgets.slint";
-import { Badge, Panel, Theme } from "common.slint";
+import { Badge, Panel, Segmented, Theme } from "common.slint";
 import { ChoiceItem, ChoosePanel, EntryPanel, WheelFolder, WheelPanel } from "dialog.slint";
 
 export struct StepItem {
@@ -38,6 +38,8 @@ export global Session {
     in property <string> result-title;
     in property <string> result-text;
     in property <bool> can-start;
+    // Removing an installation instead of making one, for the wording.
+    in property <bool> uninstalling;
     callback open-log();
     callback start-psychopy();
     callback close();
@@ -176,52 +178,6 @@ component LogList inherits ListView {
     }
 }
 
-// Two choices side by side.
-component Segmented inherits Rectangle {
-    in property <string> first;
-    in property <string> second;
-    in-out property <bool> second-chosen;
-    height: 30px;
-    border-radius: 6px;
-    background: Theme.window;
-    border-width: 1px;
-    border-color: Theme.card-border;
-
-    HorizontalLayout {
-        padding: 2px;
-        spacing: 2px;
-        for label[i] in [root.first, root.second]: segment := Rectangle {
-            property <bool> chosen: (i == 1) == root.second-chosen;
-            border-radius: 4px;
-            background: self.chosen ? Theme.card : touch.has-hover ? Theme.hover : transparent;
-            drop-shadow-blur: self.chosen ? 2px : 0px;
-            drop-shadow-color: #00000030;
-            accessible-role: radio-button;
-            accessible-checked: self.chosen;
-            accessible-label: label;
-            accessible-action-default => {
-                root.second-chosen = i == 1;
-            }
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                Text {
-                    text: label;
-                    font-size: 12px;
-                    color: segment.chosen ? Theme.text : Theme.muted;
-                    font-weight: segment.chosen ? 600 : 400;
-                    vertical-alignment: center;
-                }
-            }
-            touch := TouchArea {
-                clicked => {
-                    root.second-chosen = i == 1;
-                }
-            }
-        }
-    }
-}
-
 export component ProgressPage inherits VerticalLayout {
     in property <string> target-path;
     property <bool> log-copied;
@@ -289,7 +245,7 @@ export component ProgressPage inherits VerticalLayout {
                     if Session.state == 0 || Session.state == 4: VerticalLayout {
                         spacing: 10px;
                         Text {
-                            text: Session.state == 4 ? "Stopping the installation…" : Session.activity == "" ? "Starting…" : Session.activity;
+                            text: Session.state == 4 ? (Session.uninstalling ? "Stopping the uninstallation…" : "Stopping the installation…") : Session.activity == "" ? "Starting…" : Session.activity;
                             wrap: word-wrap;
                             color: Theme.text;
                             font-weight: 600;
@@ -462,7 +418,7 @@ export component ProgressPage inherits VerticalLayout {
             }
 
             if Session.state == 0: Button {
-                text: "Stop installation";
+                text: Session.uninstalling ? "Stop uninstallation" : "Stop installation";
                 clicked => {
                     Session.stop();
                 }
