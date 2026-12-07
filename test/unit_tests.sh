@@ -915,10 +915,20 @@ assert_true "the refused directory is untouched" -- test -e "${wrapper_root}/pre
 
 print_header "write_pip_constraints"
 
-constraints_case() { (WORK_DIR="$(mktemp -d)" PSYCHOPY_VERSION="$1" PYTHON_VERSION="$2"; write_pip_constraints; tr '\n' ' ' <"${UV_CONSTRAINT}"); }
+# constraints_case PSYCHOPY PYTHON [REQUIREMENTS_FILE_PACKAGES]
+constraints_case() {
+    (
+        WORK_DIR="$(mktemp -d)" PSYCHOPY_VERSION="$1" PYTHON_VERSION="$2" REQUIREMENTSFILE_PACKAGES="${3:-}" UV_CONSTRAINT=""
+        write_pip_constraints
+        [ -z "${UV_CONSTRAINT}" ] || tr '\n' ' ' <"${UV_CONSTRAINT}"
+    )
+}
 assert_eq "current PsychoPy only caps setuptools" "setuptools<82 " "$(constraints_case 2026.2.5 3.10)"
 assert_eq "old PsychoPy on Python 3.8 pins numpy, pandas and ffpyplayer" "setuptools<82 numpy<2 pandas<2 ffpyplayer==4.5.2 " "$(constraints_case 2022.2.5 3.8)"
 assert_eq "Python 3.9 keeps numpy<2" "setuptools<82 numpy<2 " "$(constraints_case 2024.2.4 3.9.13)"
+assert_eq "an exact pin in the requirements file wins over a cap" "numpy<2 " \
+    "$(constraints_case 2024.2.4 3.9.13 "numpy-quaternion==1.0,setuptools==84.2.1,numpy>=1.0")"
+assert_eq "with every cap pinned no constraints file is used" "" "$(constraints_case 2026.2.5 3.10 "setuptools==84.2.1")"
 
 print_header "uv download"
 
