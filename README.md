@@ -130,7 +130,7 @@ This removes the installation with its shortcuts and command, and asks before re
 ## Troubleshooting
 
 - Make sure your package manager works and isn't locked by another process.
-- If the prebuilt wxPython doesn't work, retry with `--build-wxpython`. Building takes 30 minutes or more and needs about 4 GB free in `/tmp`.
+- If the prebuilt wxPython doesn't work, retry with `--build-wxpython`. Building takes 30 minutes or more and needs about 4 GB free in the installation folder.
 - On RHEL, Rocky or Alma Linux, enable EPEL (`sudo dnf install epel-release && sudo crb enable`) and re-run the installer: some packages, and from version 10 on WebKitGTK, are only there.
 - Check the log file; its path is shown in the terminal.
 - Search the [existing issues](https://github.com/wieluk/psychopy_linux_installer/issues?q=is%3Aissue) before opening a new one.

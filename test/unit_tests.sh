@@ -95,6 +95,24 @@ assert_contains "an Ubuntu derivative is offered a wheel index" "$(suggestion po
 assert_contains "so is Arch, which sets no ID_LIKE" "$(suggestion arch "")" "--wxpython-wheel-index=${WX_EXTRAS_URL}/ubuntu-24.04/"
 assert_contains "other systems are told to browse the wheels" "$(suggestion fedora "")" "Browse available wheels"
 
+print_header "check_build_space"
+
+# build_space FREE_BYTES [ANSWER]: without ANSWER it runs non-interactively.
+build_space() {
+    (
+        FREE="$1" ANSWER="$2" NON_INTERACTIVE=true LAST_MESSAGE=""
+        [ -n "${ANSWER}" ] && NON_INTERACTIVE=false
+        df() { printf 'Avail\n%s\n' "${FREE}"; }
+        prompt_user() { echo "${ANSWER}"; }
+        check_build_space /x && echo "go on: ${LAST_MESSAGE}"
+    ) 2>&1
+}
+assert_eq "4 GB is enough" "go on: " "$(build_space 4000000000)"
+assert_contains "less warns without asking" "$(build_space 3700000000)" "WARNING: Only 3.7 GB free in '/x'"
+assert_contains "3.99 GB is not rounded up to enough" "$(build_space 3990000000)" "Only 3.9 GB free"
+assert_eq "the user can build anyway" "go on: " "$(build_space 3700000000 "Build anyway")"
+assert_contains "or cancel" "$(build_space 3700000000 "Cancel installation")" "Installation cancelled by user"
+
 print_header "maybe_offer_studio"
 
 prompt_user() { echo "${ANSWER}"; }
@@ -300,7 +318,7 @@ wheel_cache_tmp=$(mktemp -d)
 run_wheel_cache() {
     (
         export TMPDIR="${wheel_cache_tmp}"
-        WXPYTHON_WHEEL_CACHE_DIR="${wheel_cache_tmp}/wxpython-wheels" UV_INSTALL_DIR="/uv" PSYCHOPY_DIR="/venv" \
+        WXPYTHON_WHEEL_CACHE_DIR="${wheel_cache_tmp}/wxpython-wheels" UV_INSTALL_DIR="/uv" PSYCHOPY_DIR="${wheel_cache_tmp}/venv" \
             OS_VERSION="${2}" PYTHON_VERSION="${3}" WXPYTHON_VERSION="4.3.1" BUILD_WXPYTHON=false NON_INTERACTIVE=true \
             WORK_DIR="${wheel_cache_tmp}/work"
         set_shared_permissions() { :; }
@@ -334,6 +352,7 @@ assert_contains "the source build produces a wheel file instead of installing th
 assert_contains "the source build installs the built wheel" "${output}" "UV: pip install ${wheel_cache_tmp}/"
 assert_true "the built wheel is kept in the per-OS cache" -- \
     test -f "${wheel_cache_tmp}/wxpython-wheels/cachyos-rolling/wxpython-4.3.1-cp310-cp310-linux_x86_64.whl"
+assert_eq "the build folder in the installation is removed afterwards" "" "$(ls -A "${wheel_cache_tmp}/venv")"
 output=$(run_wheel_cache install_wxpython_from_local_cache cachyos-rolling 3.10)
 assert_contains "a reinstall finds the kept wheel" "${output}" "RC=0"
 assert_contains "a reinstall installs from the per-OS cache" "${output}" "--find-links ${wheel_cache_tmp}/wxpython-wheels/cachyos-rolling"

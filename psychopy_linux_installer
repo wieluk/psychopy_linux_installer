@@ -109,6 +109,7 @@ cleanup() {
         log_message "INFO: Cleaning up temporary paths..."
         sudo_wrapper rm -rf "${WORK_DIR}"
     fi
+    [ -n "${WXPYTHON_BUILD_DIR}" ] && sudo_wrapper rm -rf "${WXPYTHON_BUILD_DIR}"
     [ -n "${GUI_SOCKET_DIR}" ] && rm -rf "${GUI_SOCKET_DIR}"
 
     [ -n "${SUDO_KEEPALIVE_PID}" ] && kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null
@@ -2136,36 +2137,34 @@ install_wxpython_build_deps() {
     install_dependencies wxpython_deps
 }
 
-# The build needs about 4GB free in /tmp; offers to grow a tmpfs until the next reboot.
-check_tmp_space() {
-    local free_gb new_size
-    free_gb=$(df -B1G --output=avail /tmp 2>/dev/null | tail -n1 | tr -d ' ')
-    [[ "${free_gb}" =~ ^[0-9]+$ ]] && ((free_gb < 4)) || return 0
+# The build needs about 4 GB in its folder; asks before going on with less.
+check_build_space() {
+    local dir="${1}" free free_text
+    free=$(df -B1 --output=avail "${dir}" 2>/dev/null | tail -n1 | tr -d ' ')
+    [[ "${free}" =~ ^[0-9]+$ ]] && ((free < 4 * 1000 ** 3)) || return 0
+    free_text=$(awk -v b="${free}" 'BEGIN { printf "%.1f", int(b / 1000 ^ 2 / 100) / 10 }')
     if [ "${NON_INTERACTIVE}" = true ]; then
-        log_message "WARNING: '/tmp' only has '${free_gb}GB' free. wxPython build may fail. Please increase your '/tmp' with 'sudo mount -o remount,size=8G /tmp' if build fails."
+        log_message "WARNING: Only ${free_text} GB free in '${dir}'; building wxPython needs about 4 GB and may fail."
         return 0
     fi
-    new_size=$(prompt_user "/tmp has only ${free_gb} GB free\n\nBuilding wxPython needs about 4 GB there and may fail with less. Make /tmp larger until the next reboot?" \
-        "Increase to 8 GB" "Increase to 4 GB" "Continue as it is")
-    new_size="${new_size//[^48]/}"
-    [ -n "${new_size}" ] || return 0
-    if sudo_wrapper mount -o remount,size="${new_size}"G /tmp; then
-        log_message "INFO: /tmp size increased to ${new_size}GB until next reboot."
-    else
-        log_message "WARNING: Failed to increase /tmp size. Continuing with current size."
-    fi
+    [ "$(prompt_user "Only ${free_text} GB free for the build\n\nBuilding wxPython needs about 4 GB in '${dir}' and may fail with less." \
+        "Build anyway" "Cancel installation")" = "Build anyway" ] || cancel_installation
 }
 
 build_wxpython() {
     local sdist_url wx_src sip_constraint built_wheel cache_dir
     local -a install_args=()
-    local build_dir="${WORK_DIR}/wxpython-build"
+    # On disk next to the installation, not in /tmp: a RAM-backed /tmp is often smaller than the build, or limited per user.
+    local build_dir="${PSYCHOPY_DIR}/.wxpython-build"
     local src_dir="${build_dir}/src" wheel_out="${build_dir}/wheel" typing_extensions_dir="${build_dir}/typing_extensions"
     local build_constraints="${build_dir}/constraints.txt"
 
     start_step wxpython "Building from source, which takes 30 minutes or more"
     install_wxpython_build_deps
-    check_tmp_space
+    WXPYTHON_BUILD_DIR="${build_dir}"
+    rm -rf "${build_dir}"
+    mkdir -p "${build_dir}/tmp"
+    check_build_space "${build_dir}"
 
     # The built wheel is always fresh, so only reinstalling over an existing wxPython needs forcing.
     [ "${BUILD_WXPYTHON}" = true ] && install_args=(--force-reinstall)
@@ -2202,7 +2201,7 @@ build_wxpython() {
 
     log_message "INFO: Building wxPython ${WXPYTHON_VERSION} from source. This might take a while ..."
     # A wheel file rather than installing the source directory, so it can be cached for reinstalls.
-    PYTHONPATH="${typing_extensions_dir}${PYTHONPATH:+:${PYTHONPATH}}" log uv build "${wx_src}" --wheel -o "${wheel_out}" --python "${PSYCHOPY_DIR}/.venv/bin/python" --build-constraints "${build_constraints}" || log_message "ERROR: Building wxPython from source failed. This is most commonly caused by insufficient free space on /tmp; check that first."
+    PYTHONPATH="${typing_extensions_dir}${PYTHONPATH:+:${PYTHONPATH}}" TMPDIR="${build_dir}/tmp" log uv build "${wx_src}" --wheel -o "${wheel_out}" --python "${PSYCHOPY_DIR}/.venv/bin/python" --build-constraints "${build_constraints}" || log_message "ERROR: Building wxPython from source failed. This is most commonly caused by too little free space; check that '${build_dir}' has about 4 GB."
     built_wheel=$(find "${wheel_out}" -maxdepth 1 -type f -iname "wxpython-*.whl" | head -n1)
     [ -n "${built_wheel}" ] || log_message "ERROR: The wxPython build finished but produced no wheel in '${wheel_out}'."
     log uv pip install "${install_args[@]}" "${built_wheel}" || log_message "ERROR: Installing the built wxPython wheel '${built_wheel}' failed."
@@ -2216,6 +2215,7 @@ build_wxpython() {
     else
         log_message "WARNING: Could not keep the built wxPython wheel in '${cache_dir}'; the next install will build it again."
     fi
+    rm -rf "${build_dir}"
 }
 
 # ==================== PSYCHOPY CONFIGURATION ====================
@@ -3020,7 +3020,7 @@ main() {
     PKG_MANAGER_PERMISSION=false PSYCHOPY_GIT_TAG=false SUDO_KEEPALIVE_PID="" SUDO_CAN_PRESERVE_ENV="" USE_GUI=false
     STEPS=() CURRENT_STEP="" LAST_ACTIVITY=""
     GUI_BIN="" GUI_PROBLEM="" GUI_ASKPASS="" GUI_DIRS=() GUI_SOCKET="" GUI_SOCKET_DIR="" GUI_RESULT="" GUI_RESULT_MESSAGE="" GUI_START_COMMAND=""
-    STUDIO=false STUDIO_OFFER_DECIDED=false PKG_MANAGER_UPDATED=false BUILD_DEPS_READY=false SCRIPT_UPDATED=false WXPYTHON_BUILT=false
+    STUDIO=false STUDIO_OFFER_DECIDED=false PKG_MANAGER_UPDATED=false BUILD_DEPS_READY=false SCRIPT_UPDATED=false WXPYTHON_BUILT=false WXPYTHON_BUILD_DIR=""
 
     # Answered before anything is created or checked, so they work offline and leave nothing behind in /tmp.
     for arg in "${@}"; do
