@@ -1,5 +1,4 @@
-//! The form's Uninstall view: installations made by this installer in a folder, and the arguments that have the
-//! installer remove the ticked ones, each with its own `start_psychopy --uninstall --non-interactive=y|n`.
+//! The Uninstall view: installations in a folder and the installer arguments that remove them.
 
 use std::fs;
 use std::path::Path;
@@ -11,8 +10,7 @@ pub struct Installation {
     pub path: String,
     /// What the list shows below the name.
     pub detail: String,
-    /// Its `start_psychopy` can uninstall without asking (`--uninstall` and `--non-interactive`), as the installer
-    /// checks before it runs it.
+    /// Its `start_psychopy` supports `--uninstall --non-interactive`.
     pub removable: bool,
 }
 
@@ -79,8 +77,7 @@ pub fn args(paths: &[&str], everything: bool) -> Vec<String> {
     args
 }
 
-/// The command the installer runs for one installation, for the form's command line; removing what it set up
-/// (group, limits file, packages) takes sudo.
+/// The uninstall command shown in the form; removing everything takes sudo.
 pub fn command(path: &str, everything: bool) -> Vec<String> {
     let mut command = Vec::new();
     if everything {

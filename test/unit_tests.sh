@@ -392,7 +392,7 @@ print_header "installer GUI"
 
 GUI_TEST_DIR="${TMPDIR}/gui-test"
 mkdir -p "${GUI_TEST_DIR}"
-# A stand-in for the GUI binary: answers --version (unless FAKE_BROKEN), records what the window gets, and replies as FAKE_* say.
+# Fake GUI binary: records requests and replies as FAKE_* say.
 FAKE_GUI="${GUI_TEST_DIR}/fake_gui"
 cat >"${FAKE_GUI}" <<'FAKE'
 #!/bin/bash
@@ -687,7 +687,7 @@ assert_eq "an installed alternative counts even if no repository offers it" "sdl
 
 print_header "install_packages"
 
-# The install pulls in systemd along with the two requested packages; only those two may be recorded for removal.
+# Only the two requested packages are recorded, not the systemd pulled in with them.
 output=$(
     # shellcheck source=/dev/null  # the real install_packages, not the stub
     source "${INSTALLER}"
@@ -902,7 +902,7 @@ output=$(_PSYCHOPY_UNINSTALL_DIR="${wrapper_root}/precious" uninstall "${wrapper
 assert_contains "a directory without a manifest is refused" "${output}" "not a PsychoPy installation"
 assert_true "the refused directory is untouched" -- test -e "${wrapper_root}/precious/start_psychopy"
 
-# Asked in the terminal, it asks before removing anything (after offering to go on without sudo, which the fake refuses).
+# In the terminal it asks before removing anything.
 make_fake_install "${wrapper_root}/ask" "PsychoPy-test"
 output=$(printf 'y\nn\n' | uninstall "${wrapper_root}/ask/PsychoPy-test/start_psychopy" --uninstall)
 assert_contains "the terminal uninstall asks first" "${output}" "Aborting uninstallation."
@@ -913,7 +913,7 @@ assert_true "the shared files are asked about separately" -- test -d "${wrapper_
 
 print_header "run_uninstall (the window's Uninstall view)"
 
-# uninstall_case PATH...: ALL=true is --uninstall-all, ANSWER the confirmation; run_as_root runs as the user, but says so.
+# uninstall_case PATH...: ALL=true is --uninstall-all, ANSWER the confirmation.
 uninstall_case() {
     (
         UNINSTALL_PATHS=("$@") UNINSTALL_ALL="${ALL:-false}" USE_GUI=false STEPS=() CURRENT_STEP=""
@@ -1075,17 +1075,50 @@ wx_order_case() {
         try() { tried+=("$1"); [ "$1" = "${FIRST_WORKING}" ]; }
         install_wxpython_from_index() { try index; }
         install_wxpython_from_local_cache() { try cache; }
-        install_wxpython_wheel() { if [ "$1" = PyPI ]; then try pypi; else try extras; fi; }
+        install_wxpython_from_uv_cache() { try uvcache; }
+        install_wxpython_wheel() { try pypi; }
+        install_wxpython_from_extras() { try extras; }
         install_wxpython_from_github() { try github; }
         build_wxpython() { try build; }
         install_wxpython
         echo "${tried[*]}"
     )
 }
-assert_eq "no wheel anywhere: every source in order, then a source build" "cache pypi extras github build" "$(FIRST_WORKING=none wx_order_case)"
-assert_eq "a given wheel index is tried first" "index cache pypi extras github build" "$(WHEEL_INDEX=https://x/ FIRST_WORKING=none wx_order_case)"
-assert_eq "the first source that works ends the search" "cache pypi extras" "$(FIRST_WORKING=extras wx_order_case)"
+assert_eq "no wheel anywhere: every source in order, then a source build" "cache uvcache pypi extras github build" "$(FIRST_WORKING=none wx_order_case)"
+assert_eq "a given wheel index is tried first" "index cache uvcache pypi extras github build" "$(WHEEL_INDEX=https://x/ FIRST_WORKING=none wx_order_case)"
+assert_eq "the first source that works ends the search" "cache uvcache pypi extras" "$(FIRST_WORKING=extras wx_order_case)"
+assert_eq "a wheel in uv's cache ends the search before any server" "cache uvcache" "$(FIRST_WORKING=uvcache wx_order_case)"
 assert_eq "--build-wxpython skips the wheels" "build" "$(FORCE_BUILD=true FIRST_WORKING=none wx_order_case)"
+
+# uv's cache is asked offline, with the extras page and every page of ours for this system.
+uv_cache_case() {
+    (
+        OS_VERSION_LINK=ubuntu-26.04 OS_VERSION=ubuntu-26 OS_ID=ubuntu OS_ID_LIKE=debian OS_UBUNTU_BASE="" OS_DEBIAN_BASE="" WXPYTHON_VERSION=4.3.2
+        uv() { echo "$*" >"${TMPDIR}/uv_args"; [ -n "${CACHED}" ]; }
+        wxpython_loads() { :; }
+        log_message() { echo "$*"; }
+        install_wxpython_from_uv_cache && echo "INSTALLED"
+        cat "${TMPDIR}/uv_args"
+    )
+}
+out=$(CACHED=1 uv_cache_case)
+assert_contains "a cached wheel is installed" "${out}" "INSTALLED"
+assert_contains "without the network" "${out}" "pip install --offline"
+assert_contains "the extras page is asked" "${out}" "--find-links ${WX_EXTRAS_URL}/ubuntu-26.04/"
+assert_contains "so is ours" "${out}" "--find-links ${WHEEL_PAGES_URL}/ubuntu26/"
+assert_not_contains "nothing cached: no install" "$(CACHED="" uv_cache_case)" "INSTALLED"
+
+# uv tries extras.wxpython.org only when a quick look at the page finds a fitting wheel.
+extras_case() {
+    (
+        OS_VERSION_LINK=ubuntu-26.04
+        wxpython_index_wheels() { echo "curl ${*:2}" >&2; [ -n "${LISTED}" ] && echo "${1}${LISTED}"; }
+        install_wxpython_wheel() { echo "uv $*"; }
+        install_wxpython_from_extras 2>&1
+    )
+}
+assert_eq "nothing listed: uv is not asked, the page only once and briefly" "curl ${CURL_QUICK_OPTS[*]}" "$(LISTED="" extras_case)"
+assert_contains "a listed wheel is installed through the page" "$(LISTED=wxPython-4.3.2-cp310-cp310-linux_x86_64.whl extras_case)" "--find-links ${WX_EXTRAS_URL}/ubuntu-26.04/"
 
 # A wheel from a wheel index the user named is kept where the next run's local cache looks.
 kept_wheel_case() {
@@ -1106,8 +1139,7 @@ kept_wheel_case() {
 }
 assert_eq "a wheel from a named index is kept and found again" "wxPython-4.3.2-cp310-cp310-linux_$(uname -m).whl FROM CACHE" "$(kept_wheel_case)"
 
-# No wheel anywhere, so the user is asked: REPLIES are the replies to the prompts in order ('|'-separated),
-# CUSTOM the typed wheel index, and only WHEELS_AT has a matching wheel.
+# No wheel anywhere: REPLIES answer the prompts ('|'-separated), CUSTOM is typed, WHEELS_AT has the wheel.
 wx_prompt_case() {
     (
         stub_wxpython_checks
@@ -1117,6 +1149,7 @@ wx_prompt_case() {
         tr '|' '\n' <<<"${REPLIES}" >"${answers_file}"
         install_wxpython_from_local_cache() { return 1; }
         install_wxpython_wheel() { return 1; }
+        install_wxpython_from_uv_cache() { return 1; }
         install_wxpython_from_github() { return 1; }
         suggested_wxpython_wheel_url() { echo "${WX_EXTRAS_URL}/ubuntu-24.04/"; }
         curl() { printf '<a href="debian-12/">debian-12/</a>\n<a href="ubuntu-24.04/">ubuntu-24.04/</a>\n'; }

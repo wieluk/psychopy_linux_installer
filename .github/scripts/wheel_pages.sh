@@ -1,11 +1,8 @@
 #!/bin/bash
-# Writes the GitHub Pages site that lists the wheel store's wxPython wheels (the release WHEEL_RELEASE), one page per system:
-#   wheels/<system>/index.html, with links to the assets and their sha256, for 'uv pip install --find-links'.
-# A page lists every wxPython version built for its system; uv picks the one the installer pins and, of its builds, the newest.
-# The wheels stay release assets; only the pages are published. Wheels are recognised by their build tag (1ubuntu24, 2el9, ...).
+# Writes one find-links page per system (wheels/<system>/index.html) for the wheel store's wxPython wheels.
 #
 # Usage: wheel_pages.sh OUT_DIR
-# Needs GH_TOKEN, GH_REPO and WHEEL_RELEASE, gh and jq.
+#   Needs GH_TOKEN, GH_REPO and WHEEL_RELEASE, gh and jq.
 set -euo pipefail
 out="${1:?Usage: $0 OUT_DIR}"
 mkdir -p "${out}/wheels"

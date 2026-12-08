@@ -1,14 +1,4 @@
-//! The window for a whole installation: the form, then the steps, log, questions and result.
-//!
-//! `send` passes one request (NUL-separated fields) over a Unix socket in a folder only the user can open;
-//! the answer is a status byte (0 answered, 1 cancelled, 2 unknown) and its text, which `send` prints before
-//! exiting with the status, or with 2 when no window answers (the installer then asks in the terminal).
-//!
-//! Requests: `ping`; `form` (waits for Install: the arguments, NUL-separated, or 1 for Cancel); `askpass`;
-//! `choose MESSAGE OPTION...`; `entry TITLE MESSAGE DEFAULT`; `password MESSAGE [PROBLEM]`;
-//! `wheel WX PYTHON EXTRAS_URL SUGGESTED_URL SYSTEM ARCH` (see wheel.rs);
-//! `log FILE` (follow this log file, also after it moved); `steps ID=TITLE...`; `step ID [DETAIL]`;
-//! `done success|failed|cancelled|updated [MESSAGE] [START_COMMAND]`.
+//! The window for a whole installation; the installer's requests arrive over a private socket (`handle`).
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -215,7 +205,7 @@ fn clean_line(line: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// log_message lines ("2026-01-02 10:11:12 - INFO: ...") become messages, STEP lines headings, the rest output.
+/// Sorts log lines into messages, STEP headings and output.
 fn classify(line: &str) -> Option<LogLine> {
     let line = clean_line(line);
     if line.trim().is_empty() {
@@ -372,8 +362,7 @@ fn write_output_to(path: &str) {
     }
 }
 
-/// Like Ctrl-C in its terminal: SIGINT to the installer's process group, or, when it doesn't lead one
-/// (`curl ... | bash`), to each command it started and SIGTERM to the installer, which then cleans up.
+/// Like Ctrl-C: SIGINT to the installer's group, or to its children plus SIGTERM to it when piped.
 fn interrupt_installer(pid: i32) {
     // SAFETY: plain signal calls on the installer, its own process group or its child processes.
     unsafe {
@@ -1145,8 +1134,7 @@ pub fn run(
     Ok(())
 }
 
-/// CI preview states: progress (with output), success, failed, and the questions choose, tiles, list,
-/// entry, password and wheel.
+/// Shows one of the CI preview states listed in `wanted`.
 fn show_preview(ui: &FormWindow) {
     let wanted = [
         "progress", "success", "failed", "choose", "tiles", "list", "entry", "password", "wheel",

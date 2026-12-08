@@ -50,7 +50,7 @@ fn has_second_sentence(text: &str) -> bool {
     first_sentence_end(text).is_some()
 }
 
-/// "Use sudo (this and future 'apt' commands)" becomes the title "Use sudo" and its detail; the answer stays whole.
+/// Splits "Title (detail)" into title and detail; the answer stays whole.
 pub fn choice_items(options: &[String]) -> Vec<ChoiceItem> {
     options
         .iter()

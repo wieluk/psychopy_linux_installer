@@ -4,8 +4,7 @@
 # Usage: test_matrix.sh MODE
 #   quick    every system once with the newest PsychoPy, plus Studio and the requirements files
 #   build    every system with --build-wxpython, before the wheel store is checked
-#   normal   the stored wheels on every system with older PsychoPy versions too, plus PsychoPy 2026.1/2026.2,
-#            Python 3.11, the Python 3.8/3.9 legacy wheels and Linux Mint
+#   normal   the stored wheels everywhere, with older PsychoPy, Python 3.8-3.11 and Linux Mint
 set -euo pipefail
 mode="${1:-normal}"
 

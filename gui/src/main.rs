@@ -1,8 +1,4 @@
-//! The window of psychopy_linux_installer; it installs nothing itself. The installer downloads, runs and deletes
-//! this binary, or this binary runs the installer built into it (no arguments, e.g. a double-click; launcher.rs).
-//! `session` is the window for a whole installation, `send` how the installer talks to it.
-//!
-//! Exit codes: 0 done, 1 cancelled (`send`), 2 no window (or none answered), 3 wrong usage.
+//! The installer's window; exit codes: 0 done, 1 cancelled, 2 no window, 3 wrong usage.
 
 /// A callback that runs `body` with the window while it exists.
 macro_rules! with_ui {
@@ -183,8 +179,7 @@ fn main() -> ExitCode {
         }
     };
 
-    // Its own session, so Ctrl-C in the installer's terminal leaves the window open; the X11 retry stays in
-    // its parent's, so signalling that group ends both.
+    // Own session, so Ctrl-C in the installer's terminal leaves the window open.
     if env::var_os(X11_RETRY_ENV).is_none() {
         // SAFETY: setsid has no preconditions.
         unsafe {

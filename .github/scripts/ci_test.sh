@@ -1,13 +1,12 @@
 #!/bin/bash
-# Steps of reusable_test.yaml. The installer runs as a non-root user with passwordless sudo, so its sudo handling is exercised
-# even in containers, which run as root. Installs go to /tmp_dir/psychopy.
+# Steps of reusable_test.yaml; installs as a sudo-capable non-root user into /tmp_dir/psychopy.
 #
 # Usage: ci_test.sh COMMAND [ARGS...]
 #   setup                       create the test user and install Xvfb and a null ALSA device
 #   pretend linuxmint-22        make the system report itself as that distribution
 #   install INSTALLER_ARGS...   run the installer into /tmp_dir/psychopy
 #   show-log                    print the newest installer log
-#   verify KIND [VERSION]       classic or requirements: start_psychopy and PATH report the version and wx imports; studio: the AppImage is in place
+#   verify KIND [VERSION]       check a classic, requirements or studio installation
 #   compare-requirements FILE   report packages that differ from a requirements file
 #   pytest                      run the PsychoPy tests under Xvfb
 #   program                     compile the test experiment with Builder, run it under Xvfb and check its data
@@ -20,7 +19,7 @@ INSTALL="/tmp_dir/psychopy"
 SUDO=""
 [ "$(id -u)" != "0" ] && SUDO="sudo"
 
-# GitHub's Ubuntu images set XDG_CONFIG_HOME to the runner's folder in /etc/environment, which su's login applies too.
+# GitHub's Ubuntu images set XDG_CONFIG_HOME for every login, su's included.
 as_test_user() {
     ${SUDO} su - "${TEST_USER}" -c "unset XDG_CONFIG_HOME; $1"
 }
@@ -54,7 +53,7 @@ setup() {
     case "$(package_manager)" in
     apt-get) ${SUDO} apt-get update -qq && ${SUDO} apt-get install -y sudo passwd xvfb alsa-utils ;;
     dnf)
-        # RHEL rebuilds as most lab machines run them: EPEL and CRB enabled (PortAudio, and from EL 10 on WebKitGTK, are only there).
+        # EPEL and CRB, as on most lab machines: PortAudio and (EL 10) WebKitGTK are only there.
         if grep -qE '^ID_LIKE=.*rhel' /etc/os-release; then
             ${SUDO} dnf install -y epel-release dnf-plugins-core && ${SUDO} crb enable
         fi
@@ -69,7 +68,7 @@ setup() {
 
     ${SUDO} useradd -m -s /bin/bash "${TEST_USER}"
     local rules="${TEST_USER} ALL=(ALL) NOPASSWD:ALL"
-    # Some distros (openSUSE) make classic sudo require a tty even with NOPASSWD; sudo-rs (Ubuntu 26.04) doesn't know the setting.
+    # openSUSE's sudo requires a tty even with NOPASSWD; sudo-rs lacks the setting.
     sudo --version 2>/dev/null | grep -q '^Sudo version' && rules+=$'\n'"Defaults:${TEST_USER} !requiretty"
     echo "${rules}" | ${SUDO} tee "/etc/sudoers.d/${TEST_USER}" >/dev/null
     ${SUDO} chmod 0440 "/etc/sudoers.d/${TEST_USER}"
@@ -91,7 +90,7 @@ pcm.surround71 { type plug; slave.pcm "null"; }
 EOF
 }
 
-# Linux Mint has no container image; Ubuntu 24.04 that reports itself as Mint 22 tests the Ubuntu base wheel fallback.
+# No Mint image: Ubuntu 24.04 posing as Mint 22 tests the Ubuntu-base wheel fallback.
 pretend() {
     [ "$1" = "linuxmint-22" ] || { echo "Unknown distribution '$1'" >&2; exit 1; }
     ${SUDO} rm -f /etc/os-release
@@ -130,7 +129,7 @@ show_log() {
 verify() {
     local kind="$1" version="${2:-}" pattern="PsychoPy3, version"
     if [ "${kind}" = "studio" ]; then
-        # Studio is a GUI app; "-v" launches it instead of printing a version, so only check that the wrapper and AppImage are executable.
+        # Studio has no version flag, so only check that wrapper and AppImage are executable.
         as_test_user "[ -x ${INSTALL}/start_psychopy ] && find ${INSTALL} -maxdepth 1 -name 'PsychoPy_Studio_*.AppImage' -executable | grep -q ." ||
             { echo "PsychoPy Studio installation verification failed: wrapper or AppImage missing/not executable."; exit 1; }
     fi
@@ -180,7 +179,7 @@ run_pytest() {
     as_test_user "export DISPLAY=:99; cd ~/work && ${INSTALL}/.venv/bin/python -m pytest .github/psychopy_tests/pytest_installation.py -v --disable-warnings"
 }
 
-# Compiled by the installed PsychoPy's Builder, so it runs the code a user's experiment gets; then its 6 trials must be saved.
+# Compiled by the installed Builder, like a user's experiment; its 6 trials must be saved.
 run_program() {
     local python="${INSTALL}/.venv/bin/python"
     start_display || return 0

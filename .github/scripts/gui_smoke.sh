@@ -2,7 +2,7 @@
 # Opens every view of the --gui binary on a virtual display, on the distribution it runs on.
 #
 # Usage: gui_smoke.sh BINARY.gz
-#   Installs only Xvfb and the X client libraries every desktop has; the binary itself must need nothing else.
+#   Installs only Xvfb and the X client libraries every desktop has.
 set -euo pipefail
 gz="$(realpath "${1:?gzipped GUI binary}")"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

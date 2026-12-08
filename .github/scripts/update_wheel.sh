@@ -1,16 +1,8 @@
 #!/bin/bash
-# Keeps this system's wxPython wheel for one Python in the wheel store, the release WHEEL_RELEASE that wheel_pages.sh lists.
-# A wheel already there is installed and checked on the system as it is today and kept if it still works. A missing or broken one
-# is built by the installer itself (--build-wxpython), exactly like a user's own source build, and uploaded with the next build
-# number, which uv prefers; the one it replaces is deleted. Wheels of other wxPython versions stay, for users who pin them.
+# Checks this system's stored wxPython wheel and rebuilds it if missing or broken.
 #
-# Only the installer's default Python is required: its failure fails the job and so the release. Another Python's failure is a
-# warning, counted in a .failed marker with the installer's checksum; after two in a row (a network glitch rarely repeats), later
-# runs don't build it again until the installer changes.
-#
-# Usage: update_wheel.sh [OS_TAG]   (OS_TAG overrides /etc/os-release, for rolling distros such as Arch)
-# Run from the repository root with GITHUB_TOKEN, GITHUB_REPOSITORY and WHEEL_RELEASE set; needs curl and jq.
-# WHEEL_PYTHON picks the Python (default: the installer's), WHEEL_PSYCHOPY a PsychoPy that supports it (default: latest).
+# Usage: update_wheel.sh [OS_TAG]   (OS_TAG overrides /etc/os-release, e.g. for Arch)
+#   Needs GITHUB_TOKEN, GITHUB_REPOSITORY and WHEEL_RELEASE; WHEEL_PYTHON and WHEEL_PSYCHOPY are optional.
 
 os_tag="${1:-}"
 python="${WHEEL_PYTHON:-}"
@@ -49,7 +41,7 @@ store_assets() {
 }
 assets=$(store_assets)
 
-# This wxPython, Python and system's wheels in the store, newest build first: build number, name, asset id, URL.
+# Matching stored wheels, newest build first: build number, name, asset id, URL.
 mapfile -t stored < <(jq -r \
     --arg re "^wxpython-${WXPYTHON_VERSION//./\\.}-(?<build>[0-9]+)${system}-${abi}-" \
     '(.name | ascii_downcase | capture($re)) as $m | [$m.build, .name, .id, .browser_download_url] | @tsv' <<<"${assets}" |
@@ -111,7 +103,7 @@ run_installer() {
         --python-version="${PYTHON_VERSION}" ${WHEEL_PSYCHOPY:+--psychopy-version="${WHEEL_PSYCHOPY}"} --install-dir="${install_dir}" --venv-name=build --desktop-shortcuts=none --disable-path
 }
 
-# What the installer built when no wheel worked: its own builds have no build tag, unlike the store's wheels it keeps a copy of.
+# The installer's own build: it has no build tag, unlike the store's wheels.
 built_wheel() {
     local wheel parts
     for wheel in "${UV_INSTALL_DIR}"/wxpython-wheels/*/*.whl; do
@@ -120,7 +112,7 @@ built_wheel() {
     done
 }
 
-# Unlike the installer, which only warns, a stored wheel must have every module and the WebView for the Pavlovia login.
+# A stored wheel needs every module and the WebView, where the installer only warns.
 wxpython_works() {
     wxpython_loads &&
         venv_python -c 'import wx.html2 as h; raise SystemExit(0 if h.WebView.IsBackendAvailable(h.WebViewBackendDefault) else 1)'
@@ -169,6 +161,6 @@ for line in "${stored[@]}"; do
 done
 [ -n "${marker_id}" ] && delete_asset "${marker_id}" && echo "Removed ${marker}"
 
-# A working wheel is uploaded even if a later step such as installing PsychoPy failed; a required one's job still fails to show that.
+# A working wheel is uploaded even if a later step failed.
 echo "::notice title=Built::${wheel}"
 finish "${status}" "${wheel} was built and uploaded"

@@ -32,11 +32,10 @@ no_nested_functions() {
 no_eval() {
     ! grep -nHE '^\s*eval ' psychopy_linux_installer
 }
-# Without the shared retry and timeout options one network hiccup fails the install.
-# 'bash <(curl' is a command printed for the user, not one the installer runs.
+# curl needs the shared retry options; 'bash <(curl' is only printed for the user.
 no_bare_curl() {
     ! grep -nHE '(^|[^_])curl (-|"https?)' psychopy_linux_installer |
-        grep -v -e 'command -v curl' -e 'CURL_RETRY_OPTS' -e 'CURL_DOWNLOAD_OPTS' -e 'script_deps=' -e 'log_message' -e 'bash <(curl'
+        grep -v -e 'command -v curl' -e 'CURL_RETRY_OPTS' -e 'CURL_DOWNLOAD_OPTS' -e 'curl_opts\[@\]' -e 'script_deps=' -e 'log_message' -e 'bash <(curl'
 }
 
 check "ShellCheck" shellcheck -x psychopy_linux_installer .github/scripts/*.sh test/*.sh

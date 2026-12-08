@@ -83,7 +83,7 @@ pub fn read_stdin() -> io::Result<Vec<u8>> {
     Ok(input)
 }
 
-/// Turns the `\n`, `\t` and `\\` the installer writes in its messages (meant for `echo -e`) into real characters.
+/// Turns the installer's `\n`, `\t` and `\\` escapes into real characters.
 pub fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();

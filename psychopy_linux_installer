@@ -9,7 +9,7 @@
 #  License:       GNU General Public License v3.0
 # ===============================================================================
 
-SCRIPT_VERSION="3.6.1"
+SCRIPT_VERSION="3.6.2"
 
 CURRENT_USER="$(id -un)"
 # Under 'sudo ./psychopy_linux_installer' install for the user who ran sudo; nobody uses root's desktop.
@@ -40,7 +40,7 @@ declare -A DEFAULT_OPTS=(
     [REMOVE_STUDIO_SETTINGS]=false
 )
 
-# Newest wxPython for Python 3.8 (4.2.3 needs 3.9), and new enough to build its WebView against WebKitGTK 4.1 as well as 4.0.
+# Newest wxPython for Python 3.8 (4.2.3 needs 3.9); its WebView builds on WebKitGTK 4.0 and 4.1.
 WXPYTHON_LEGACY_VERSION="4.2.2"
 
 # Newest Python minor the installer is tested with; PyPI decides whether a PsychoPy release supports it.
@@ -55,10 +55,10 @@ GUI_ASSET="psychopy_linux_installer_gui"
 CLASSIC_ONLY_OPTS=(PSYCHOPY_VERSION PSYCHOPY_APP_VERSION PYTHON_VERSION WXPYTHON_VERSION WXPYTHON_WHEEL_INDEX BUILD_WXPYTHON ADDITIONAL_PACKAGES NO_FONTS REMOVE_PSYCHOPY_SETTINGS)
 STUDIO_ONLY_OPTS=(STUDIO_VERSION REMOVE_STUDIO_SETTINGS)
 
-# Their newest release can lack a wheel for older Python or glibc; uv then takes an older wheel instead of compiling.
+# uv falls back to an older wheel when the newest lacks one for this Python or glibc.
 PREFER_WHEEL_PACKAGES="cryptography,dukpy,ffpyplayer,gevent,greenlet,h5py,matplotlib,msgpack,numpy,opencv-python,pandas,pillow,pocketsphinx,psutil,psychtoolbox,pyqt5,pyqt6,pyyaml,pyzmq,scipy,tables,ujson,zope-interface"
 
-# One page per system listing every wxPython wheel built for it, for 'uv pip install --find-links'; independent of the installer version.
+# One find-links page per system, listing every wxPython wheel built for it.
 WHEEL_PAGES_URL="https://wieluk.github.io/psychopy_linux_installer/wheels"
 WX_EXTRAS_URL="https://extras.wxpython.org/wxPython4/extras/linux/gtk3"
 
@@ -75,6 +75,8 @@ PAM_LIMITS_MARKER="# pam_limits enabled by psychopy_linux_installer (pam-config 
 
 CURL_RETRY_OPTS=(--retry 3 --retry-connrefused --retry-delay 2 --connect-timeout 10 --max-time 30)
 CURL_DOWNLOAD_OPTS=(--retry 3 --retry-connrefused --retry-delay 2 --connect-timeout 10 --max-time 300)
+# One short try, no retries.
+CURL_QUICK_OPTS=(--connect-timeout 5 --max-time 20)
 
 # Named the way prebuilt wheels are tagged, e.g. linux_x86_64.
 PROCESSOR_STRUCTURE="$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)"
@@ -117,8 +119,7 @@ cleanup() {
     [ -n "${SUDO_KEEPALIVE_PID}" ] && kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null
 }
 
-# Started by a double-click on the window program, there is no terminal: an error before its window opened (or
-# instead of it) becomes a desktop notification, where notify-send is installed.
+# Shows an error no window or terminal displayed as a desktop notification.
 notify_unseen_error() {
     [ -n "${PSYCHOPY_INSTALLER_EMBEDDED}" ] && [ -z "${GUI_SOCKET}" ] && ! has_terminal || return 0
     command -v notify-send >/dev/null 2>&1 || return 0
@@ -126,7 +127,7 @@ notify_unseen_error() {
     return 0
 }
 
-# Logs a message, and shows it in the terminal from --log-level up with a coloured label (STEP as a heading); ERROR exits.
+# Logs a message and shows it from --log-level up; ERROR exits.
 log_message() {
     local message="${1}" nolog_option="${2}" timestamp level="" label="" text color="" dim="" bold="" reset=""
     local -A level_num=([debug]=0 [info]=1 [warning]=2 [error]=3)
@@ -227,7 +228,7 @@ log() {
     fi
 }
 
-# Like log, but leaves a failed command's output in LAST_OUTPUT, read back from the log rather than running it twice.
+# Like log, but keeps a failed command's output in LAST_OUTPUT.
 log_capture() {
     local size=0 status
     [ -f "${LOG_FILE}" ] && size=$(wc -c <"${LOG_FILE}")
@@ -264,7 +265,7 @@ venv_python() {
     "${PSYCHOPY_DIR}/.venv/bin/python" "${@}"
 }
 
-# True if the first version is greater, comparing release numbers only (2026.2.0rc1 counts as 2026.2.0); false for 'latest' or 'git'.
+# True if the first version is greater (release numbers only); false for 'latest' or 'git'.
 is_version_greater() {
     local a="${1%%[!0-9.]*}" b="${2%%[!0-9.]*}"
     a="${a%.}" b="${b%.}"
@@ -283,8 +284,7 @@ option_given() {
     [[ -n "${!1}" && "${!1}" != false ]]
 }
 
-# Prints the installer's own file; fails when it runs from a pipe or process substitution, or from the window
-# program's temporary copy, and has none to keep.
+# Prints the installer's own file; fails when run from a pipe or the window's temporary copy.
 installer_file() {
     local path
     [ -n "${PSYCHOPY_INSTALLER_EMBEDDED}" ] && return 1
@@ -325,13 +325,13 @@ run_as_user() {
     fi
 }
 
-# True when the classic GUI lives in the separate 'psychopy_app' package and the launcher/final check must invoke it as a module.
+# True when the classic GUI is the separate 'psychopy_app' package, started as a module.
 uses_psychopy_app_module() {
     [ "${PSYCHOPY_VERSION}" != "git" ] && [ "${PSYCHOPY_GIT_TAG}" != "true" ] &&
         is_version_greater "${PSYCHOPY_VERSION}" "2026.1.99"
 }
 
-# Decides from its output whether a failed command lacked permissions; other failures aren't retried with sudo.
+# True when a failed command's output shows missing permissions.
 needs_sudo() {
     local exit_code="${1}"
     local error_output="${2}"
@@ -340,7 +340,7 @@ needs_sudo() {
     grep -qiE 'permission denied|operation not permitted|are you root|must be root|unless you are root|only root|superuser|root privileges|could not open lock file|unable to acquire' <<<"${error_output}"
 }
 
-# True when a command can't work without root: system administration tools, or a path argument this user can't write.
+# True when a command needs root: admin tools, or a path this user can't write.
 command_needs_root() {
     local arg path
     [ "${EUID}" -eq 0 ] && return 1
@@ -364,7 +364,7 @@ command_needs_root() {
     return 1
 }
 
-# Without a prompt first, since 'sudo -v' asks despite NOPASSWD when another rule needs a password; the window asks in GUI mode.
+# No 'sudo -v' first: it asks despite NOPASSWD when another rule needs a password.
 sudo_prime() {
     { [ -n "${GUI_ASKPASS}" ] || sudo -n true 2>/dev/null || gui_sudo_password "${@}" || sudo -v; } && start_sudo_keepalive
 }
@@ -373,7 +373,7 @@ has_terminal() {
     { : </dev/tty; } 2>/dev/null
 }
 
-# Asks for the sudo password in the window for 'sudo -S' (sudo and sudo-rs); fails without a window, and no password ends the installer.
+# Asks the window for the sudo password; fails without a window, exits when none is given.
 gui_sudo_password() {
     local password problem="" errors attempt message
     [ -n "${GUI_SOCKET}" ] && command -v sudo >/dev/null 2>&1 || return 1
@@ -390,8 +390,7 @@ gui_sudo_password() {
         # printf is a builtin, so the password never shows in the process list.
         if errors=$(printf '%s\n' "${password}" | sudo -S -v 2>&1 >/dev/null); then
             unset password
-            # Without a terminal sudo keeps the login only for the process that checked it, so every later sudo call
-            # gets the password from the window through its askpass helper, the installer window's binary.
+            # Without a terminal sudo forgets the login, so later calls ask the window via askpass.
             if ! has_terminal; then
                 export SUDO_ASKPASS="${GUI_BIN}" PSYCHOPY_INSTALLER_GUI_ASKPASS="${GUI_SOCKET}"
                 GUI_ASKPASS="-A"
@@ -524,7 +523,7 @@ set_shared_permissions() {
     sudo_wrapper chmod "${rec_flag[@]}" u=rwX,go=rX "${path}"
 }
 
-# Group members may add files; setgid keeps them in the group, the sticky bit stops users deleting each other's.
+# Group members may add files; setgid keeps the group, sticky stops deleting others' files.
 set_shared_workspace_permissions() {
     local workspace="${PSYCHOPY_DIR}/workspace"
     [ -d "${workspace}" ] && getent group psychopy >/dev/null 2>&1 || return 0
@@ -709,8 +708,7 @@ suggested_wxpython_wheel_url() {
     echo "${WX_EXTRAS_URL}/ubuntu-${release:-24.04}/"
 }
 
-# Asks where wxPython comes from (in the window's own question where there is one): prints the wheel index,
-# nothing to build it, and fails to cancel.
+# Asks where wxPython comes from: prints the wheel index, nothing to build, fails to cancel.
 choose_wxpython_source() {
     local answer status
     if [ "${USE_GUI}" = true ] && [ -n "${GUI_SOCKET}" ]; then
@@ -815,8 +813,7 @@ maybe_offer_studio() {
     fi
 }
 
-# Downloads a file ('-' prints it) with curl, or with wget where curl isn't installed yet (--gui runs before the
-# script's dependencies).
+# Downloads with curl, or wget before curl is installed; '-' prints the file.
 fetch_file() {
     if command -v curl >/dev/null 2>&1; then
         curl -LsSf "${CURL_DOWNLOAD_OPTS[@]}" -o "${2}" "${1}"
@@ -836,7 +833,7 @@ gui_arch() {
     esac
 }
 
-# The published sha256 of a GUI asset: GitHub's digest when jq can read it, else the .sha256 file next to the asset.
+# A GUI asset's published sha256: GitHub's digest, else its .sha256 file.
 gui_asset_sha256() {
     local asset="${1}" url="${2}" expected=""
     command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 &&
@@ -850,7 +847,7 @@ gui_binary_works() {
     "${1}" --version >/dev/null 2>&1
 }
 
-# Downloads and verifies this release's GUI binary, placed where it can run (/tmp may be noexec); sets GUI_BIN or GUI_PROBLEM.
+# Downloads and verifies this release's GUI binary; sets GUI_BIN or GUI_PROBLEM.
 prepare_gui_binary() {
     local arch asset url expected dir candidate download
     arch=$(gui_arch) || { GUI_PROBLEM="no installer GUI is built for $(uname -m)"; return 1; }
@@ -969,7 +966,7 @@ start_gui_session() {
     return 1
 }
 
-# One request to the window (gui/src/session.rs); prints its answer. Status 0 answered, 1 cancelled, 2 no window.
+# One request to the window; prints the answer. Status 0 answered, 1 cancelled, 2 no window.
 gui_send() {
     [ -n "${GUI_SOCKET}" ] || return 2
     "${GUI_BIN}" send --socket="${GUI_SOCKET}" -- "${@}" 2>>"${LOG_FILE}"
@@ -1039,7 +1036,7 @@ run_gui() {
     log_message "ERROR: GUI mode is not available: ${GUI_PROBLEM}. Run the installer without --gui instead (see --help for its options)." nolog
 }
 
-# The form's answer becomes the options (closing it ends the installer); its App choice replaces the Studio offer.
+# Takes the options from the form; closing it ends the installer.
 show_gui() {
     local answer_file="${GUI_SOCKET_DIR}/form_answer" status
     local -a chosen_args=()
@@ -1057,8 +1054,7 @@ show_gui() {
     STUDIO_OFFER_DECIDED=true
 }
 
-# Asks in the window ('choose MESSAGE OPTION...' or 'entry TITLE MESSAGE DEFAULT') and prints the answer.
-# Cancelling ends the installer; fails without a window, so the caller asks in the terminal.
+# Asks in the window ('choose' or 'entry'); fails without one, exits on cancel.
 gui_prompt() {
     local mode="${1}" answer status
     shift
@@ -1221,7 +1217,7 @@ check_script_update() {
     log_message "WARNING: Failed to download the update. Continuing with the current version."
 }
 
-# The window program carries its installer, so a newer one is a new download of the program, not of the script.
+# The window program carries its installer, so updating means downloading the program.
 offer_new_download() {
     local latest_version="${1}" latest_url="${2}" choice
     choice=$(prompt_user "A new version (${latest_version}) of the installer is available; this is ${SCRIPT_VERSION}.\n\nDownload the new installer from ${latest_url} and start it instead, or continue with this one." "Continue with ${SCRIPT_VERSION}" "Open the download page")
@@ -1302,7 +1298,7 @@ is_package_installed() {
     esac
 }
 
-# Fills the named array with the install or remove command; installs skip recommends, removals leave dependencies.
+# Fills the named array with the install or remove command for this package manager.
 # shellcheck disable=SC2034  # command_ref is the caller's array
 package_command() {
     local -n command_ref="${1}"
@@ -1321,7 +1317,7 @@ package_command() {
     esac
 }
 
-# Puts into the named array, for each 'a/b' entry, the first alternative installed or else offered; drops entries this release lacks.
+# Resolves each 'a/b' to the first alternative installed or offered; drops missing ones.
 filter_installable_packages() {
     local -n result_array=$1
     shift
@@ -1388,7 +1384,7 @@ list_installed_packages() {
     esac | LC_ALL=C sort -u
 }
 
-# True when removing the given packages takes nothing outside the allowed list (first argument, space separated).
+# True when removing the packages takes nothing outside the allowed list (first argument).
 removal_is_contained() {
     local allowed=" ${1} " pkg output
     shift
@@ -1513,7 +1509,7 @@ install_packages() {
     fi
 }
 
-# 'a/b' takes the first alternative installed or offered; build_deps and wxpython_deps are only needed to compile.
+# 'a/b' means the first alternative available; build_deps and wxpython_deps are for compiling.
 # shellcheck disable=SC2034  # the lists are read through the 'dependencies' nameref
 install_dependencies() {
     local dep_type="${1}" psychopy_deps build_deps fonts wxpython_deps studio_deps
@@ -1579,7 +1575,7 @@ remove_system_packages() {
 
 # ==================== PYTHON PACKAGE MANAGEMENT ====================
 
-# Reads a requirements file into REQUIREMENTSFILE_PACKAGES, taking the Python, wxPython and PsychoPy versions from it and adjusting pins for Linux.
+# Reads a requirements file into REQUIREMENTSFILE_PACKAGES and takes its version pins.
 parse_requirements_file() {
     local file="${1}" line name spec wheel_path req_dir wx_pin="" psychopy_pin=""
     local name_re='^([A-Za-z0-9._-]+)(\[[^]]*\])?[[:space:]]*'
@@ -1666,7 +1662,7 @@ adopt_required_version() {
     fi
 }
 
-# Prints the sha256 GitHub publishes for a release asset, or nothing when it has none or the API is unreachable.
+# Prints GitHub's sha256 for a release asset, or nothing.
 github_asset_sha256() {
     github_api "${1}/releases/tags/${2}" |
         jq -r --arg name "${3}" '.assets[]? | select(.name == $name) | .digest // empty' 2>/dev/null | sed -n 's/^sha256://p'
@@ -1956,7 +1952,7 @@ install_uv() {
     rm -rf "${archive}" "${extract_dir}"
 }
 
-# Every extension module (html2, media, glcanvas) too: pip installs wheels even when their system libraries are missing.
+# Every extension module too: a wheel installs even when its system libraries are missing.
 wxpython_loads() {
     local import_error
     local check='import importlib, importlib.machinery as m, os, wx; [importlib.import_module("wx." + n[: -len(s)]) for n in sorted(os.listdir(os.path.dirname(wx.__file__))) for s in [next((x for x in m.EXTENSION_SUFFIXES if n.endswith(x)), "")] if n.startswith("_") and s]'
@@ -2016,8 +2012,9 @@ install_wxpython() {
 install_prebuilt_wxpython() {
     { [ -n "${WXPYTHON_WHEEL_INDEX}" ] && install_wxpython_from_index "${WXPYTHON_WHEEL_INDEX}"; } ||
         install_wxpython_from_local_cache ||
+        install_wxpython_from_uv_cache ||
         install_wxpython_wheel "PyPI" ||
-        install_wxpython_wheel "extras.wxpython.org for '${OS_VERSION_LINK}'" --find-links "${WX_EXTRAS_URL}/${OS_VERSION_LINK}/" ||
+        install_wxpython_from_extras ||
         install_wxpython_from_github
 }
 
@@ -2038,6 +2035,16 @@ install_wxpython_wheel() {
     return 1
 }
 
+# Skips uv's minute of retries when the extras page is down or lists no fitting wheel.
+install_wxpython_from_extras() {
+    local page="${WX_EXTRAS_URL}/${OS_VERSION_LINK}/"
+    if [ -z "$(wxpython_index_wheels "${page}" "${CURL_QUICK_OPTS[@]}" | head -n1)" ]; then
+        log log_message "INFO: No wxPython '${WXPYTHON_VERSION}' wheel for this Python and machine listed at ${page}, or the server did not answer."
+        return 1
+    fi
+    install_wxpython_wheel "extras.wxpython.org for '${OS_VERSION_LINK}'" --find-links "${page}"
+}
+
 # A wheel index the user named; its wheel is kept, so later runs on this system find it without asking.
 install_wxpython_from_index() {
     if install_wxpython_wheel "wheel index '${1}'" --find-links "${1}"; then
@@ -2048,9 +2055,11 @@ install_wxpython_from_index() {
     return 1
 }
 
-# The wheel files of a wheel index (a URL or a folder) that fit this wxPython, Python and machine, as URLs or paths.
+# Wheels in an index (URL or folder) fitting this wxPython, Python and machine; curl options may follow.
 wxpython_index_wheels() {
     local index="${1%/}" abi arch href name origin pattern version="${WXPYTHON_VERSION,,}"
+    local -a curl_opts=("${@:2}")
+    [ ${#curl_opts[@]} -gt 0 ] || curl_opts=("${CURL_RETRY_OPTS[@]}")
     abi=$(python_abi "${PYTHON_VERSION}")
     arch=$(uname -m)
     # Named like the wheels install_wxpython_wheel accepts: wxPython-4.2.3-cp310-cp310-linux_x86_64.whl
@@ -2063,7 +2072,7 @@ wxpython_index_wheels() {
         return 0
     fi
     origin=$(sed -E 's#^(https?://[^/]+).*#\1#' <<<"${index}")
-    curl -s "${CURL_RETRY_OPTS[@]}" "${index}/" | grep -oiE 'href="[^"]+"' | sed -E 's/^href="//I; s/"$//; s/[#?].*$//' |
+    curl -s "${curl_opts[@]}" "${index}/" | grep -oiE 'href="[^"]+"' | sed -E 's/^href="//I; s/"$//; s/[#?].*$//' |
         while read -r href; do
             name="${href##*/}"
             [[ "${name,,}" =~ ${pattern} ]] || continue
@@ -2075,7 +2084,7 @@ wxpython_index_wheels() {
         done
 }
 
-# Copies the wheel a wheel index gave into the local wheel cache, where install_wxpython_from_local_cache looks first.
+# Copies the wheel from a wheel index into the local wheel cache.
 keep_wxpython_wheel() {
     local source cache_dir file
     source=$(wxpython_index_wheels "${1}" | head -n1)
@@ -2115,6 +2124,18 @@ install_wxpython_from_local_cache() {
     return 1
 }
 
+# Installs offline the wheel uv cached for an earlier installation here.
+install_wxpython_from_uv_cache() {
+    local os_tag
+    local -a pages=(--find-links "${WX_EXTRAS_URL}/${OS_VERSION_LINK}/")
+    for os_tag in $(github_wheel_os_tags); do
+        pages+=(--find-links "${WHEEL_PAGES_URL}/$(wheel_page_name "${os_tag}")/")
+    done
+    uv pip install --offline --only-binary=:all: "${pages[@]}" "wxpython==${WXPYTHON_VERSION}" &>/dev/null || return 1
+    wxpython_loads || return 1
+    log_message "INFO: Installed wxPython '${WXPYTHON_VERSION}' from uv's cache in '${UV_CACHE_DIR}', downloaded for an earlier installation."
+}
+
 # This system's prebuilt wheel tags, then those of the systems it is based on, which share its ABI.
 github_wheel_os_tags() {
     local major="${OS_VERSION##*-}"
@@ -2146,7 +2167,7 @@ install_wxpython_from_github() {
     return 1
 }
 
-# Python-to-JS for Builder's Code components; newer PsychoPy no longer depends on it and would prompt on first use.
+# Python-to-JS for Builder's Code components, which newer PsychoPy no longer installs.
 install_code_translator() {
     venv_python -c "import metapensiero.pj.api" &>/dev/null && return 0
     log_message "INFO: Installing the Code component translator (metapensiero.pj) ..."
@@ -2196,7 +2217,7 @@ check_build_space() {
 build_wxpython() {
     local sdist_url wx_src sip_constraint built_wheel cache_dir
     local -a install_args=()
-    # On disk next to the installation, not in /tmp: a RAM-backed /tmp is often smaller than the build, or limited per user.
+    # Next to the installation, not in /tmp, which is often too small for the build.
     local build_dir="${PSYCHOPY_DIR}/.wxpython-build"
     local src_dir="${build_dir}/src" wheel_out="${build_dir}/wheel" typing_extensions_dir="${build_dir}/typing_extensions"
     local build_constraints="${build_dir}/constraints.txt"
@@ -2291,7 +2312,7 @@ prepare_psychopy_directory() {
     log_message "INFO: Creating PsychoPy directory at '${PSYCHOPY_DIR}' ..."
     sudo_wrapper mkdir -p "${PSYCHOPY_DIR}"
 
-    # A directory this run created (even just to record git, curl or jq) becomes the user's; an existing one keeps its other contents.
+    # A directory this run created becomes the user's; an existing one keeps its other contents.
     if [ "${INSTALL_DIR_EXISTED}" = false ]; then
         set_shared_permissions "${INSTALL_DIR}" recursive
     else
@@ -2374,13 +2395,11 @@ enable_pam_limits() {
     fi
 }
 
-# pam_limits applies the limits only at the next login; until then raise (never lower) those of running sessions, which new programs inherit.
+# Raises running sessions' limits, since pam_limits applies only at the next login.
 raise_session_limits() {
     local user uid
-    # /proc rather than pgrep, which minimal Debian, Fedora and RHEL lack.
+    # /proc, not pgrep (missing on minimal systems); read whole, as uutils stat aborts on a broken pipe.
     # shellcheck disable=SC2016
-    # stat finishes before anything reads its output: a reader that stops early breaks the pipe, which uutils stat
-    # (Ubuntu 25.10 on) answers with an abort and a crash report.
     local script='
         processes=$(stat -c "%u %n" /proc/[0-9]* 2>/dev/null)
         while read -r owner dir; do
@@ -2418,7 +2437,7 @@ raise_session_limits() {
     done
 }
 
-# Quotes for a desktop entry's Exec key: '%' doubles; in quotes '"', '`', '$' and '\' get a backslash the file format doubles again.
+# Quotes an argument for a desktop entry's Exec key.
 desktop_exec_arg() {
     local arg="${1//%/%%}"
     if [[ "${arg}" =~ [^A-Za-z0-9_./+,:@=-] ]]; then
@@ -2641,7 +2660,7 @@ write_install_manifest() {
 start_psychopy_script() {
     cat <<'START_PSYCHOPY_SHEBANG'
 #!/bin/bash
-# PsychoPy start/uninstall wrapper written by psychopy_linux_installer; what this installation added is listed in the manifest next to it.
+# PsychoPy start/uninstall wrapper written by psychopy_linux_installer.
 
 START_PSYCHOPY_SHEBANG
     declare -p LIMITS_FILE PAM_LIMITS_MARKER INSTALL_MANIFEST_NAME PKG_LIST_NAME
@@ -2693,7 +2712,7 @@ confirm() {
     [[ "${resp}" =~ ^[Yy]$ ]]
 }
 
-# True when a shortcut's TryExec (the plain path, only '\\' escaped) starts this installation; a newer one may have taken over the file name.
+# True when a shortcut's TryExec still starts this installation.
 launches_this_installation() {
     local try_exec
     try_exec=$(sed -n 's/^TryExec=//p' "$1" 2>/dev/null | head -n1 | sed 's/\\\\/\\/g')
@@ -2723,7 +2742,7 @@ remove_shortcuts_and_links() {
     done
 }
 
-# Removes what the installations in the install directory share (group, limits file, settings, uv and its Python), only with the last one.
+# Removes what installations here share (group, limits, settings, uv), with the last one only.
 remove_shared() {
     local mode="$1" user user_home settings_dir dir
     local -a shared_dirs=("${UV_INSTALL_DIR}" "${PYTHON_INSTALL_DIR}")
@@ -2738,7 +2757,7 @@ remove_shared() {
     fi
 
     if confirm "${mode}" "Remove ${LIMITS_FILE}?"; then
-        # Only where the installer enabled pam_limits for this file (openSUSE); pam-extra, which provides the module, stays.
+        # Only where the installer enabled pam_limits (openSUSE); pam-extra stays.
         grep -qxF "${PAM_LIMITS_MARKER}" "${LIMITS_FILE}" 2>/dev/null && "${SUDO[@]}" pam-config -d --limits && echo "Disabled pam_limits again, which the installer had enabled."
         "${SUDO[@]}" rm -f "${LIMITS_FILE}"
     fi
@@ -2816,7 +2835,7 @@ uninstall() {
     fi
     [[ "${SCRIPT_DIR}" == /tmp/psychopy_uninstaller.* ]] && trap 'rm -rf "${SCRIPT_DIR}"' EXIT
 
-    # --non-interactive=y removes everything, =n only this installation; only a prompt may ask for a sudo password.
+    # --non-interactive=y removes everything, =n only this installation.
     mode="${NON_INTERACTIVE_ARG,,}"
     SUDO=()
     if [[ "${mode}" == "y" || "${mode}" == "n" ]]; then
@@ -2872,7 +2891,7 @@ launch() {
         "${appimage}" "${PSYCHOPY_ARGS[@]}"
         launch_status=$?
         if [ "${launch_status}" -ne 0 ]; then
-            # A FUSE failure shows up in seconds; a later non-zero exit is PsychoPy itself, which must not silently re-extract the AppImage to /tmp.
+            # Only a quick failure is FUSE; a later one is PsychoPy itself and must not re-extract.
             if [ $((SECONDS - launch_start)) -lt 10 ]; then
                 echo "[start_psychopy] AppImage failed to start (often a missing FUSE library); retrying with --appimage-extract-and-run ..." >&2
                 exec "${appimage}" --appimage-extract-and-run "${PSYCHOPY_ARGS[@]}"
@@ -2881,7 +2900,7 @@ launch() {
         fi
         ;;
     psychopy_app)
-        # Like '-m psychopy_app.psychopyApp', but without putting the shared workspace first on sys.path, where any group member could shadow a module.
+        # Like '-m psychopy_app.psychopyApp', but keeps the shared workspace off sys.path.
         exec "${SCRIPT_DIR}/.venv/bin/python" -c 'import runpy, sys; sys.path.pop(0); runpy.run_module("psychopy_app.psychopyApp", run_name="__main__", alter_sys=True)' "${PSYCHOPY_ARGS[@]}"
         ;;
     psychopy)
@@ -2961,7 +2980,7 @@ note_missing_epel() {
     log_message "NOTE: Not available from the enabled repositories: ${list% and }. On RHEL, Rocky or Alma Linux, enable EPEL ('sudo dnf install epel-release', and 'sudo crb enable') and re-run the installer to add them."
 }
 
-# Always uv's own Python: a system interpreter changes with distro updates and lacks parts on some distros (venv, tkinter).
+# Always uv's own Python: a system one changes with updates and may lack venv or tkinter.
 create_venv() {
     local minor available
     log_message "INFO: Creating Python environment with uv ..."
@@ -3087,7 +3106,7 @@ main() {
     done
 
     [ -d /tmp ] || { mkdir -p /tmp && chmod 1777 /tmp; }
-    # Unpredictable names, so other local users can't plant files or symlinks where the installer writes and executes.
+    # Unpredictable names, so other users can't plant files where the installer writes.
     if ! tmp_log_file=$(mktemp --suffix=.log "/tmp/psychopy_linux_installer_$(date +%Y%m%d_%H%M%S)_XXXXXX") ||
         ! WORK_DIR=$(mktemp -d /tmp/psychopy_linux_installer.XXXXXX); then
         echo "ERROR: Could not create temporary files in /tmp. Please check that it exists and is writable."
@@ -3200,7 +3219,7 @@ main() {
     PSYCHOPY_DIR="${INSTALL_DIR}/${VENV_NAME}"
     confirm_directory_overwrite
 
-    # After every check, so a typo or cancel changes nothing, and before the directory exists, so it gets the group.
+    # After all checks, so a cancel changes nothing, and before the directory exists.
     start_step folder
     setup_psychopy_group_and_limits
     prepare_psychopy_directory
@@ -3236,8 +3255,7 @@ main() {
     gui_success
 }
 
-# True when removing an installation takes root: its folder, or a menu entry or command it lists, isn't this user's
-# to delete. Older installations without a manifest are judged by their folder alone.
+# True when the folder, or a shortcut or command its manifest lists, isn't this user's to delete.
 uninstall_needs_root() {
     local dir="${1}" manifest="${1}/${INSTALL_MANIFEST_NAME}" key value
     [ "${EUID}" -eq 0 ] && return 1
@@ -3253,7 +3271,7 @@ uninstall_needs_root() {
     return 1
 }
 
-# True when --uninstall-all would remove something only root may: the limits file, the group or recorded packages.
+# True when --uninstall-all would remove the limits file, the group or packages.
 shared_removal_needs_root() {
     local dir="${1}"
     [ "${EUID}" -eq 0 ] && return 1
@@ -3261,9 +3279,7 @@ shared_removal_needs_root() {
         grep -q '^package=' "${dir}/${INSTALL_MANIFEST_NAME}" 2>/dev/null
 }
 
-# The window's Uninstall view: removes each of UNINSTALL_PATHS with its own start_psychopy, after asking once.
-# --uninstall-all is its --non-interactive=y (also the settings, group, limits, packages and uv it set up, unless other
-# installations there still use them, so they go with the last one), otherwise =n (only the installation).
+# Removes each of UNINSTALL_PATHS with its own start_psychopy; --uninstall-all means --non-interactive=y.
 run_uninstall() {
     local mode=n path dir i list="" removed=""
     local -a dirs=() failed=()

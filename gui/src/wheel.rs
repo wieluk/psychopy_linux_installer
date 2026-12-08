@@ -1,6 +1,4 @@
-//! Where wxPython comes from when no automatic source has it: an extras.wxpython.org folder, another wheel
-//! index, or a build; folders and the typed index are checked for a matching wheel meanwhile.
-//! Request: `wheel WX PYTHON EXTRAS_URL SUGGESTED_URL SYSTEM ARCH`; the answer is the index, empty to build.
+//! The wxPython source question; answers a wheel index, or nothing to build.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;

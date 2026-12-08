@@ -2,9 +2,7 @@
 # Builds the --gui binary for a release, checks that it runs on every supported distribution, and packs it.
 #
 # Usage: gui_build.sh ARCH OUT_DIR
-#   Run in a manylinux_2_28 container, so the binary needs nothing newer than glibc 2.28.
-#   Writes OUT_DIR/psychopy_linux_installer_gui-ARCH.gz, which the installer downloads, and the plain binary
-#   OUT_DIR/psychopy_linux_installer_gui-ARCH, which users download and start themselves; each with its .sha256.
+#   Runs in manylinux_2_28 (glibc 2.28); writes the .gz, the plain binary and their .sha256 to OUT_DIR.
 set -euo pipefail
 arch="${1:?architecture, e.g. x86_64}"
 out="$(realpath -m "${2:?output directory}")"
@@ -25,7 +23,7 @@ cargo test --locked
 cargo build --release --locked
 bin="${CARGO_TARGET_DIR:-target}/release/psychopy_linux_installer_gui"
 
-# The display server's libraries are loaded at runtime; linking any of them would tie the binary to one distribution.
+# Display libraries load at runtime; linking them would tie the binary to one distribution.
 unexpected=$(readelf -d "${bin}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' |
     grep -vxE 'libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|ld-linux.*' || true)
 if [ -n "${unexpected}" ]; then

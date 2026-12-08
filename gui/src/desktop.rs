@@ -1,5 +1,4 @@
-//! The window's name and icon in docks, which look both up in a .desktop file named like its app ID; this
-//! hidden one exists only while the window is open.
+//! A hidden .desktop file, while the window is open, that gives docks its name and icon.
 
 use std::fs;
 use std::path::{Path, PathBuf};

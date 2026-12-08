@@ -255,8 +255,7 @@ fn version_problem(label: &str, version: &str) -> Option<String> {
     }
 }
 
-/// Checks a typed version and adds `--FLAG=VERSION` unless it is the default; false when it can't be used.
-/// `special` values such as 'latest' are taken without looking them up.
+/// Adds `--FLAG=VERSION` for a valid non-default version (`special` ones unchecked); false when unusable.
 #[allow(clippy::too_many_arguments)]
 fn version_arg(
     label: &str,

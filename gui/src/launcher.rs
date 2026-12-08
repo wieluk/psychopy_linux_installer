@@ -1,6 +1,4 @@
-//! Started without arguments, e.g. by a double-click, the binary runs the installer script built into it with
-//! `--gui`, and the script opens this binary's window. Binary and script come from the same commit, so they always
-//! speak the same protocol; the script's temporary copy is removed when it ends.
+//! Without arguments (a double-click) the binary runs its built-in installer script with `--gui`.
 
 use std::env;
 use std::ffi::{CString, OsStr};
@@ -13,7 +11,7 @@ use std::process::{Command, ExitCode};
 
 /// The installer script of this build.
 pub const INSTALLER: &str = include_str!("../../psychopy_linux_installer");
-/// Tells the script it runs from here: no file of its own to name or update, and the window binary is this one.
+/// Tells the script it runs from this binary, which is also its window.
 const EMBEDDED_ENV: &str = "PSYCHOPY_INSTALLER_EMBEDDED";
 /// The script's override for its window binary, checked with `--version` before it is used.
 const GUI_ENV: &str = "PSYCHOPY_INSTALLER_GUI";
@@ -56,7 +54,7 @@ fn private_dir(bases: &[PathBuf]) -> Option<TempDir> {
     })
 }
 
-/// Where the script's copy goes: the user's runtime folder, else the temporary one; bash reads it, so noexec is fine.
+/// Where the script's copy goes: the runtime folder, else the temporary one.
 fn bases() -> Vec<PathBuf> {
     let mut bases: Vec<PathBuf> = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -111,8 +109,7 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Ctrl-C in a terminal reaches the installer too, which then cleans up; this waits for it, so the copy goes as
-    // well. A handler, not SIG_IGN, since the installer inherits ignored signals but not handlers.
+    // Wait out Ctrl-C while the installer cleans up; a handler, since SIG_IGN would be inherited.
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: the handler does nothing, so it is async-signal-safe.
         unsafe {
