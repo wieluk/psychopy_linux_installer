@@ -665,7 +665,7 @@ fn ask(ui: &FormWindow, fields: &[String], stream: Option<UnixStream>) {
     let mut layout = 0;
     match kind {
         Kind::Choose => {
-            options = fields[2..].to_vec();
+            options = fields.get(2..).map_or_default(<[String]>::to_vec);
             layout = dialog::layout_kind(&options);
             (options, cancel_option) = dialog::split_cancel(&options);
         }
@@ -720,6 +720,8 @@ fn answer_question(ui: &FormWindow, answer: Option<String>) {
 }
 
 fn finish(ui: &FormWindow, kind: &str, message: &str, start_command: &str) {
+    // The installer's last ERROR line may not have been read yet.
+    poll_log(ui);
     let quit = with_state(|st| {
         if st.phase == Phase::Finished {
             return st.hidden;
@@ -795,7 +797,6 @@ fn finish(ui: &FormWindow, kind: &str, message: &str, start_command: &str) {
         st.hidden
     })
     .unwrap_or(false);
-    poll_log(ui);
     if quit {
         let _ = slint::quit_event_loop();
     }
@@ -863,7 +864,10 @@ fn stop(ui: &FormWindow) {
             return;
         }
         st.phase = Phase::Stopping;
-        st.question = None;
+        // Cancelled, not dropped: a dropped question makes the installer ask in the terminal.
+        if let Some(q) = st.question.take() {
+            reply(q.stream, CANCELLED, b"");
+        }
         show_question(ui, st);
         ui.global::<Session>().set_state(4);
         if let Some(pid) = st.installer_pid {
@@ -1053,15 +1057,30 @@ fn serve(listener: UnixListener, weak: Weak<FormWindow>) {
 }
 
 /// Shows the window until the user closes it; Err when no window can be shown.
+/// Why a session ended early; only a window that never opened is worth retrying on X11.
+pub enum Failure {
+    NoWindow(slint::PlatformError),
+    Later(slint::PlatformError),
+}
+
+/// Removes the socket file however the session ends.
+struct SocketFile(PathBuf);
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub fn run(
     ctx: protocol::Context,
     socket: Option<PathBuf>,
     installer_pid: Option<i32>,
     smoke: bool,
-) -> Result<(), slint::PlatformError> {
+) -> Result<(), Failure> {
     // Before the window maps, so the dock finds it; removed when this returns.
     let _dock_entry = (!smoke).then(desktop::register).flatten();
-    let ui = form::build(ctx)?;
+    let ui = form::build(ctx).map_err(Failure::NoWindow)?;
     let messages = Rc::new(VecModel::<LogLine>::default());
     let output = Rc::new(VecModel::<LogLine>::default());
     ui.global::<Session>()
@@ -1118,19 +1137,23 @@ pub fn run(
     }
 
     form::set_size(&ui);
-    ui.show()?;
+    ui.show().map_err(Failure::NoWindow)?;
     // Only once the window is up, so a failed start leaves no socket.
-    if let Some(socket) = &socket {
-        let listener = UnixListener::bind(socket).map_err(|e| {
-            slint::PlatformError::Other(format!("cannot listen on '{}': {e}", socket.display()))
-        })?;
-        serve(listener, ui.as_weak());
-    }
-    slint::run_event_loop_until_quit()?;
+    let _socket_file = match &socket {
+        Some(socket) => {
+            let listener = UnixListener::bind(socket).map_err(|e| {
+                Failure::Later(slint::PlatformError::Other(format!(
+                    "cannot listen on '{}': {e}",
+                    socket.display()
+                )))
+            })?;
+            serve(listener, ui.as_weak());
+            Some(SocketFile(socket.clone()))
+        }
+        None => None,
+    };
+    slint::run_event_loop_until_quit().map_err(Failure::Later)?;
     let _ = ui.hide();
-    if let Some(socket) = &socket {
-        let _ = std::fs::remove_file(socket);
-    }
     Ok(())
 }
 

@@ -196,19 +196,25 @@ fn main() -> ExitCode {
         }
     };
 
-    let shown = select_backend().and_then(|()| {
-        session::run(
-            Context::parse(&input),
-            request.socket,
-            request.installer_pid,
-            request.smoke,
-        )
-    });
+    let shown = select_backend()
+        .map_err(session::Failure::NoWindow)
+        .and_then(|()| {
+            session::run(
+                Context::parse(&input),
+                request.socket,
+                request.installer_pid,
+                request.smoke,
+            )
+        });
     match shown {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Err(session::Failure::NoWindow(e)) => {
             eprintln!("psychopy_linux_installer_gui: cannot open a window: {e}");
             retry_on_x11(&input).unwrap_or(ExitCode::from(EXIT_NO_UI))
+        }
+        Err(session::Failure::Later(e)) => {
+            eprintln!("psychopy_linux_installer_gui: {e}");
+            ExitCode::from(EXIT_NO_UI)
         }
     }
 }

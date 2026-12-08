@@ -193,6 +193,7 @@ pub fn studio_versions() -> Result<Vec<String>, String> {
 pub fn extras_folders(extras_url: &str) -> Result<Vec<String>, String> {
     let mut folders = folder_links(&get(&format!("{extras_url}/"))?);
     folders.sort();
+    folders.dedup();
     if folders.is_empty() {
         return Err("no folders listed".into());
     }

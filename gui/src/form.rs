@@ -686,7 +686,8 @@ fn apply(weak: Weak<FormWindow>, answer: Answer, counted: bool) {
                     .ok()
                     .and_then(|i| model.row_data(i))
                     .is_some_and(|e| e == OTHER);
-                if other_chosen {
+                // An empty "Other…" is only the starting state, so the suggestion wins.
+                if other_chosen && !custom.trim().is_empty() {
                     set_choice(&ui, Field::WxIndex, &st.extras_folders.clone(), &custom);
                     ui.set_wxindex_index(st.extras_folders.len() as i32);
                 } else {

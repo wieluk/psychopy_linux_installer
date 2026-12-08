@@ -128,9 +128,12 @@ fn show_folders(weak: Weak<FormWindow>, question: u64, folders: Result<Vec<Strin
     let Ok(mut names) = folders else {
         eprintln!("psychopy_linux_installer_gui: cannot list {extras_url}/");
         session.set_w_folders_state(2);
-        session.set_w_source(1);
-        session.set_w_custom(suggested_url.clone().into());
-        check_typed(&ui, &suggested_url);
+        // Only while nothing is chosen; a picked 'Build from source' stays.
+        if session.get_w_source() == 0 {
+            session.set_w_source(1);
+            session.set_w_custom(suggested_url.clone().into());
+            check_typed(&ui, &suggested_url);
+        }
         return;
     };
     let suggested = suggested_url

@@ -9,7 +9,7 @@
 #  License:       GNU General Public License v3.0
 # ===============================================================================
 
-SCRIPT_VERSION="3.6.2"
+SCRIPT_VERSION="3.6.3"
 
 CURRENT_USER="$(id -un)"
 # Under 'sudo ./psychopy_linux_installer' install for the user who ran sudo; nobody uses root's desktop.
@@ -242,9 +242,21 @@ url_exists() {
     curl "${CURL_RETRY_OPTS[@]}" --head --silent --fail "${1}" >/dev/null 2>&1
 }
 
-# PyPI's JSON for 'package' or 'package/version'.
+# PyPI's JSON for 'package' or 'package/version', fetched once per run.
 pypi_json() {
-    curl -s "${CURL_RETRY_OPTS[@]}" "https://pypi.org/pypi/${1}/json"
+    local key="${1,,}" cache="${WORK_DIR:+${WORK_DIR}/pypi}" json
+    key="${key//\//@}"
+    if [ -n "${cache}" ] && [ -s "${cache}/${key}.json" ]; then
+        cat "${cache}/${key}.json"
+        return 0
+    fi
+    json=$(curl -s "${CURL_RETRY_OPTS[@]}" "https://pypi.org/pypi/${1}/json")
+    if [ -n "${cache}" ] && jq -e .info.version >/dev/null 2>&1 <<<"${json}" && mkdir -p "${cache}"; then
+        printf '%s\n' "${json}" >"${cache}/${key}.json"
+        # The latest release's JSON also answers for its own version.
+        [[ "${key}" == *@* ]] || cp "${cache}/${key}.json" "${cache}/${key}@$(jq -r '.info.version | ascii_downcase' <<<"${json}").json"
+    fi
+    printf '%s\n' "${json}"
 }
 
 # GitHub's API for 'owner/repo/...'.
@@ -1273,7 +1285,10 @@ detect_package_manager() {
 
 # ==================== PACKAGE MANAGEMENT ====================
 
+# Once per run.
 update_package_manager() {
+    [ "${PKG_MANAGER_UPDATED}" = true ] && return 0
+    PKG_MANAGER_UPDATED=true
     log_message "INFO: Updating '${PKG_MANAGER}' package manager."
     case ${PKG_MANAGER} in
     apt-get) sudo_wrapper apt-get update -qq ;;
@@ -1287,6 +1302,15 @@ update_package_manager() {
     zypper) sudo_wrapper zypper -n refresh ;;
     esac
     log_message "INFO: '${PKG_MANAGER}' update complete."
+}
+
+# dnf and zypper fetch missing metadata themselves.
+package_lists_present() {
+    case "${PKG_MANAGER}" in
+    apt-get) compgen -G "/var/lib/apt/lists/*_Packages*" >/dev/null ;;
+    pacman) compgen -G "/var/lib/pacman/sync/*.db" >/dev/null ;;
+    *) return 0 ;;
+    esac
 }
 
 is_package_installed() {
@@ -1326,13 +1350,16 @@ filter_installable_packages() {
     local -a names=() alts=() unavailable=()
     local -A available=()
 
+    # Only entries with nothing installed need the repositories asked.
     for entry in "${@}"; do
         IFS='/' read -r -a alts <<<"${entry}"
+        for alt in "${alts[@]}"; do
+            is_package_installed "${alt}" && continue 2
+        done
         names+=("${alts[@]}")
     done
-    [ ${#names[@]} -eq 0 ] && return
 
-    case "${PKG_MANAGER}" in
+    [ ${#names[@]} -gt 0 ] && case "${PKG_MANAGER}" in
     apt-get) output=$(apt-cache search --names-only . 2>/dev/null | awk '{print $1}') ;;
     yum | dnf) output=$("${PKG_MANAGER}" -q repoquery --queryformat='%{name}\n' "${names[@]}" 2>/dev/null) ;;
     pacman) output=$(pacman -Slq 2>/dev/null) ;;
@@ -1343,7 +1370,7 @@ filter_installable_packages() {
     done <<<"${output}"
 
     # A failed bulk query would skip everything.
-    if [ ${#available[@]} -eq 0 ]; then
+    if [ ${#names[@]} -gt 0 ] && [ ${#available[@]} -eq 0 ]; then
         log log_message "WARNING: Bulk ${PKG_MANAGER} package query returned nothing, checking each package individually."
         for alt in "${names[@]}"; do
             case "${PKG_MANAGER}" in
@@ -1460,13 +1487,20 @@ install_packages() {
     local -a available_packages=() to_install=() already_installed=() newly_installed=() recorded=() cmd=()
     local package installed_before
 
-    filter_installable_packages available_packages "${@}"
-    for package in "${available_packages[@]}"; do
-        if is_package_installed "${package}"; then
-            already_installed+=("${package}")
-        else
-            to_install+=("${package}")
-        fi
+    package_lists_present || update_package_manager
+    for _ in 1 2; do
+        filter_installable_packages available_packages "${@}"
+        already_installed=() to_install=()
+        for package in "${available_packages[@]}"; do
+            if is_package_installed "${package}"; then
+                already_installed+=("${package}")
+            else
+                to_install+=("${package}")
+            fi
+        done
+        # Old lists are enough to see that nothing is missing; installing needs fresh ones.
+        { [ ${#to_install[@]} -eq 0 ] || [ "${PKG_MANAGER_UPDATED}" = true ]; } && break
+        update_package_manager
     done
 
     [ ${#already_installed[@]} -gt 0 ] && log log_message "INFO: The following ${PKG_MANAGER} packages are already installed: '${already_installed[*]}'"
@@ -1514,11 +1548,6 @@ install_packages() {
 install_dependencies() {
     local dep_type="${1}" psychopy_deps build_deps fonts wxpython_deps studio_deps
     local -a script_deps=(curl git jq)
-
-    if [ "${PKG_MANAGER_UPDATED}" = false ]; then
-        update_package_manager
-        PKG_MANAGER_UPDATED=true
-    fi
 
     case ${PKG_MANAGER} in
     apt-get)
@@ -1974,12 +2003,15 @@ check_wxpython_webview() {
 
 install_wxpython() {
     local index=""
+    local -a fresh=()
     log_message "INFO: Installing wxpython '${WXPYTHON_VERSION}' ..."
 
     if [ "${WXPYTHON_VERSION}" = "git" ]; then
         install_wxpython_build_deps
         log_message "INFO: Building wxPython from git. This might take a while ..."
-        log uv pip install git+https://github.com/wxWidgets/Phoenix
+        # --build-wxpython builds again, rather than reusing uv's build of the same commit.
+        [ "${BUILD_WXPYTHON}" = true ] && fresh=(--no-cache)
+        log uv pip install "${fresh[@]}" git+https://github.com/wxWidgets/Phoenix
     else
         resolve_pypi_version wxpython WXPYTHON_VERSION
         check_pypi_python_compatibility "wxpython" "${WXPYTHON_VERSION}"

@@ -691,7 +691,7 @@ print_header "install_packages"
 output=$(
     # shellcheck source=/dev/null  # the real install_packages, not the stub
     source "${INSTALLER}"
-    LOG_FILE=/dev/null PKG_MANAGER=apt-get CLEANUP=false INSTALLED="base"
+    LOG_FILE=/dev/null PKG_MANAGER=apt-get CLEANUP=false INSTALLED="base" PKG_MANAGER_UPDATED=true
     filter_installable_packages() { local -n requested=$1; shift; requested=("$@"); }
     is_package_installed() { [[ " ${INSTALLED} " == *" $1 "* ]]; }
     list_installed_packages() { tr ' ' '\n' <<<"${INSTALLED}" | sort; }
@@ -703,6 +703,51 @@ output=$(
 )
 assert_contains "requested packages are recorded" "${output}" "SAVED libbar libfoo"
 assert_not_contains "a dependency pulled in along the way is not" "${output}" "systemd"
+
+# The package lists are refreshed only when something is missing, or when there are none.
+refresh_case() {
+    (
+        # shellcheck source=/dev/null  # the real install_packages, not the stub
+        source "${INSTALLER}"
+        LOG_FILE=/dev/null PKG_MANAGER=apt-get CLEANUP=false PKG_MANAGER_UPDATED=false
+        package_lists_present() { [ -z "${NO_LISTS}" ]; }
+        filter_installable_packages() { local -n picked=$1; shift; picked=("$@"); }
+        is_package_installed() { [[ " ${INSTALLED} " == *" $1 "* ]]; }
+        list_installed_packages() { :; }
+        sudo_wrapper() { if [ "$2" = update ]; then echo update; else echo "install ${*: -1}"; fi; }
+        save_installed_packages() { :; }
+        log_message() { :; }
+        install_packages psychopy_deps libfoo libbar
+        install_packages fonts libbaz
+    ) | tr '\n' '|'
+}
+assert_eq "all installed: no refresh, nothing installed" "" "$(INSTALLED="libfoo libbar libbaz" refresh_case)"
+assert_eq "something missing: one refresh, then the install" "update|install libbar|install libbaz|" "$(INSTALLED="libfoo" refresh_case)"
+assert_eq "no lists at all: refresh first, even with nothing missing" "update|" "$(NO_LISTS=1 INSTALLED="libfoo libbar libbaz" refresh_case)"
+
+print_header "pypi_json"
+
+# CALLS counts requests; each URL is fetched once per run, and 'latest' also answers for its version.
+pypi_case() {
+    (
+        WORK_DIR=$(mktemp -d) calls="${WORK_DIR}/calls"
+        curl() {
+            echo "${*: -1}" >>"${calls}"
+            case "${*: -1}" in
+            */missing/json) echo '{"message": "Not Found"}' ;;
+            */psychopy/json | */psychopy/2026.2.5/json) echo '{"info": {"version": "2026.2.5", "requires_python": ">=3.9"}}' ;;
+            esac
+        }
+        pypi_json psychopy | jq -r .info.version
+        pypi_json psychopy | jq -r .info.version
+        pypi_json psychopy/2026.2.5 | jq -r .info.requires_python
+        pypi_json missing | jq -r '.info.version // "none"'
+        pypi_json missing | jq -r '.info.version // "none"'
+        echo "requests: $(sort "${calls}" | uniq -c | awk '{print $1}' | tr '\n' ' ')"
+        rm -rf "${WORK_DIR}"
+    ) | tr '\n' '|'
+}
+assert_eq "one request per package, 'latest' answers for its version, failures are asked again" "2026.2.5|2026.2.5|>=3.9|none|none|requests: 2 1 |" "$(pypi_case)"
 
 print_header "uv_pip_install"
 
@@ -1089,6 +1134,19 @@ assert_eq "a given wheel index is tried first" "index cache uvcache pypi extras 
 assert_eq "the first source that works ends the search" "cache uvcache pypi extras" "$(FIRST_WORKING=extras wx_order_case)"
 assert_eq "a wheel in uv's cache ends the search before any server" "cache uvcache" "$(FIRST_WORKING=uvcache wx_order_case)"
 assert_eq "--build-wxpython skips the wheels" "build" "$(FORCE_BUILD=true FIRST_WORKING=none wx_order_case)"
+
+# wxPython from git: --build-wxpython bypasses uv's cache of an earlier build.
+git_wx_case() {
+    (
+        stub_wxpython_checks
+        WXPYTHON_VERSION=git BUILD_WXPYTHON="${FORCE_BUILD:-false}"
+        install_wxpython_build_deps() { :; }
+        log() { [ "$1" = uv ] && echo "$*"; }
+        install_wxpython | grep "git+"
+    )
+}
+assert_eq "git reuses uv's build of the same commit" "uv pip install git+https://github.com/wxWidgets/Phoenix" "$(git_wx_case)"
+assert_eq "--build-wxpython builds git again" "uv pip install --no-cache git+https://github.com/wxWidgets/Phoenix" "$(FORCE_BUILD=true git_wx_case)"
 
 # uv's cache is asked offline, with the extras page and every page of ours for this system.
 uv_cache_case() {
