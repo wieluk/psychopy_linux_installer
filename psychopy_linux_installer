@@ -47,7 +47,7 @@ WXPYTHON_LEGACY_VERSION="4.2.2"
 PYTHON_MAX_TESTED_MINOR=11
 
 # Pinned so every install resolves the same way.
-UV_VERSION="0.13.13"
+UV_VERSION="0.13.15"
 
 # The --gui window: a binary of each release (built from gui/), downloaded per run and deleted afterwards.
 GUI_ASSET="psychopy_linux_installer_gui"
