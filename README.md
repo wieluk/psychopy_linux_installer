@@ -70,7 +70,7 @@ chmod +x psychopy_linux_installer
 | `--psychopy-version=VERSION` | PsychoPy version, e.g. `2024.2.4`, `latest` or `git`. | `latest` |
 | `--psychopy-app-version=VERSION` | Version of the classic GUI package `psychopy_app`, used from PsychoPy `2026.2.0` on. | `latest` |
 | `--python-version=[3.8\|3.9\|3.10\|3.11]` | Python version; a patch version such as `3.10.12` also works. Python 3.11 needs PsychoPy `2025.2.0` or newer. | `3.10` |
-| `--wxpython-version=VERSION` | wxPython version. Python 3.8/3.9 default to `4.2.2`. | `4.3.2` |
+| `--wxpython-version=VERSION` | wxPython version. Python 3.8/3.9 default to `4.2.2`. | `4.4.0` |
 | `--build-wxpython` | Build wxPython from source even if a prebuilt wheel exists. | *false* |
 | `--wxpython-wheel-index=URL` | Another place to look for wxPython wheels: a URL such as `https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-24.04/`, or a local folder. | *(none)* |
 | `--install-dir=DIR` | Installation directory. | `/opt/psychopy` |
