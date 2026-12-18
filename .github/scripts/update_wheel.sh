@@ -13,7 +13,7 @@ LOG_FILE=/dev/null
 detect_os_version
 os_tag="${os_tag:-${OS_VERSION}}"
 PYTHON_VERSION="${python:-${DEFAULT_OPTS[PYTHON_VERSION]}}"
-WXPYTHON_VERSION=$(default_wxpython_version "${PYTHON_VERSION}")
+WXPYTHON_VERSION="${WHEEL_WXPYTHON:-$(default_wxpython_version "${PYTHON_VERSION}")}"
 system=$(wheel_page_name "${os_tag}")
 abi=$(python_abi "${PYTHON_VERSION}")
 required=false
@@ -100,7 +100,7 @@ run_installer() {
     install_dir="$(mktemp -d)/install"
     PSYCHOPY_DIR="${install_dir}/build" UV_INSTALL_DIR="${install_dir}/.uv"
     bash ./psychopy_linux_installer --non-interactive --force-overwrite --log-level=debug "${@}" \
-        --python-version="${PYTHON_VERSION}" ${WHEEL_PSYCHOPY:+--psychopy-version="${WHEEL_PSYCHOPY}"} --install-dir="${install_dir}" --venv-name=build --desktop-shortcuts=none --disable-path
+        --python-version="${PYTHON_VERSION}" ${WHEEL_WXPYTHON:+--wxpython-version="${WHEEL_WXPYTHON}"} ${WHEEL_PSYCHOPY:+--psychopy-version="${WHEEL_PSYCHOPY}"} --install-dir="${install_dir}" --venv-name=build --desktop-shortcuts=none --disable-path
 }
 
 # The installer's own build: it has no build tag, unlike the store's wheels.

@@ -31,12 +31,12 @@ jobs:
               --notes "Prebuilt wxPython wheels the installer uses, one per system; listed per system on https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/."
 
   build:
-    name: ${{ matrix.image }}, Python ${{ matrix.python }}
+    name: ${{ matrix.image }}, Python ${{ matrix.python }} ${{ matrix.wxpython }}
     needs: store
     runs-on: ubuntu-latest
     # A weekly run and a release never check or replace the same wheel at once.
     concurrency:
-      group: wxpython-wheel-${{ matrix.image }}-${{ matrix.python }}
+      group: wxpython-wheel-${{ matrix.image }}-${{ matrix.python }}-${{ matrix.wxpython }}
     container:
       image: ${{ matrix.image }}
     defaults:
@@ -59,6 +59,12 @@ jobs:
           - almalinux:9
           - almalinux:10
         python: ["3.8", "3.9", "3.10", "3.11"]
+        wxpython: ["", "4.2.5"]
+        exclude:
+          - python: "3.8"
+            wxpython: "4.2.5"
+          - python: "3.9"
+            wxpython: "4.2.5"
         include:
           # Arch is rolling, so its wheel gets one fixed tag; the installer tries it on Arch and every Arch-based distro.
           - image: archlinux:latest
@@ -108,6 +114,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WHEEL_PYTHON: ${{ matrix.python }}
           WHEEL_PSYCHOPY: ${{ matrix.psychopy }}
+          WHEEL_WXPYTHON: ${{ matrix.wxpython }}
         run: bash .github/scripts/update_wheel.sh "${{ matrix.os_tag }}"
 
   # Lists the store's wheels on GitHub Pages, one page per system, for the installer and 'uv pip install --find-links'.
