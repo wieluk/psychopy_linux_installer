@@ -2920,8 +2920,18 @@ uninstall() {
     exit 0
 }
 
+# PsychoPy finds a running one through the temp directory and opens its files there, so each installation gets its own.
+use_own_temp_dir() {
+    local temp_dir
+    temp_dir="${TMPDIR:-/tmp}/psychopy-${UID}-$(cksum <<<"${SCRIPT_DIR}" | cut -d' ' -f1)"
+    mkdir -m 700 "${temp_dir}" 2>/dev/null
+    # Another user could have created it.
+    [ -O "${temp_dir}" ] && [ ! -L "${temp_dir}" ] && export TMPDIR="${temp_dir}"
+}
+
 launch() {
     local launch_start launch_status appimage
+    [ "${LAUNCHER}" = studio ] || use_own_temp_dir
     case "${LAUNCHER}" in
     studio)
         appimage="${SCRIPT_DIR}/${STUDIO_APPIMAGE}"

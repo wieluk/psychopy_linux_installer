@@ -897,7 +897,7 @@ make_fake_install() {
         PSYCHOPY_LAUNCHER_LINK=("${INSTALL_DIR}/bin/$2" "${INSTALL_DIR}/bin/foreign")
         set_shared_permissions() { :; }
         mkdir -p "${PSYCHOPY_DIR}/.venv/bin" "${INSTALL_DIR}/.uv" "${INSTALL_DIR}/.python" "${INSTALL_DIR}/apps" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/elsewhere"
-        printf '#!/bin/bash\necho "FAKE_PSYCHOPY $*"\n' >"${PSYCHOPY_DIR}/.venv/bin/psychopy"
+        printf '#!/bin/bash\necho "FAKE_PSYCHOPY $*"\nenv | grep ^TMPDIR=\n' >"${PSYCHOPY_DIR}/.venv/bin/psychopy"
         chmod +x "${PSYCHOPY_DIR}/.venv/bin/psychopy"
         create_start_psychopy_wrapper
         resources_dir="${PSYCHOPY_DIR}/Resources"
@@ -934,6 +934,16 @@ fi
 
 # A second installation in the same directory still needs the shared uv, Python, group and limits file.
 make_fake_install "${odd_dir}" "PsychoPy-other"
+
+temp_dir_of() { TMPDIR="${wrapper_root}/tmp" "$1" 2>&1 | sed -n 's/^TMPDIR=//p'; }
+mkdir "${wrapper_root}/tmp"
+own_temp_dir="$(temp_dir_of "${odd_wrapper}")"
+assert_contains "an installation has its own temp directory" "${own_temp_dir}" "${wrapper_root}/tmp/psychopy-${UID}-"
+assert_eq "it stays the same" "${own_temp_dir}" "$(temp_dir_of "${odd_wrapper}")"
+assert_true "another installation has another one" -- test "${own_temp_dir}" != "$(temp_dir_of "${odd_dir}/PsychoPy-other/start_psychopy")"
+rmdir "${own_temp_dir}" && ln -s /tmp "${own_temp_dir}"
+assert_eq "a link is not used" "${wrapper_root}/tmp" "$(temp_dir_of "${odd_wrapper}")"
+
 output=$(uninstall "${odd_wrapper}" --uninstall --non-interactive=y)
 assert_contains "uninstall completes" "${output}" "Uninstallation complete."
 assert_false "the installation directory is gone" -- test -e "${odd_dir}/PsychoPy-test"
