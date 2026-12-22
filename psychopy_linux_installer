@@ -1616,10 +1616,12 @@ parse_requirements_file() {
     req_dir="$(dirname "$(realpath "${file}")")"
 
     while IFS= read -r line || [ -n "${line}" ]; do
+        # psychopy-bids writes bundled wheels as ./wheels/x.whl.
+        [[ "${line}" =~ ^\./(.*/)?([A-Za-z0-9._]+)-.*\.whl ]] && line="${BASH_REMATCH[2]} @ file:///${line}"
         if [[ "${line}" =~ ^[[:space:]]*(#|$) ]]; then
             continue
         # The marker would keep uv from installing it, but it would still count as a pinned version.
-        elif [[ "${line,,}" =~ ${non_linux} ]]; then
+        elif [[ "${line,,}" =~ ${non_linux} && ! "${line,,}" =~ \;.*(linux|posix) ]]; then
             skipped+=("${line%%[[:space:];<>=!~@[]*}")
         # A pinned or unpinned package, ignoring any marker or comment after it.
         elif [[ "${line}" =~ ${name_re}((>=|<=|==|~=|!=|>|<)[[:space:]]*([0-9][A-Za-z0-9._-]*)|([;#].*)?$) ]]; then

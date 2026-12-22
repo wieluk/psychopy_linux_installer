@@ -144,7 +144,7 @@ print_header "parse_requirements_file"
 
 req_dir="$(mktemp -d)"
 mkdir "${req_dir}/wheels"
-touch "${req_dir}/wheels/somepkg-1.0-py3-none-any.whl"
+touch "${req_dir}/wheels/somepkg-1.0-py3-none-any.whl" "${req_dir}/wheels/some_plugin-2.0-py3-none-any.whl"
 cat >"${req_dir}/requirements.txt" <<EOF
 # a comment line, and a blank line follow
 
@@ -157,6 +157,10 @@ comtypes==1.2.0 ; sys_platform == "win32"
 pandas
 requests[socks]==2.31.0
 somepkg @ file://${req_dir}/wheels/somepkg-1.0-py3-none-any.whl
+./wheels/some_plugin-2.0-py3-none-any.whl ; sys_platform == "linux"
+./wheels/macpkg-1.0-py3-none-any.whl ; sys_platform == "darwin"
+pyparallel==0.2.2 ; sys_platform == "linux" or sys_platform == "win32"
+pexpect==4.9.0 ; sys_platform == "darwin" or sys_platform == "linux"
 EOF
 PYTHON_VERSION="" WXPYTHON_VERSION="" PSYCHOPY_VERSION=""
 parse_requirements_file "${req_dir}/requirements.txt"
@@ -173,6 +177,10 @@ assert_contains "extras are kept" "${packages}" "requests[socks]==2.31.0"
 assert_contains "a local wheel reference is kept" "${packages}" "somepkg @ file://"
 assert_not_contains "Windows-only pywin32 is skipped" "${packages}" "pywin32"
 assert_not_contains "a line marked for Windows is skipped" "${packages}" "comtypes"
+assert_contains "a ./wheels path is kept" "${packages}" "some_plugin @ file://${req_dir}/wheels/some_plugin-2.0-py3-none-any.whl"
+assert_not_contains "a wheel marked for macOS is skipped" "${packages}" "macpkg"
+assert_contains "a line marked for Linux or Windows is kept" "${packages}" "pyparallel==0.2.2"
+assert_contains "a line marked for macOS or Linux is kept" "${packages}" "pexpect==4.9.0"
 
 print_header "process_arguments"
 

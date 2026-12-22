@@ -61,7 +61,7 @@ proglog==0.1.12
 psutil==7.2.2
 psychopy==2026.2.5
 psychopy-app==2026.2.1
-psychopy-bids @ file:///./wheels/psychopy_bids-2026.1.3-py3-none-any.whl
+./wheels/psychopy_bids-2026.1.3-py3-none-any.whl
 psychopy-cedrus==0.1.7
 psychopy-eyetracker-sr-research==0.0.6
 psychopy-legacy==1.2.1
