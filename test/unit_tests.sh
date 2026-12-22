@@ -182,6 +182,16 @@ assert_not_contains "a wheel marked for macOS is skipped" "${packages}" "macpkg"
 assert_contains "a line marked for Linux or Windows is kept" "${packages}" "pyparallel==0.2.2"
 assert_contains "a line marked for macOS or Linux is kept" "${packages}" "pexpect==4.9.0"
 
+print_header "install_pip_packages_with_fallback"
+
+output=$(
+    uv_pip_install() { [ "$*" = "good==1.0" ]; }
+    log() { :; }
+    log_message() { echo "$1"; }
+    install_pip_packages_with_fallback "good==1.0,bad==1.0"
+)
+assert_contains "packages that could not be installed are named" "${output}" "could not be installed: bad==1.0"
+
 print_header "process_arguments"
 
 # Like main: no option is set beforehand.

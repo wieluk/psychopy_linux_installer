@@ -1844,7 +1844,7 @@ write_pip_constraints() {
 # One by one if the batch fails, so one bad package doesn't lose the others.
 install_pip_packages_with_fallback() {
     local package pkg_name
-    local -a packages=()
+    local -a packages=() failed=()
 
     log_message "INFO: Installing extra uv(pip) packages from --additional-packages and/or --requirements-file."
     IFS=',' read -ra packages <<<"${1}"
@@ -1868,7 +1868,9 @@ install_pip_packages_with_fallback() {
                 fi
             fi
             log log_message "WARNING: Failed to install '${package}'. Skipping."
+            failed+=("${package}")
         done
+        [ ${#failed[@]} -eq 0 ] || log_message "WARNING: These uv(pip) packages could not be installed: ${failed[*]}"
     fi
 }
 
