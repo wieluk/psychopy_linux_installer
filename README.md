@@ -103,7 +103,7 @@ chmod +x psychopy_linux_installer
 ## Examples
 
 ```bash
-./psychopy_linux_installer --psychopy-version=2024.2.4 --python-version=3.10 --install-dir=/home/ubuntu/psychopy --venv-name=custom-psychopy --additional-packages=psychopy_bids,seedir,psychopy-crs==0.0.2 --sudo-mode=auto
+./psychopy_linux_installer --psychopy-version=2026.2.5 --python-version=3.10 --install-dir=/home/ubuntu/psychopy --venv-name=custom-psychopy --additional-packages=psychopy_bids,seedir,psychopy-crs==0.0.2 --sudo-mode=auto
 ```
 
 ## After Installation

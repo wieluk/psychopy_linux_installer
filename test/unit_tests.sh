@@ -1070,10 +1070,13 @@ constraints_case() {
     )
 }
 assert_eq "current PsychoPy only caps setuptools" "setuptools<82 " "$(constraints_case 2026.2.5 3.10)"
-assert_eq "old PsychoPy on Python 3.8 pins numpy, pandas and ffpyplayer" "setuptools<82 numpy<2 pandas<2 ffpyplayer==4.5.2 " "$(constraints_case 2022.2.5 3.8)"
-assert_eq "Python 3.9 keeps numpy<2" "setuptools<82 numpy<2 " "$(constraints_case 2024.2.4 3.9.13)"
-assert_eq "an exact pin in the requirements file wins over a cap" "numpy<2 " \
+assert_eq "old PsychoPy on Python 3.8 pins numpy, pandas and ffpyplayer" "setuptools<82 numpy<2 pandas<2 ffpyplayer==4.5.2 psychopy-bids<2027 " "$(constraints_case 2022.2.5 3.8)"
+assert_eq "Python 3.9 keeps numpy<2" "setuptools<82 numpy<2 psychopy-bids<2027 " "$(constraints_case 2024.2.4 3.9.13)"
+assert_eq "an exact pin in the requirements file wins over a cap" "numpy<2 psychopy-bids<2027 " \
     "$(constraints_case 2024.2.4 3.9.13 "numpy-quaternion==1.0,setuptools==84.2.1,numpy>=1.0")"
+for spec in "psychopy-bids==2027.1.0" "psychopy_bids @ file:///x/psychopy_bids-2027.1.0-py3-none-any.whl"; do
+    assert_eq "'${spec}' wins over the cap" "setuptools<82 " "$(constraints_case 2025.1.1 3.10 "${spec}")"
+done
 assert_eq "with every cap pinned no constraints file is used" "" "$(constraints_case 2026.2.5 3.10 "setuptools==84.2.1")"
 
 print_header "uv download"

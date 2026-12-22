@@ -1827,6 +1827,8 @@ write_pip_constraints() {
     is_version_greater "2023.1.0" "${PSYCHOPY_VERSION}" && pins+=("pandas<2")
     # Newer ffpyplayer has no Python 3.8 wheel and would be built from source.
     [[ "${PYTHON_VERSION}" =~ ^3\.8(\.|$) ]] && pins+=("ffpyplayer==4.5.2")
+    # psychopy-bids 2027.1 needs PsychoPy 2025.2.
+    is_version_greater "2025.2.0" "${PSYCHOPY_VERSION}" && [[ ! "${REQUIREMENTSFILE_PACKAGES}" =~ psychopy[-_]bids[^,]*(==|@) ]] && pins+=("psychopy-bids<2027")
     # A requirements file records an environment that worked, so its exact versions win over these guesses.
     local pin kept=()
     for pin in "${pins[@]}"; do
